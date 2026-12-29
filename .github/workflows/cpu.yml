@@ -47,4 +47,46 @@ jobs:
             target/cpu/
             Cargo.lock
             tests/consumer/Cargo.lock
+            tests/opt-consumer/Cargo.lock
+          if-no-files-found: error
+
+  history:
+    name: SQLite / PostgreSQL / InfluxDB 2 + 3 / 分区回放
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: 单独检查驱动特性并核对隔离实库与断流恢复
+        shell: bash
+        run: |
+          mkdir -p target/history
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          git rev-parse --verify HEAD > target/history/HEAD.txt
+          rustc -Vv > target/history/toolchain.txt
+          cargo -V >> target/history/toolchain.txt
+          common=(-p its-data --locked --no-default-features --target x86_64-unknown-linux-gnu)
+          combined=files,sqlite,postgres,influx
+          for driver in sqlite postgres influx "$combined"; do
+            args=("${common[@]}" --features "$driver")
+            cargo tree "${args[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "target/history/$driver.normal-build.txt"
+            cargo tree "${args[@]}" -e features > "target/history/$driver.features.txt"
+            cargo tree "${args[@]}" -e normal,build -d > "target/history/$driver.duplicates.txt"
+            cargo check "${args[@]}"
+          done
+          cargo test "${common[@]}" --features "$combined" --test sql --test influx_decode --test live
+          python3 -B -S tools/reference/capture_services.py --output target/history/native | tee target/history/verify.log
+      - name: 保存实库版本、用例和测量
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-linux-stable
+          path: |
+            target/history/
+            Cargo.lock
           if-no-files-found: error
