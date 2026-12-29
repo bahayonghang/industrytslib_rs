@@ -26,7 +26,7 @@ pub(super) struct Difference {
     valid: usize,
 }
 
-fn lag(period: Option<usize>) -> usize {
+pub(super) fn lag(period: Option<usize>) -> usize {
     match period {
         Some(n) if n > 1 => n,
         _ => 0,

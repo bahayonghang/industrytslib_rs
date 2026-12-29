@@ -221,6 +221,15 @@ fn rolling_means_require_complete_windows_and_use_oldest_weight_first() {
 }
 
 #[test]
+fn expired_large_values_cannot_affect_a_reloaded_window() {
+    let data = [2_f64.powi(120), 2_f64.powi(60), 1., 1.].map(Some);
+    for chunk in 1..=4 {
+        let (values, _) = run(Transform::Simple { window: 2 }, &data, chunk);
+        assert_eq!(values[3], Some(1.));
+    }
+}
+
+#[test]
 fn exponential_mean_accounts_for_missing_intervals_and_adjustment() {
     let data = [None, Some(2.), Some(6.), None, Some(10.)];
     for (adjust, second, last) in [(true, 14. / 3., 94. / 11.), (false, 4., 8.)] {

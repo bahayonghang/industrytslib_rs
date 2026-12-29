@@ -87,6 +87,50 @@ impl Transform {
         Ok(Self::Weighted { weights })
     }
 
+    /// 按给定段长计算单列的最大预热行数、运行状态字节数。计划阶段不复制权重。
+    pub fn requirements(&self, rows: usize) -> Result<(usize, usize), Error> {
+        self.validate()?;
+        // Vec 和 VecDeque 逐次增长时，计入初始容量和向上扩容的空间。
+        let storage = |n: usize, size: usize| {
+            if n == 0 {
+                return 0;
+            }
+            n.max(4)
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .saturating_mul(size)
+        };
+        let (warmup, bytes) = match self {
+            Self::ForwardFill { limit } => (limit.unwrap_or(rows), 0),
+            Self::Difference {
+                order,
+                seasonal_periods,
+            } => {
+                let lag = difference::lag(*seasonal_periods);
+                let size = size_of::<Option<f64>>();
+                let levels = storage((*order).min(rows).saturating_mul(2), size);
+                let seasonal = storage(lag.min(rows.saturating_sub(*order)), size);
+                (order.saturating_add(lag), levels.saturating_add(seasonal))
+            }
+            Self::Simple { window } => {
+                let n = window - 1;
+                (n, storage(n.min(rows), 3 * size_of::<f64>()))
+            }
+            Self::Weighted { weights } => {
+                Weighted::new(weights)?;
+                let n = weights.len() - 1;
+                let history = storage(n.min(rows), size_of::<f64>());
+                (n, history.saturating_add(size_of_val(weights.as_slice())))
+            }
+            Self::Exponential { alpha, .. } => (if *alpha == 1. { 0 } else { rows }, 0),
+            Self::AutoDifference => return Err(unsupported_order()),
+        };
+        Ok((
+            warmup.min(rows),
+            size_of::<ColumnState>().saturating_add(bytes),
+        ))
+    }
+
     fn validate(&self) -> Result<(), Error> {
         match self {
             Self::Difference {
@@ -136,6 +180,15 @@ impl TryFrom<Checkpoint> for ColumnState {
     }
 }
 
+fn unsupported_order() -> Error {
+    Error::new(
+        "unsupported_preprocess",
+        "order",
+        "its-preprocess",
+        "不支持自动定阶",
+    )
+}
+
 impl ColumnState {
     /// 新工况段从空历史开始；分块边界不应重建状态。
     pub fn new(transform: Transform) -> Result<Self, Error> {
@@ -145,14 +198,7 @@ impl ColumnState {
             Transform::Weighted { weights } => History::Weighted(Weighted::new(weights)?),
             Transform::Exponential { .. } => History::Exponential(Exponential::default()),
             Transform::Difference { .. } => History::Difference(Difference::default()),
-            Transform::AutoDifference => {
-                return Err(Error::new(
-                    "unsupported_preprocess",
-                    "order",
-                    "its-preprocess",
-                    "不支持自动定阶",
-                ));
-            }
+            Transform::AutoDifference => return Err(unsupported_order()),
             Transform::ForwardFill { .. } => History::Forward {
                 last: None,
                 filled: 0,

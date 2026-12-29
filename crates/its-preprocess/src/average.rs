@@ -35,16 +35,21 @@ impl Sum {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Simple {
-    values: VecDeque<f64>,
+    // 新值累计入栈；旧栈顶是仍在窗内那一段的和。出窗只弹栈，不减去大数。
+    incoming: Vec<f64>,
     sum: Sum,
+    outgoing: Vec<Sum>,
 }
 
 impl Simple {
     pub(super) fn matches(&self, window: usize) -> bool {
-        self.values.len() < window
-            && self.values.iter().all(|v| v.is_finite())
-            && self.sum.total.is_finite()
-            && self.sum.correction.is_finite()
+        self.incoming.len() + self.outgoing.len() < window
+            && self.incoming.iter().all(|v| v.is_finite())
+            && self
+                .outgoing
+                .iter()
+                .chain([&self.sum])
+                .all(|v| v.total.is_finite() && v.correction.is_finite())
     }
 
     pub(super) fn update(
@@ -54,24 +59,40 @@ impl Simple {
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
             // 只输出完整窗口。有缺失时，之前的值不再属于任何可用窗口。
-            self.values.clear();
+            self.incoming.clear();
+            self.outgoing.clear();
             self.sum = Sum::default();
             return Ok(None);
         };
         if window == 1 {
             return Ok(Some(value));
         }
+        let full = self.incoming.len() + self.outgoing.len() + 1 == window;
+        if full && self.outgoing.is_empty() {
+            // 每个观测至多转移一次；各后缀独立于已移出的前缀。
+            let mut suffix = Sum::default();
+            for &x in self.incoming.iter().rev() {
+                if let Err(err) = suffix.add(x) {
+                    self.outgoing.clear();
+                    return Err(err);
+                }
+                self.outgoing.push(suffix);
+            }
+            self.incoming.clear();
+            self.sum = Sum::default();
+        }
         let mut sum = self.sum;
         sum.add(value)?;
-        let result = if self.values.len() + 1 == window {
-            let mean = finite(sum.total + sum.correction)? / window as f64;
-            sum.add(-self.values[0])?;
-            self.values.pop_front();
+        let result = if let Some(mut combined) = self.outgoing.last().copied().filter(|_| full) {
+            combined.add(sum.total)?;
+            combined.add(sum.correction)?;
+            let mean = finite(combined.total + combined.correction)? / window as f64;
+            self.outgoing.pop();
             Some(mean)
         } else {
             None
         };
-        self.values.push_back(value);
+        self.incoming.push(value);
         self.sum = sum;
         Ok(result)
     }
