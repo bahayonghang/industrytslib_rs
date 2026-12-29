@@ -4,7 +4,7 @@
 
 目标是在没有 Python 的环境中独立完成数据接入、特征处理、训练、推理、优化和影子回放，并通过 PyO3 暴露同一套计算。以 [Python 4.0.1 固定提交](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为范围，3.7.8 只用于追溯变化。
 
-**当前阶段：P1.1，[#3](https://github.com/bahayonghang/industrytslib_rs/issues/3) 等待维护者复核和预批。** [#2](https://github.com/bahayonghang/industrytslib_rs/issues/2) 已由 [#74](https://github.com/bahayonghang/industrytslib_rs/pull/74) 合入，[四组原生 CPU 验证](https://github.com/bahayonghang/industrytslib_rs/actions/runs/52475100937)通过。[首批对照](../../../docs/迁移验收.md#复核-401-参考包)已在 Windows CPU 采集七组目录和 17 个 ID 的 40 对分支，原阳泉样本与合成算例各复算两次。[候选规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)尚未获批，未生成 Rust 数值结果。#3 正式验收前不领取 #4、#13、#14。
+**当前阶段：P1.1，[#3](https://github.com/bahayonghang/industrytslib_rs/issues/3) 已获预批，按 [#75](https://github.com/bahayonghang/industrytslib_rs/pull/75) 交付。** [#2](https://github.com/bahayonghang/industrytslib_rs/issues/2) 已由 [#74](https://github.com/bahayonghang/industrytslib_rs/pull/74) 合入。[首批对照](../../../docs/迁移验收.md#复核-401-参考包)已在 Windows CPU 采集七组目录和 17 个 ID 的 40 对分支。维护者 `bahayonghang` 于 2026-12-29 确认已复核原阳泉受控结果并批准[指定摘要的规则表](../../../evidence/rules/4.0.1-p1-candidate-1.json)，不含 GPU、真实搜索或 S42。复验、合并并确认 #3 关闭后再按实时依赖领取 #4、#13、#14。
 
 Q1 至 Q41 已确认，迁移基线为 Python 4.0.1。[GitHub 迁移规格 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 只跟踪进度。按[任务跟踪约定](../../../docs/agents/issue-tracker.md)用原生子票和阻塞关系管理以下 72 项交付。子票列出对应的用户故事、验收条件和负责的规范 ID。编号表示归属，不表示必须串行。
 
