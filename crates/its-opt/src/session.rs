@@ -1,4 +1,4 @@
-use crate::{archive::Update, *};
+use crate::{archive::Update, protocol::FrozenSpec, *};
 use its_core::MemoryPermit;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -33,8 +33,7 @@ struct LateBatch {
 
 pub struct AskTell<S> {
     run: u64,
-    spec: ProblemSpec,
-    variables: Arc<[Variable]>,
+    frozen: Arc<FrozenSpec>,
     columns: Arc<Columns>,
     pub(crate) config: Config,
     iteration: Iteration<S>,
@@ -59,7 +58,8 @@ pub struct Checkpoint<S> {
 }
 impl<S: Solver> Checkpoint<S> {
     pub fn resume(self, spec: &ProblemSpec, solver: &S) -> Result<AskTell<S>> {
-        if self.state.spec != *spec || solver.checkpoint_version().as_ref() != Some(&self.version) {
+        if self.state.spec() != spec || solver.checkpoint_version().as_ref() != Some(&self.version)
+        {
             return Err(error(
                 "version_mismatch",
                 "checkpoint",
@@ -80,12 +80,13 @@ impl<S: Solver> Checkpoint<S> {
 impl<S: Solver> AskTell<S> {
     pub(crate) fn new(
         solver: S,
-        spec: ProblemSpec,
+        spec: std::borrow::Cow<'_, ProblemSpec>,
         config: Config,
         context: RunContext,
     ) -> Result<Self> {
-        spec.validate()?;
-        let iteration = solver.iteration(&spec)?;
+        let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
+        let spec = &frozen.spec;
+        let iteration = solver.iteration(spec)?;
         if config.micro_batch == 0
             || config.budget == 0
             || config.archive_capacity == Some(0)
@@ -121,15 +122,14 @@ impl<S: Solver> AskTell<S> {
         }
         Ok(Self {
             run: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
-            columns: Arc::new(Columns::from(&spec)),
-            variables: spec.variables.clone().into(),
+            columns,
+            frozen,
             rng: Random::new(config.seed),
             report: Report::new(config.budget),
             full_archive: None,
             config,
             context,
             iteration,
-            spec,
             solver,
             pending: None,
             late: None,
@@ -168,7 +168,7 @@ impl<S: Solver> AskTell<S> {
         self.report
     }
     pub fn spec(&self) -> &ProblemSpec {
-        &self.spec
+        &self.frozen.spec
     }
     pub fn context(&self) -> &RunContext {
         &self.context
@@ -177,7 +177,7 @@ impl<S: Solver> AskTell<S> {
         if let Some(p) = self.pending.take() {
             let now = Instant::now();
             self.report.stats.evaluation_time += now.duration_since(p.since);
-            if matches!(reason, Stop::Cancelled | Stop::Timeout) && p.remaining > 0 {
+            if p.remaining > 0 {
                 self.late = Some(LateBatch {
                     start: p.start,
                     received: p.results.iter().map(Option::is_some).collect(),
@@ -285,13 +285,13 @@ impl<S: Solver> AskTell<S> {
             let mut solver = self.solver.clone();
             let mut rng = self.rng;
             // 在提议前为批量数值与事件表预留空间，缓存只存事件索引，不复制目标矩阵。
-            let width = self.spec.objectives.len() + self.spec.g.len() + self.spec.h.len();
+            let spec = self.spec();
+            let width = spec.objectives.len() + spec.g.len() + spec.h.len();
             let bytes = size_of::<Event>()
                 + size_of::<Evaluation>()
                 + size_of::<Values>()
-                + 2 * size_of::<Gene>() * self.variables.len()
+                + 2 * size_of::<Gene>() * spec.variables.len()
                 + width * size_of::<f64>()
-                + size_of::<EventId>()
                 + size_of::<ContentId>() * 2;
             let permit = Arc::new(
                 self.context.reserve(
@@ -307,7 +307,7 @@ impl<S: Solver> AskTell<S> {
             )?;
             let proposals = solver.propose(
                 Search {
-                    spec: &self.spec,
+                    spec,
                     report: &self.report,
                     count,
                     context: &self.context,
@@ -320,7 +320,7 @@ impl<S: Solver> AskTell<S> {
                 return Err(error("shape", "batch", "提议行数不符合求解日程"));
             }
             for p in &proposals.rows {
-                self.spec.validate_point(&p.x)?;
+                self.spec().validate_point(&p.x)?;
             }
             self.check()?;
             let start = self.report.events.len();
@@ -337,7 +337,7 @@ impl<S: Solver> AskTell<S> {
                 let candidate = Candidate::new(
                     id,
                     p,
-                    self.variables.clone(),
+                    self.frozen.clone(),
                     self.columns.clone(),
                     permit.clone(),
                 );
@@ -429,7 +429,7 @@ impl<S: Solver> AskTell<S> {
             }
             match &reply.outcome {
                 Outcome::Valid(v) => {
-                    self.spec.violation(v)?;
+                    self.spec().violation(v)?;
                 }
                 Outcome::Invalid(reason) if reason.trim().is_empty() => {
                     return Err(error("invalid_reason", "status", "无效行须保留原因"));
@@ -563,7 +563,7 @@ impl<S: Solver> AskTell<S> {
     }
 
     pub fn drive(&mut self, problem: &mut impl Problem) -> Result<()> {
-        if problem.spec() != &self.spec {
+        if problem.spec() != self.spec() {
             return Err(error(
                 "context_changed",
                 "problem",
@@ -573,9 +573,9 @@ impl<S: Solver> AskTell<S> {
         while let Some(batch) = self.ask()? {
             for chunk in batch.chunks(self.config.micro_batch) {
                 self.check()?;
-                let replies = problem.evaluate_batch(chunk, &self.spec, &self.context);
+                let replies = problem.evaluate_batch(chunk, self.spec(), &self.context);
                 let result = replies.and_then(|rows| {
-                    if problem.spec() != &self.spec {
+                    if problem.spec() != self.spec() {
                         return Err(error(
                             "context_changed",
                             "problem",

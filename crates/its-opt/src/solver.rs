@@ -139,7 +139,7 @@ pub trait Solver: Clone + Sized {
         config: Config,
         context: RunContext,
     ) -> Result<AskTell<Self>> {
-        AskTell::new(self, spec, config, context)
+        AskTell::new(self, std::borrow::Cow::Owned(spec), config, context)
     }
     fn solve(
         self,
@@ -147,7 +147,12 @@ pub trait Solver: Clone + Sized {
         config: Config,
         context: RunContext,
     ) -> Result<Report> {
-        let mut session = self.start(problem.spec().clone(), config, context)?;
+        let mut session = AskTell::new(
+            self,
+            std::borrow::Cow::Borrowed(problem.spec()),
+            config,
+            context,
+        )?;
         session.drive(problem)?;
         Ok(session.into_report())
     }

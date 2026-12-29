@@ -1,5 +1,9 @@
-use crate::{Gene, Point, ProblemSpec, Result, RunContext, Values, Variable};
+use crate::{
+    Constraint, Domain, Gene, Objective, Point, ProblemSpec, Result, RunContext, Values, Variable,
+};
+use its_core::MemoryPermit;
 use std::{
+    borrow::Cow,
     hash::{Hash, Hasher},
     sync::Arc,
     time::Duration,
@@ -19,17 +23,72 @@ pub struct EventId {
     pub row: usize,
 }
 
+/// 内容标识与会话共用同一份变量字典；单独保留标识时仍持有规格许可。
+#[derive(Debug)]
+pub(crate) struct FrozenSpec {
+    pub(crate) spec: ProblemSpec,
+    _permit: MemoryPermit,
+}
+
+impl FrozenSpec {
+    pub(crate) fn freeze(
+        spec: Cow<'_, ProblemSpec>,
+        ctx: &RunContext,
+    ) -> Result<(Arc<Self>, Arc<Columns>)> {
+        // 接管已有缓冲区时计容量；从评价方借入时只复制已使用的元素。
+        let owned = matches!(spec, Cow::Owned(_));
+        let retained = |len, capacity| if owned { capacity } else { len };
+        let text = |s: &String| retained(s.len(), s.capacity());
+        let mut bytes = size_of::<Self>()
+            + text(&spec.id)
+            + text(&spec.version)
+            + spec.context.as_ref().map_or(0, text)
+            + retained(spec.variables.len(), spec.variables.capacity()) * size_of::<Variable>()
+            + retained(spec.objectives.len(), spec.objectives.capacity()) * size_of::<Objective>()
+            + retained(spec.g.len(), spec.g.capacity()) * size_of::<Constraint>()
+            + retained(spec.h.len(), spec.h.capacity()) * size_of::<Constraint>();
+        for var in &spec.variables {
+            bytes += text(&var.name) + text(&var.unit);
+            if let Domain::Choice(dictionary) = &var.domain {
+                bytes += retained(dictionary.len(), dictionary.capacity()) * size_of::<String>();
+                bytes += dictionary.iter().map(text).sum::<usize>();
+            }
+        }
+        let mut columns_bytes = size_of::<Columns>();
+        let names = spec
+            .objectives
+            .iter()
+            .map(|v| (&v.name, &v.unit))
+            .chain(spec.g.iter().chain(&spec.h).map(|v| (&v.name, &v.unit)));
+        for (name, unit) in names {
+            bytes += text(name) + text(unit);
+            columns_bytes += size_of::<String>() + name.len();
+        }
+        let permit = ctx.reserve(bytes)?;
+        let columns_permit = ctx.reserve(columns_bytes)?;
+        spec.validate()?;
+        let mut columns = Columns::from(spec.as_ref());
+        columns._permit = Some(columns_permit);
+        let frozen = Self {
+            spec: spec.into_owned(),
+            _permit: permit,
+        };
+        Ok((Arc::new(frozen), Arc::new(columns)))
+    }
+}
+
 /// 比较完整规格和实际输入，不能凭摘要碰撞复用评价。只有通过域校验的有限行能构造此标识。
 #[derive(Debug, Clone)]
 pub struct ContentId {
-    variables: Arc<[Variable]>,
+    frozen: Arc<FrozenSpec>,
     x: Arc<[Gene]>,
     permit: Arc<its_core::MemoryPermit>,
 }
 impl PartialEq for ContentId {
     fn eq(&self, other: &Self) -> bool {
         // 评价函数能观察到零的符号，不能按浮点数值相等合并实际输入。
-        self.variables == other.variables
+        (Arc::ptr_eq(&self.frozen, &other.frozen)
+            || self.frozen.spec.variables == other.frozen.spec.variables)
             && self.x.len() == other.x.len()
             && self
                 .x
@@ -57,18 +116,36 @@ impl Hash for ContentId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Columns {
     pub f: Vec<String>,
     pub g: Vec<String>,
     pub h: Vec<String>,
+    _permit: Option<MemoryPermit>,
 }
+impl Clone for Columns {
+    fn clone(&self) -> Self {
+        Self {
+            f: self.f.clone(),
+            g: self.g.clone(),
+            h: self.h.clone(),
+            _permit: None,
+        }
+    }
+}
+impl PartialEq for Columns {
+    fn eq(&self, other: &Self) -> bool {
+        self.f == other.f && self.g == other.g && self.h == other.h
+    }
+}
+impl Eq for Columns {}
 impl From<&ProblemSpec> for Columns {
     fn from(spec: &ProblemSpec) -> Self {
         Self {
             f: spec.objectives.iter().map(|v| v.name.clone()).collect(),
             g: spec.g.iter().map(|v| v.name.clone()).collect(),
             h: spec.h.iter().map(|v| v.name.clone()).collect(),
+            _permit: None,
         }
     }
 }
@@ -115,14 +192,14 @@ impl Candidate {
     pub(crate) fn new(
         id: EventId,
         proposal: Proposal,
-        variables: Arc<[Variable]>,
+        frozen: Arc<FrozenSpec>,
         columns: Arc<Columns>,
         permit: Arc<its_core::MemoryPermit>,
     ) -> Self {
         Self {
             id,
             content: ContentId {
-                variables,
+                frozen,
                 x: proposal.x.into(),
                 permit,
             },
@@ -276,11 +353,22 @@ pub enum Stop {
     NoValidRows,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Snapshot {
     pub survivors: Vec<EventId>,
     pub archive_before: usize,
     pub archive_after: usize,
+    pub(crate) _permit: Option<MemoryPermit>,
+}
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        Self {
+            survivors: self.survivors.clone(),
+            archive_before: self.archive_before,
+            archive_after: self.archive_after,
+            _permit: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

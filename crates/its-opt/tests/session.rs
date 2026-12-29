@@ -24,9 +24,11 @@ fn ctx() -> RunContext {
 #[test]
 fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let tiny = RunContext::new(1, None);
-    let mut s = Grid.start(spec(), Config::new(6, 0), tiny.clone())?;
-    assert_eq!(s.ask().unwrap_err().code, "resource_exhausted");
-    assert_eq!((s.report().stats.issued, tiny.used_bytes()), (0, 0));
+    assert!(matches!(
+        Grid.start(spec(), Config::new(6, 0), tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    assert_eq!(tiny.used_bytes(), 0);
     let mut cfg = Config::new(9, 0);
     cfg.terminate = Some(|r| r.snapshots.len() == 1 && r.archive[0].values.f == [1.]);
     let report = Grid.solve(&mut Square(spec()), cfg, ctx())?;
@@ -37,6 +39,98 @@ fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let mut latin = Nsga2::new(3);
     latin.operators.sampling = Operator::latin();
     assert!(latin.start(spec(), Config::new(6, 1), ctx()).is_err());
+    Ok(())
+}
+
+#[test]
+fn frozen_spec_and_columns_are_charged_before_start_and_solve() -> Result<()> {
+    let mut choice = spec();
+    choice.variables[0].domain = Domain::Choice(vec!["x".repeat(1 << 20)]);
+    let tiny = RunContext::new(1 << 16, None);
+    let solver = Nsga2::new(1);
+    let config = Config::new(1, 0);
+    assert!(matches!(
+        solver.clone().start(choice.clone(), config.clone(), tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    assert!(matches!(
+        solver.solve(&mut Square(choice), config, tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    let mut wide = spec();
+    wide.objectives[0].name = "n".repeat(40000);
+    assert!(matches!(
+        Grid.start(wide, Config::new(3, 1), tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    let mut sparse = spec();
+    sparse.variables[0].unit = String::with_capacity(1 << 16);
+    assert!(matches!(
+        Grid.start(sparse, Config::new(3, 1), tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    assert_eq!(tiny.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn isolated_content_and_reply_keep_their_own_spec_allocations() -> Result<()> {
+    let context = RunContext::new(1 << 16, None);
+    let mut choice = spec();
+    choice.variables[0].domain = Domain::Choice(vec!["x".repeat(40000)]);
+    let mut session = Nsga2::new(1).start(choice, Config::new(1, 0), context.clone())?;
+    let content = session.ask()?.unwrap().pop().unwrap().content;
+    drop(session);
+    assert!(context.used_bytes() >= 40000);
+    drop(content);
+    assert_eq!(context.used_bytes(), 0);
+
+    let mut wide = spec();
+    wide.objectives[0].name = "f".repeat(24000);
+    let mut session = Grid.start(wide, Config::new(3, 1), context.clone())?;
+    let reply = score(&session.ask()?.unwrap()[0]);
+    drop(session);
+    assert!((24000..48000).contains(&context.used_bytes()));
+    let columns = reply.columns;
+    assert_eq!(columns.f[0].len(), 24000);
+    let copy = columns.as_ref().clone();
+    drop(columns);
+    assert_eq!(context.used_bytes(), 0);
+    assert_eq!(copy.f[0].len(), 24000);
+    Ok(())
+}
+
+#[test]
+fn survivor_history_charges_the_whole_population_for_each_small_batch() -> Result<()> {
+    #[derive(Clone)]
+    struct SteadyState;
+    impl Solver for SteadyState {
+        fn setup(&self, _: &ProblemSpec) -> Result<Schedule> {
+            Ok(Schedule {
+                initial: 256,
+                offspring: 1,
+                population: 256,
+            })
+        }
+        fn propose(&mut self, state: Search<'_>, _: &mut Random) -> Result<Proposals> {
+            Ok(Proposals::new(
+                (0..state.count).map(|i| vec![Gene::Integer((i % 3) as i64)]),
+            ))
+        }
+    }
+    let context = ctx();
+    let mut session = SteadyState.start(spec(), Config::new(512, 1), context.clone())?;
+    let err = session.drive(&mut Square(spec())).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    let mut report = session.into_report();
+    assert!(!report.snapshots.is_empty());
+    assert!(report.stats.committed < 512);
+    let snapshot = report.snapshots.pop().unwrap();
+    drop(report);
+    assert_eq!(snapshot.survivors.len(), 256);
+    assert!(context.used_bytes() >= 256 * size_of::<EventId>());
+    drop(snapshot);
+    assert_eq!(context.used_bytes(), 0);
     Ok(())
 }
 
@@ -403,7 +497,23 @@ fn external_failure_rejects_foreign_ids_and_closes_the_whole_batch() -> Result<(
         (1, 2, 3)
     );
     assert!(s.report().events.iter().all(|e| e.evaluation.is_none()));
+    let at_failure = s.report().stats.evaluation_time;
+    assert!(s.tell(vec![score(&batch[0])]).is_err());
+    assert!(s.fail(&[batch[1].id], error()).is_err());
+    assert_eq!(s.report().stats.evaluation_time, at_failure);
+    std::thread::sleep(std::time::Duration::from_millis(2));
     assert!(s.tell(vec![score(&batch[2])]).is_err());
+    let late = s.report().stats;
+    assert_eq!((late.actual_rows, late.calls, late.failed), (3, 3, 1));
+    assert!(late.evaluation_time > at_failure);
+    assert!(s.tell(vec![score(&batch[2])]).is_err());
+    let report = s.report();
+    assert_eq!(report.stop, Some(Stop::Failed));
+    assert_eq!(report.stats.evaluation_time, late.evaluation_time);
+    assert_eq!((report.stats.actual_rows, report.stats.calls), (3, 3));
+    assert_eq!((report.stats.completed, report.uncommitted()), (1, 3));
+    assert!(report.events.iter().all(|e| e.evaluation.is_none()));
+    assert!(report.archive.is_empty() && report.snapshots.is_empty());
     Ok(())
 }
 
@@ -541,8 +651,10 @@ fn failed_micro_batch_does_not_publish_earlier_valid_rows() -> Result<()> {
     Ok(())
 }
 fn score(c: &Candidate) -> Reply {
-    let Gene::Integer(v) = c.x()[0] else {
-        unreachable!()
+    let v = match c.x()[0] {
+        Gene::Integer(v) => v,
+        Gene::Choice(index) => index as i64,
+        _ => unreachable!(),
     };
     c.reply(Values::objectives(vec![(v * v) as f64]))
 }
@@ -697,9 +809,10 @@ fn cancellation_and_expiry_never_publish_late_work() -> Result<()> {
         "closed"
     );
     let expired = RunContext::new(1 << 20, Some(Instant::now()));
-    let mut timeout = Grid.start(spec(), Config::new(6, 1), expired)?;
-    assert_eq!(timeout.ask().unwrap_err().code, "deadline_exceeded");
-    assert_eq!(timeout.report().stop, Some(Stop::Timeout));
-    assert_eq!(timeout.report().stats.issued, 0);
+    assert!(matches!(
+        Grid.start(spec(), Config::new(6, 1), expired.clone()),
+        Err(e) if e.code == "deadline_exceeded"
+    ));
+    assert_eq!(expired.used_bytes(), 0);
     Ok(())
 }

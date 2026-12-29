@@ -144,10 +144,15 @@ impl Update {
             } else {
                 (candidates, None)
             };
+        // 稳态算法每次可能只评价一行，却要保存完整种群的事件身份。
+        let snapshot_permit = session
+            .context()
+            .reserve(size_of::<Snapshot>() + population.len() * size_of::<crate::EventId>())?;
         let snapshot = Snapshot {
             survivors: population.iter().map(|p| p.candidate.id).collect(),
             archive_before: before,
             archive_after: archive.len(),
+            _permit: Some(snapshot_permit),
         };
         Ok(Self {
             population,
