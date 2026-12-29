@@ -7,7 +7,8 @@ from typing import NamedTuple
 
 from evidence import difference, digest, load, numerical_rule, preapproved
 from freeze import NSGA, SCAN
-from measure import statistics
+from measure import PLATFORMS, statistics
+from provenance import committed
 from rules import VERSION
 from zdt1 import assess
 
@@ -25,7 +26,6 @@ TICKETS = {4: Ticket(PREPROCESS, 'its-preprocess', 'preprocess_reference', 'prep
            13: Ticket((NSGA,), 'its-opt', 'solver_reference', 'solve'),
            14: Ticket((SCAN,), 'its-nn', 'scan_reference', 'selective_scan')}
 SDK_VERSION = '0.1.0'
-PEAK_METHOD = {'win32-AMD64': 'PeakWorkingSetSize', 'linux-x86_64': 'wait4_maxrss'}
 ZDT1 = 'synthetic_zdt1_2d'
 ZDT1_SHA = '753d0957632f865ec1b0dd47dc9996f495db79fb8e4874cb2c6c528a096cebb5'
 
@@ -40,13 +40,23 @@ def workload(branch, inputs):
     return len(inputs['values'][inputs['columns'][0]]), 'rows'
 
 
-def _scan_order(path):
-    # 同一采样步先看输入，再看隐状态和读出。终值、损失和反传不能遮住递推的首差。
-    match = re.search(r'\.(scan_inputs\.\w+|states|prediction)\[0\]\[(\d+)\]', path)
+def _scan_order(path, blocks):
+    # A、D 不带时间轴。前向按采样步定位，反传先报告局部梯度，再看参数汇总。
+    if re.search(r'\.scan_inputs\.[AD](?:\[|$)', path):
+        return 0, -1, 0
+    match = re.search(r'\.(scan_(?:inputs|gradients)\.(?:u|B|C|delta)|block_initial_states|states|'
+                      r'prediction|state_gradients|input_gradient)\[0\]\[(\d+)\]', path)
     if match:
-        field, step = match.groups()
-        return int(step), {'states': 1, 'prediction': 2}.get(field, 0)
-    return (math.inf, 0) if '.final_state' in path else (math.inf, 1)
+        field, index = match.groups()
+        step = int(index)
+        if field == 'block_initial_states':
+            return 0, sum(blocks[:step]), 0
+        if 'gradient' in field:
+            return 2, step, 0 if field == 'state_gradients' else 1
+        return 0, step, {'states': 2, 'prediction': 3}.get(field, 1)
+    if '.final_state' in path or '.loss' in path:
+        return 1, 0, int('.loss' in path)
+    return 3, 0, int('.updated_weights' in path)
 
 
 def evaluate(book, name, branch, scenario, case, outputs, stamp):
@@ -64,6 +74,7 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
 
     bindings = book['bindings'][name]
     maximum = {}
+    order = (lambda path: _scan_order(path, case['inputs']['chunk_lengths'])) if name == SCAN else None
 
     def inspect(expected, actual, path, key):
         if key not in bindings:
@@ -76,19 +87,19 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
                 nested = child if key in ('', 'whole', 'chunk_diagnostic') else f'{key}.{child}'
                 location = f'{path}.{child}' if path else child
                 issue = inspect(value, actual[child], location, nested)
-                if issue and (not first or name == SCAN and _scan_order(issue) < _scan_order(first)):
+                if issue and (not first or order and order(issue) < order(first)):
                     first = issue
             return first
         field = bindings[key]
         if field['output'] == 'exact':
-            return difference(expected, actual, path, None, maximum)
+            return difference(expected, actual, path, None, maximum, order)
         scope = dict(id=name, task=name.split(':')[1], output=field['output'], device='cpu',
                      precision='float32' if name == SCAN else 'float64',
                      unit=field['unit'].replace('$sample', book['sample_units'][scenario]))
         rule = numerical_rule(book, scope)
         if rule is None:
             raise ValueError(f'没有唯一的预批档位：{name}/{key}')
-        return difference(expected, actual, path, rule, maximum)
+        return difference(expected, actual, path, rule, maximum, order)
 
     first = inspect(ref, outputs, '', '')
     return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
@@ -130,7 +141,7 @@ def validate_index(root, number, records, book):
                 or row['rule_version'] != VERSION or row['approval'] != book['approval']
                 or not preapproved(book, row['comparison_at'])
                 or row['capability'] != TICKETS[number].capability or row['client'] != 'rust-sdk'
-                or row['platform'] not in PEAK_METHOD or row['status'] not in ('passed', 'failed', 'blocked')):
+                or row['platform'] not in PLATFORMS or row['status'] not in ('passed', 'failed', 'blocked')):
             raise ValueError(f'#{number} 记录与冻结来源、适用范围或批准不匹配')
         if row['result'] is None:
             if (row['status'] == 'passed' or row['result_sha256'] is not None
@@ -141,8 +152,9 @@ def validate_index(root, number, records, book):
                 or row['result'].startswith('controlled:') != (row['scenario'] == 'yangquan')):
             raise ValueError('实际结果与场景不匹配')
         perf = row['performance']
+        host = PLATFORMS[row['platform']]
         if (not isinstance(perf, dict) or perf.get('method') != 'cold_process_with_json'
-                or row['platform'] not in PEAK_METHOD or perf.get('memory') != PEAK_METHOD[row['platform']]
+                or perf.get('memory') != host.memory
                 or not isinstance(perf.get('binary_sha256'), str)
                 or not re.fullmatch('[a-f0-9]{64}', perf['binary_sha256'])
                 or any(not isinstance(perf.get(k), str) or not perf[k].strip() for k in ('cpu', 'os'))
@@ -151,7 +163,7 @@ def validate_index(root, number, records, book):
             raise ValueError('缺少独立进程测量')
         build = perf.get('build')
         group = row['platform'], row['batch']
-        target = 'x86_64-pc-windows-msvc' if row['platform'] == 'win32-AMD64' else 'x86_64-unknown-linux-gnu'
+        target = host.target
         if (not isinstance(build, dict) or build.get('profile') != 'release' or build.get('dirty') is not False
                 or build.get('package') != TICKETS[number].package or build.get('target') != target
                 or build.get('version') != row['implementation_version'] or build.get('features') != row['features']
@@ -163,6 +175,8 @@ def validate_index(root, number, records, book):
                 or build.get('binary_sha256') != perf['binary_sha256']
                 or builds.setdefault(group, build) != build):
             raise ValueError('缺少匹配的 release 构建回执')
+        if (build['source_sha256'], build['lock_sha256']) != committed(build['commit']):
+            raise ValueError('源码或锁文件与声明的提交不符')
         _validate_cost(perf, perf.get('units'), perf.get('unit'))
         if number == 14:
             if set(perf.get('lengths', {})) != {'7', '128', '1024', '4096'}:

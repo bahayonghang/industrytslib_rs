@@ -3,15 +3,13 @@
 import argparse
 import hashlib
 import json
-import platform
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 from build import executable, receipts
 from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
                       load, preapproved, resolve_output, save, verify, verify_freeze)
-from measure import checksum, describe, measure, statistics
+from measure import HOST, checksum, describe, measure, statistics
 from native import TICKETS, evaluate, expected_records, workload
 from rules import VERSION
 
@@ -47,7 +45,6 @@ def run_case(program, request, case, build, number, branch):
 
 def collect(root, binary, public, private, number, book, build):
     program = executable(binary, number)
-    host = sys.platform + '-' + platform.machine()
     hardware = dict(describe(program), build=build)
     if hardware['binary_sha256'] != build['binary_sha256']:
         raise ValueError('原生程序在复核后发生变化')
@@ -67,7 +64,7 @@ def collect(root, binary, public, private, number, book, build):
         outputs, performance, failure = run_case(program, request, case, hardware, number, branch)
         stamp = current_time()
         metadata = dict(client='rust-sdk', batch=private_name.removesuffix('.json'), comparison_at=stamp,
-                        platform=host, input_sha256=source['input_sha256'], performance=performance)
+                        platform=HOST, input_sha256=source['input_sha256'], performance=performance)
         if failure:
             status, errors, reason = 'failed', failure, failure['reason']
             link = output_sha = None

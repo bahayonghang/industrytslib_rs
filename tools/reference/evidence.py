@@ -62,7 +62,7 @@ def save(path, value):
     path.write_text(encode(value) + '\n', encoding='utf-8', newline='\n')
 
 
-def difference(reference, actual, path, rule, peak):
+def difference(reference, actual, path, rule, peak, order=None):
     """精确项不接受类型转换；数值项保留首个偏离坐标和本字段的最大绝对误差。"""
     if type(reference) is not type(actual):
         return path
@@ -87,8 +87,9 @@ def difference(reference, actual, path, rule, peak):
         return None if reference == actual else path
     first = None
     for left, right, child in pairs:
-        issue = difference(left, right, child, rule, peak)
-        first = first or issue
+        issue = difference(left, right, child, rule, peak, order)
+        if issue and (not first or order and order(issue) < order(first)):
+            first = issue
     return first
 
 

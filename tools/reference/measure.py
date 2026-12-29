@@ -9,6 +9,17 @@ import subprocess
 import sys
 import tempfile
 from time import perf_counter_ns
+from typing import NamedTuple
+
+
+class Platform(NamedTuple):
+    target: str
+    memory: str
+
+
+PLATFORMS = {'win32-AMD64': Platform('x86_64-pc-windows-msvc', 'PeakWorkingSetSize'),
+             'linux-x86_64': Platform('x86_64-unknown-linux-gnu', 'wait4_maxrss')}
+HOST = sys.platform + '-' + platform.machine()
 
 
 def _windows_peak(process):
@@ -56,7 +67,7 @@ def run(command, payload):
 
 
 def describe(executable):
-    if sys.platform not in ('win32', 'linux'):
+    if HOST not in PLATFORMS:
         raise ValueError('只核对 Windows 与 Linux CPU')
     cpu = platform.processor()
     if sys.platform == 'linux':
@@ -66,7 +77,7 @@ def describe(executable):
         binary = hashlib.file_digest(stream, 'sha256').hexdigest()
     return dict(cpu=cpu, os=platform.release(), binary_sha256=binary, threads=1,
                 method='cold_process_with_json', warmups=0,
-                memory='PeakWorkingSetSize' if sys.platform == 'win32' else 'wait4_maxrss')
+                memory=PLATFORMS[HOST].memory)
 
 
 def statistics(times, units, unit):

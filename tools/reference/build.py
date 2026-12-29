@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 
 from evidence import ROOT, load, save
+from measure import HOST, PLATFORMS
 from native import SDK_VERSION, TICKETS
-
-TARGETS = {'win32': 'x86_64-pc-windows-msvc', 'linux': 'x86_64-unknown-linux-gnu'}
+from provenance import PATHS, committed, git
 
 
 def sha256(path):
@@ -21,21 +21,18 @@ def sha256(path):
 
 
 def source():
-    def git(*args):
-        return subprocess.check_output(['git', *args], cwd=ROOT)
-
-    paths = ['Cargo.toml', 'Cargo.lock', 'crates']
-    if git('status', '--porcelain', '-uall', '--', *paths):
+    if git('status', '--porcelain', '-uall', '--', *PATHS):
         raise ValueError('原生源码或锁文件尚未提交，不能登记正式构建')
     commit = git('rev-parse', 'HEAD').decode().strip()
-    tree = git('ls-tree', '-r', commit, '--', *paths)
-    return dict(commit=commit, source_sha256=hashlib.sha256(tree).hexdigest(),
-                lock_sha256=sha256(ROOT / 'Cargo.lock'), dirty=False)
+    tree, lock = committed(commit)
+    if sha256(ROOT / 'Cargo.lock') != lock:
+        raise ValueError('实际构建锁文件与提交字节不符')
+    return dict(commit=commit, source_sha256=tree, lock_sha256=lock, dirty=False)
 
 
 def toolchain():
     compiler = subprocess.check_output(['rustc', '-Vv'], cwd=ROOT, text=True).splitlines()
-    if f'host: {TARGETS[sys.platform]}' not in compiler:
+    if f'host: {PLATFORMS[HOST].target}' not in compiler:
         raise ValueError('正式对照需要在目标主机上构建')
     commit, = [line.split()[1] for line in compiler if line.startswith('commit-hash:')]
     if not re.fullmatch('[a-f0-9]{40}', commit):
@@ -48,7 +45,7 @@ def target_dir(identity):
 
 
 def directory(identity):
-    return (target_dir(identity) / TARGETS[sys.platform] / 'release/examples').resolve()
+    return (target_dir(identity) / PLATFORMS[HOST].target / 'release/examples').resolve()
 
 
 def executable(binary, number):
@@ -58,7 +55,7 @@ def executable(binary, number):
 def build(build_path):
     identity = source()
     tool = toolchain()
-    target = TARGETS[sys.platform]
+    target = PLATFORMS[HOST].target
     env = os.environ.copy()
     for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CUDA_PATH', 'CUDA_HOME',
                 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTDOC'):
@@ -114,7 +111,7 @@ def receipts(binary, numbers):
     for n in numbers:
         row = records[TICKETS[n].example]
         if (any(row[key] != value for key, value in current.items())
-                or row['target'] != TARGETS[sys.platform] or row['package'] != TICKETS[n].package
+                or row['target'] != PLATFORMS[HOST].target or row['package'] != TICKETS[n].package
                 or row['profile'] != 'release' or row['version'] != SDK_VERSION or row['features']
                 or row['binary_sha256'] != sha256(executable(binary, n))):
             raise ValueError(f'#{n} 构建回执与当前源码、锁文件或二进制不符')

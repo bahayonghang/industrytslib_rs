@@ -40,6 +40,31 @@ class NativeComparisonTest(unittest.TestCase):
         self.assertEqual(status, 'failed')
         self.assertEqual(error['first_difference'], 'whole.states[0][1][0][2]')
 
+    def test_scan_uses_time_inside_nested_inputs_and_prioritizes_local_gradients(self):
+        def inputs(out):
+            out['whole']['scan_inputs']['B'][0][5][0] += 1.
+            out['whole']['scan_inputs']['delta'][0][0][0] += 1.
+
+        def gradients(out):
+            out['whole']['gradients']['D'][0] += 1.
+            out['whole']['state_gradients'][0][1][0][0] += 1.
+
+        for change, expected in [(inputs, 'whole.scan_inputs.delta[0][0][0]'),
+                                 (gradients, 'whole.state_gradients[0][1][0][0]')]:
+            with self.subTest(field=expected):
+                status, error = self.assess('time_series:forecasting:MambaSimple', 'selective_scan', change)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(error['first_difference'], expected)
+
+    def test_source_and_lock_are_checked_against_the_recorded_commit(self):
+        from native import validate_index
+        root = ROOT / 'evidence'
+        for key, n in [('commit', 40), ('lock_sha256', 64), ('source_sha256', 64)]:
+            rows = load(root / 'issues/14.json')['records']
+            rows[0]['performance']['build'][key] = '0' * n
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, '源码|锁文件'):
+                validate_index(root, 14, rows, self.book)
+
     def test_repeated_issues_and_unattested_binaries_cannot_start_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             for flags, reason in [(['--issue', '4', '--issue', '4'], '重复票号'),
