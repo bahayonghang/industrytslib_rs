@@ -84,6 +84,18 @@ fn restart_replays_only_unconfirmed_changes_including_old_sample_revisions() {
     assert_eq!((ack.offset, ack.watermark), (1, START + MIN));
     assert_eq!(std::fs::read(&sibling).unwrap(), b"neighbor");
     stream.stage(2, START + 3 * MIN, revision).unwrap();
+    // Windows 进程可能暂时持有不共享删除权的文件句柄。替换失败不能推进位点。
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        assert_eq!(stream.commit().unwrap_err().code, "checkpoint_io");
+        assert_eq!(stream.committed(), Some(ack));
+    }
     drop(stream);
 
     let reopened = LiveSource::new("feed", data.version());

@@ -413,7 +413,7 @@ impl<'a> Checkpoint<'a> {
                 "无效的全序键",
             ));
         }
-        self.builder.push(Observation {
+        self.builder.push_with(|| Observation {
             sample_at,
             sample_id: sample as u64,
             revision_id: revision as u64,

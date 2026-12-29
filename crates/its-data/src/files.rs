@@ -189,7 +189,7 @@ impl HistorySource for FileSource {
                 if sample.is_null(i) || revision.is_null(i) || quality.is_null(i) {
                     return Err(self.schema_error());
                 }
-                builder.push(Observation {
+                builder.push_with(|| Observation {
                     sample_id: sample.value(i),
                     revision_id: revision.value(i),
                     sample_at,

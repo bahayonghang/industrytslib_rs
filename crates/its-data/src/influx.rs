@@ -140,9 +140,11 @@ impl Export<'_> {
         {
             return Err(invalid(self.id));
         }
-        self.builder.push(Observation {
-            sample_id: point.sample_id.parse().map_err(|_| invalid(self.id))?,
-            revision_id: point.revision_id.parse().map_err(|_| invalid(self.id))?,
+        let sample_id = point.sample_id.parse().map_err(|_| invalid(self.id))?;
+        let revision_id = point.revision_id.parse().map_err(|_| invalid(self.id))?;
+        self.builder.push_with(|| Observation {
+            sample_id,
+            revision_id,
             sample_at: time.timestamp_millis(),
             available_at: point.available_at,
             revised_at: point.revised_at,
@@ -382,7 +384,7 @@ impl Protocol {
         for row in history.rows() {
             ctx.check()?;
             if row.known_at() <= req.visible_at {
-                visible.push(row.clone())?;
+                visible.push_with(|| row.clone())?;
             }
         }
         visible.finish()

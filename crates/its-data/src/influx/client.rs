@@ -524,7 +524,7 @@ impl<'a> Influx<'a> {
                 ));
             }
             if let Some(batch) = &mut batch {
-                batch.push(row.clone())?;
+                batch.push_with(|| row.clone())?;
             }
         }
         let batch = batch.map(SnapshotBuilder::finish).transpose()?;

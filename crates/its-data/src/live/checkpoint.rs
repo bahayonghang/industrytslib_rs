@@ -119,16 +119,7 @@ impl Subscription<'_> {
             let revised = take::<1>(&mut input)[0] != 0;
             let revised_at = revised.then_some(i64::from_le_bytes(take(&mut input)));
             let quality = take::<1>(&mut input)[0] != 0;
-            let values = self
-                .request
-                .projection
-                .iter()
-                .map(|_| {
-                    let present = take::<1>(&mut input)[0] != 0;
-                    present.then_some(f64::from_le_bytes(take(&mut input)))
-                })
-                .collect();
-            builder.push(Observation {
+            builder.push_with(|| Observation {
                 sample_id,
                 revision_id,
                 source_row,
@@ -136,7 +127,15 @@ impl Subscription<'_> {
                 available_at,
                 revised_at,
                 quality,
-                values,
+                values: self
+                    .request
+                    .projection
+                    .iter()
+                    .map(|_| {
+                        let present = take::<1>(&mut input)[0] != 0;
+                        present.then_some(f64::from_le_bytes(take(&mut input)))
+                    })
+                    .collect(),
             })?;
         }
         Ok(Some((pos, builder.finish()?)))

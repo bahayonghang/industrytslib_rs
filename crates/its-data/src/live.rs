@@ -253,6 +253,9 @@ impl Subscription<'_> {
         let floor = self.floor(watermark);
         let mut bytes = size_of_val(rows);
         for row in rows {
+            if row.values.len() != self.request.projection.len() {
+                return Err(self.error("invalid_observation", "row", "投影宽度不符"));
+            }
             if row.sample_at < floor {
                 return Err(self.error(
                     "history_expired",
@@ -309,11 +312,11 @@ impl Subscription<'_> {
             let floor = self.floor(pos.watermark);
             let start = snap.rows().partition_point(|row| row.sample_at < floor);
             for row in &snap.rows()[start..] {
-                builder.push(row.clone())?;
+                builder.push_with(|| row.clone())?;
             }
         }
         for row in &batch.rows {
-            builder.push(row.clone())?;
+            builder.push_with(|| row.clone())?;
         }
         let next = builder.finish()?;
         if let Some(previous) = &self.retained {
