@@ -63,6 +63,8 @@ impl Window {
     }
 
     pub fn push(&mut self, value: Option<f64>) -> Option<f64> {
+        // Polars 将所有 NaN 排在有限值之后。入队前统一表示，保证淘汰时使用同一排序键。
+        let value = value.map(|x| if x.is_nan() { f64::NAN } else { x });
         if self.queue.len() == self.width
             && let Some(Some(old)) = self.queue.pop_front()
         {
