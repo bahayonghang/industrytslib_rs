@@ -12,14 +12,28 @@ rust-version = "1.95.0"
 its-core = { path = "crates/its-core", default-features = false }
 its-data = { path = "crates/its-data", default-features = false }
 its-preprocess = { path = "crates/its-preprocess", default-features = false }
+its-ml = { path = "crates/its-ml", default-features = false }
 its-models = { path = "crates/its-models", default-features = false }
+its-nn = { path = "crates/its-nn", default-features = false }
+candle-core = { version = "=0.11.1", default-features = false }
+candle-nn = { version = "=0.11.1", default-features = false }
+safetensors = { version = "=0.8.0", default-features = false, features = ["std"] }
+tempfile = { version = "=3.27.0", default-features = false }
+rand = { version = "=0.9.5", default-features = false }
+rand_chacha = { version = "=0.9.0", default-features = false }
 its-runtime = { path = "crates/its-runtime", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 serde_path_to_error = { version = "=0.1.20", default-features = false }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 sha2 = { version = "=0.11.3", default-features = false }
+faer = { version = "=0.23.2", default-features = false, features = ["std", "linalg"] }
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
+csv = { version = "=1.4.0", default-features = false }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "stream", "json"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "=1.55.1", default-features = false }
+splinefit = { version = "=0.4.1", default-features = false }
 arrow-array = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }
 arrow-csv = { version = "=60.3.0", default-features = false }

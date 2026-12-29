@@ -23,6 +23,38 @@ class NativeComparisonTest(unittest.TestCase):
         change(output)
         return evaluate(self.book, name, branch, 'synthetic', ref, output, self.stamp)
 
+    def test_dlinear_validates_reloaded_weights_and_gradient_under_f32_rules(self):
+        name = 'time_series:forecasting:DLinear'
+        for branch in ('individual_7', 'shared_8'):
+            def change(out):
+                out['input_gradient'][0][0][1] += 1e-7
+                out['reloaded_prediction'][0][1][1] += 1.
+            with self.subTest(branch=branch):
+                status, error = self.assess(name, branch, change)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(error['first_difference'], 'reloaded_prediction[0][1][1]')
+                self.assertGreater(error['max_abs']['input_gradient'], 0.)
+
+    def test_ridge_import_cannot_be_counted_as_retraining_or_supply_a_joblib_hash(self):
+        from evidence import _case
+        from native import expected_records
+        name = 'MLTrainer:regressor:Ridge'
+        root = ROOT / 'evidence'
+        cases = expected_records(root, 10)
+        self.assertEqual({(branch, scene) for _, branch, scene in cases},
+                         {('rank_deficient', 'synthetic'), ('rank_deficient', 'yangquan'),
+                          ('joblib_import', 'synthetic')})
+        row = cases[name, 'joblib_import', 'synthetic']
+        case = _case(row['reference'], row, root, None, {})
+        self.assertEqual(case['outputs']['prediction'], self.ref[name]['rank_deficient']['outputs']['prediction'])
+        actual = copy.deepcopy(case['outputs'])
+        del actual['joblib_sha256']
+        actual['coefficients'][0][2] += 1.
+        status, error = evaluate(self.book, name, row['branch'], 'synthetic', case, actual, self.stamp)
+        self.assertEqual((status, error['first_difference']), ('failed', 'coefficients[0][2]'))
+        status, error = evaluate(self.book, name, row['branch'], 'synthetic', case, case['outputs'], self.stamp)
+        self.assertEqual((status, error['first_difference']), ('failed', 'joblib_sha256'))
+
     def test_scan_reports_the_first_deviating_state_without_losing_chunk_identity(self):
         name = 'time_series:forecasting:MambaSimple'
         def change(out):
@@ -188,6 +220,14 @@ class NativeComparisonTest(unittest.TestCase):
             self.assertEqual(result, b'4321')
             self.assertEqual(list(Path(private).iterdir()), [])
 
+    def test_checkpoint_temp_files_stay_in_the_same_private_scratch_as_inputs(self):
+        from measure import run
+        with tempfile.TemporaryDirectory() as private:
+            command = [sys.executable, '-B', '-S', '-c',
+                       'import tempfile; print(tempfile.gettempdir())']
+            data, _, _ = run(command, b'', scratch=Path(private))
+            self.assertEqual(Path(os.fsdecode(data.strip())).resolve(), Path(private).resolve())
+
     def test_unavailable_scan_keeps_input_and_error_without_a_passing_result(self):
         from replay import run_case
         case = self.ref['time_series:forecasting:MambaSimple']['selective_scan']
@@ -250,6 +290,14 @@ class NativeComparisonTest(unittest.TestCase):
             (base / 'work/.git').mkdir(parents=True)
             private = base / 'work/../private'
             self.assertEqual(resolve_output(base / 'work/out', private)[1], (base / 'private').resolve())
+
+    def test_dlinear_in_process_reload_alone_is_not_cross_process_evidence(self):
+        from native import validate_index
+        sources = ROOT / 'evidence'
+        rows = load(sources / 'issues/11.json')['records']
+        rows[0]['performance'].pop('reload', None)
+        with self.assertRaisesRegex(ValueError, '独立重载'):
+            validate_index(sources, 11, rows, self.book)
 
     def test_scan_receipt_cannot_relabel_the_binary_or_omit_a_peak(self):
         from native import validate_index

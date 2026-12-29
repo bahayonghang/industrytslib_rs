@@ -38,7 +38,7 @@ pub enum Reading {
 }
 
 /// 一个版本是一组同时发布的测点。不同发布时间的化验用独立源。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Observation {
     pub sample_id: u64,
     pub revision_id: u64,
@@ -204,9 +204,18 @@ impl<'a> SnapshotBuilder<'a> {
 
     pub fn push(&mut self, row: Observation) -> Result<(), Error> {
         self.context.check()?;
-        let snap = &mut self.snapshot;
-        if !snap.samples.contains(&row.sample_at) || row.known_at() > snap.visible_at {
+        if !self.accepts(&row)? {
             return Ok(());
+        }
+        self.reserve_row()?;
+        self.snapshot.rows.push(row);
+        Ok(())
+    }
+
+    fn accepts(&self, row: &Observation) -> Result<bool, Error> {
+        let snap = &self.snapshot;
+        if !snap.samples.contains(&row.sample_at) || row.known_at() > snap.visible_at {
+            return Ok(false);
         }
         if row.values.len() != snap.signals.len() || row.available_at < row.sample_at {
             return Err(Error::new(
@@ -216,10 +225,28 @@ impl<'a> SnapshotBuilder<'a> {
                 "投影宽度不符或可用时刻早于采样",
             ));
         }
+        Ok(true)
+    }
+
+    // 驱动必须在复制或解码数值列之前持有整行容量。外部已构造的行仍由 push 接收。
+    pub(crate) fn push_with(&mut self, make: impl FnOnce() -> Observation) -> Result<(), Error> {
+        self.context.check()?;
+        self.reserve_row()?;
+        let row = make();
+        if self.accepts(&row)? {
+            self.snapshot.rows.push(row);
+        }
+        Ok(())
+    }
+
+    fn reserve_row(&mut self) -> Result<(), Error> {
+        let snap = &mut self.snapshot;
         if snap.rows.len() == snap.rows.capacity() {
             let additional = snap.rows.len().max(1);
             let bytes = additional
-                .checked_mul(size_of::<Observation>() + size_of_val(row.values.as_ref()))
+                .checked_mul(
+                    size_of::<Observation>() + snap.signals.len() * size_of::<Option<f64>>(),
+                )
                 .ok_or_else(|| {
                     Error::new(
                         "resource_exhausted",
@@ -239,7 +266,6 @@ impl<'a> SnapshotBuilder<'a> {
             })?;
             snap.permits.push(permit);
         }
-        snap.rows.push(row);
         Ok(())
     }
 
@@ -287,5 +313,53 @@ impl<'a> SnapshotBuilder<'a> {
         snap.rows.dedup_by_key(|r| (r.sample_at, r.revision_id));
         self.context.check()?;
         Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_projection_rejects_before_materializing_and_can_be_retried() {
+        let signals: Vec<_> = (0..1024)
+            .map(|i| Signal::new(&i.to_string(), "kg"))
+            .collect();
+        let req = Scan {
+            entity: "kiln",
+            segment: "run",
+            projection: &signals,
+            utc_offset_minutes: 0,
+            samples: 0..1,
+            visible_at: 0,
+            version: None,
+            page_bytes: 65536,
+        };
+        let ctx = RunContext::new(1 << 20, None);
+        let mut builder = SnapshotBuilder::new("lab", &req, [0; 32], &ctx).unwrap();
+        let held = ctx.reserve((1 << 20) - ctx.used_bytes() - 1024).unwrap();
+        let mut calls = 0;
+        let mut decode = || {
+            calls += 1;
+            Observation {
+                sample_id: 1,
+                revision_id: 0,
+                sample_at: 0,
+                available_at: 0,
+                revised_at: None,
+                quality: true,
+                values: vec![Some(42.); signals.len()].into(),
+                source_row: 1,
+            }
+        };
+        let err = builder.push_with(&mut decode).unwrap_err();
+        assert_eq!(err.code, "resource_exhausted");
+        drop(held);
+        builder.push_with(decode).unwrap();
+        assert_eq!(calls, 1);
+        let snap = builder.finish().unwrap();
+        assert_eq!(snap.rows()[0].reading(1023), Reading::Valid(42.));
+        drop(snap);
+        assert_eq!(ctx.used_bytes(), 0);
     }
 }

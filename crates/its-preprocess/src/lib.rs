@@ -3,6 +3,18 @@
 use its_core::Error;
 use serde::{Deserialize, Serialize};
 
+mod clean;
+pub use clean::{CleanPlan, CleanStep, Cleaned, Mode, OnlineCleaner};
+mod impute;
+pub use impute::Direction;
+mod outliers;
+pub use outliers::Detection;
+mod rolling;
+mod savgol;
+pub use savgol::Boundary;
+mod smooth;
+mod spline;
+pub use rolling::Interpolation;
 mod average;
 use average::{Exponential, Simple, Weighted};
 mod difference;
@@ -60,6 +72,14 @@ struct Checkpoint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Checkpoint")]
 pub struct ColumnState(Checkpoint);
+
+// 每步仅暂存本行的标量，不复制历史队列或权重。
+enum ColumnChange {
+    Forward { last: Option<f64>, filled: usize },
+    Difference { seasonal: Option<f64>, valid: bool },
+    Average(Option<f64>),
+    Exponential(Exponential),
+}
 
 const VERSION: u32 = 1;
 
@@ -241,14 +261,30 @@ impl ColumnState {
         if value.is_some_and(|v| !v.is_finite()) {
             return Err(invalid("value", "观测值不是有限数"));
         }
-        let original_missing = value.is_none();
-        let output = match (&self.0.transform, &mut self.0.history) {
-            (Transform::Simple { window }, History::Simple(mean)) => mean.update(value, *window)?,
+        let (output, change) = self.prepare(value)?;
+        self.commit(change);
+        Ok(Point {
+            value: output,
+            original_missing: value.is_none(),
+            filled: value.is_none() && output.is_some(),
+        })
+    }
+
+    // 清洗内部还要传递前一步产生的浮点缺失；独立增量入口仍只接受有限观测和 null。
+    fn prepare(&mut self, value: Option<f64>) -> Result<(Option<f64>, ColumnChange), Error> {
+        Ok(match (&self.0.transform, &mut self.0.history) {
+            (Transform::Simple { window }, History::Simple(mean)) => {
+                (mean.prepare(value, *window)?, ColumnChange::Average(value))
+            }
             (Transform::Weighted { weights }, History::Weighted(mean)) => {
-                mean.update(value, weights)?
+                (mean.prepare(value, weights)?, ColumnChange::Average(value))
             }
             (Transform::Exponential { alpha, adjust }, History::Exponential(mean)) => {
-                mean.update(value, *alpha, *adjust)?
+                let mut next = mean.clone();
+                (
+                    next.update(value, *alpha, *adjust)?,
+                    ColumnChange::Exponential(next),
+                )
             }
             (
                 Transform::Difference {
@@ -256,28 +292,58 @@ impl ColumnState {
                     seasonal_periods,
                 },
                 History::Difference(diff),
-            ) => diff.update(value, *order, *seasonal_periods)?,
+            ) => {
+                let (output, seasonal) = diff.prepare(value, *order, *seasonal_periods)?;
+                (
+                    output,
+                    ColumnChange::Difference {
+                        seasonal,
+                        valid: output.is_some(),
+                    },
+                )
+            }
             (Transform::ForwardFill { limit }, History::Forward { last, filled }) => {
-                if value.is_some() {
-                    *last = value;
-                    *filled = 0;
-                    value
-                } else if last.is_none() || limit.is_some_and(|n| *filled >= n) {
-                    None
-                } else {
-                    // 无上限时不需要维护可能无限增长的计数。
-                    if limit.is_some() {
-                        *filled += 1;
-                    }
-                    *last
-                }
+                let (mut last, mut filled) = (*last, *filled);
+                let output = impute::forward(&mut last, &mut filled, *limit, value);
+                (output, ColumnChange::Forward { last, filled })
             }
             _ => unreachable!("构造和重载时已验证变换与历史匹配"),
-        };
-        Ok(Point {
-            value: output,
-            original_missing,
-            filled: original_missing && output.is_some(),
         })
+    }
+
+    fn commit(&mut self, change: ColumnChange) {
+        match (&self.0.transform, &mut self.0.history, change) {
+            (Transform::Simple { window }, History::Simple(mean), ColumnChange::Average(value)) => {
+                mean.commit(value, *window)
+            }
+            (
+                Transform::Weighted { weights },
+                History::Weighted(mean),
+                ColumnChange::Average(value),
+            ) => mean.commit(value, weights.len()),
+            (_, History::Exponential(mean), ColumnChange::Exponential(next)) => *mean = next,
+            (
+                Transform::Difference {
+                    order,
+                    seasonal_periods,
+                },
+                History::Difference(diff),
+                ColumnChange::Difference { seasonal, valid },
+            ) => diff.commit(*order, *seasonal_periods, seasonal, valid),
+            (_, history @ History::Forward { .. }, ColumnChange::Forward { last, filled }) => {
+                *history = History::Forward { last, filled }
+            }
+            _ => unreachable!("每步只提交自身试算的结果"),
+        }
+    }
+
+    fn discard(&mut self) {
+        match (&self.0.transform, &mut self.0.history) {
+            (_, History::Simple(mean)) => mean.discard(),
+            (Transform::Difference { order, .. }, History::Difference(diff)) => {
+                diff.discard(*order)
+            }
+            _ => {}
+        }
     }
 }

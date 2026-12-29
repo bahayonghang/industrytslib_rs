@@ -177,7 +177,8 @@ def _record_key(record, ids):
             continue
         if not isinstance(record[key], str) or not re.fullmatch('[0-9a-f]{64}', record[key]):
             raise ValueError(f'无效摘要：{key}')
-    if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only', 'passed'):
+    if record['status'] not in ('reference', 'build_verified', 'contract_verified', 'blocked', 'failed',
+                                'difference_only', 'passed'):
         raise ValueError('参考记录不得代签算法通过')
     if record['status'] in ('failed', 'blocked'):
         if not isinstance(record['reason'], str) or not record['reason'].strip():
@@ -208,7 +209,13 @@ def _case(link, record, public, controlled, packs):
     items, checksum = packs[link]
     if link == record['reference'] and record['reference_sha256'] != checksum:
         raise ValueError(f'参考包摘要不符：{link}')
-    case = items.get(record['id'] or record['scenario'], {}).get(record['branch'])
+    branch = record['branch']
+    if link == record['reference'] and link == 'references/synthetic.json':
+        from ridge_import import IMPORT, RIDGE
+        # 导入与重训共用同一套冻结输入和真值，实际输出必须来自各自分支。
+        if record['id'] == RIDGE and branch == IMPORT:
+            branch = 'rank_deficient'
+    case = items.get(record['id'] or record['scenario'], {}).get(branch)
     if not case or not case.get('outputs'):
         raise ValueError(f'失效分支：{link}')
     return case
@@ -226,18 +233,23 @@ def verify(path, ids, controlled=None, *, frozen=None):
     results = path.parent.parent
     public = frozen if frozen is not None else results
     from native import TICKETS, validate_index, validate_measurement
+    from services import ISSUES, check_observed, validate_services
     number = index['issue']
     native = number in TICKETS
+    service = number in ISSUES
     book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or number == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
-        if record['status'] == 'passed' and not native:
+        if (record['status'] == 'passed' and not native
+                or record['status'] == 'contract_verified' and not service):
             raise ValueError('参考记录不得代签算法通过')
     if native:
         validate_index(public, number, index['records'], book)
+    elif service:
+        validate_services(public, number, index['records'])
     for record in index['records']:
         key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
@@ -258,6 +270,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
                 raise ValueError(f'实际结果摘要不符：{key}')
             if native and ref is not None:
                 validate_measurement(book, record, ref, measured)
+            elif service:
+                check_observed(record['branch'], ref, measured['outputs'])
         pending += ref is None or measured is None
     return len(seen) - pending, pending
 
@@ -296,15 +310,22 @@ def _check_outputs(book, record, outputs):
             raise ValueError(f'首批输出缺少规则：{name}/{field}')
 
 
+# 只允许 #3 在锁定环境生成的可分发合成对象；不能通过替换参考包来授权反序列化。
+SYNTHETIC_JOBLIB = '4aedd1e7687c754e8488525c005baaa4c9587e90c1dfd48050f55e7f9afbf6a9'
+
+
 def verify_model(root, controlled):
     model = controlled / 'synthetic.joblib'
     if model.is_symlink() or not model.is_file():
         raise ValueError('受控目录缺少合成 Ridge 的 joblib 普通文件')
     public = load(root / 'references/synthetic.json')
     expected = public['items']['MLTrainer:regressor:Ridge']['rank_deficient']['outputs']['joblib_sha256']
+    # 返回核过摘要的同一份字节，避免校验与转换之间重开路径。
     with model.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
-            raise ValueError('合成 Ridge 的 joblib 原始字节摘要不符')
+        raw = stream.read(776)
+    if len(raw) != 775 or expected != SYNTHETIC_JOBLIB or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError('合成 Ridge 的 joblib 原始字节摘要不符')
+    return raw
 
 
 def verify_catalogs(root, directory):
@@ -353,8 +374,9 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from native import TICKETS
+    from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    missing = {2, 3, *TICKETS} - {int(p.stem) for p in paths}
+    missing = {2, 3, *TICKETS, *ISSUES} - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
     return paths

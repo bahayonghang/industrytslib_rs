@@ -6,23 +6,33 @@ from collections import Counter, defaultdict
 from typing import NamedTuple
 
 from evidence import difference, digest, load, missing_field, numerical_rule, preapproved
-from freeze import NSGA, SCAN
+from freeze import DL, NSGA, RIDGE, SCAN
 from measure import PLATFORMS, statistics
 from provenance import committed
+from ridge_import import IMPORT, verify_conversion
 from rules import VERSION
 from zdt1 import assess
 
 PREPROCESS = ('direct:preprocess:impute_forward_fill', 'direct:preprocess:series_difference',
               'direct:preprocess:smooth_moving_average')
 
+CLEANING = tuple('direct:preprocess:' + name for name in (
+    'impute_linear', 'impute_spline', 'outlier_iqr', 'outlier_zscore', 'smooth_gaussian_kernel',
+    'smooth_loess', 'smooth_median', 'smooth_quantile', 'smooth_savgol', 'smooth_spline'))
+
+
 class Ticket(NamedTuple):
     ids: tuple
     package: str
     example: str
     capability: str
+    features: tuple = ()
 
 
 TICKETS = {4: Ticket(PREPROCESS, 'its-preprocess', 'preprocess_reference', 'preprocess'),
+           5: Ticket(CLEANING, 'its-preprocess', 'clean_reference', 'preprocess'),
+           10: Ticket((RIDGE,), 'its-models', 'ridge_reference', 'train_predict', ('ridge',)),
+           11: Ticket((DL,), 'its-train', 'dlinear_reference', 'train_predict', ('dlinear',)),
            13: Ticket((NSGA,), 'its-opt', 'solver_reference', 'solve'),
            14: Ticket((SCAN,), 'its-nn', 'scan_reference', 'selective_scan')}
 SDK_VERSION = '0.1.0'
@@ -31,6 +41,10 @@ ZDT1_SHA = '753d0957632f865ec1b0dd47dc9996f495db79fb8e4874cb2c6c528a096cebb5'
 
 
 def workload(branch, inputs):
+    if branch in ('rank_deficient', IMPORT):
+        return len(inputs['windows']) + len(inputs['holdout']), 'windows'
+    if branch.startswith(('individual_', 'shared_')):
+        return len(inputs['x']), 'windows'
     if branch == ZDT1:
         return len(inputs['seeds']) * inputs['evaluations_per_seed'], 'evaluations'
     if branch == 'fixed_population':
@@ -66,6 +80,9 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
     if not preapproved(book, stamp):
         return 'difference_only', None
     ref = case['outputs']
+    if name == RIDGE and scenario == 'synthetic':
+        # 旧文件身份由离线转换验证。原生端只读版本化推理包，不应回传 joblib 摘要。
+        ref = {key: value for key, value in ref.items() if key != 'joblib_sha256'}
     if branch == ZDT1:
         if name != NSGA or scenario != 'synthetic':
             raise ValueError('随机协议只覆盖合成 ZDT1')
@@ -99,7 +116,7 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
         if field['output'] == 'exact':
             return difference(expected, actual, path, None, maximum, order)
         scope = dict(id=name, task=name.split(':')[1], output=field['output'], device='cpu',
-                     precision='float32' if name == SCAN else 'float64',
+                     precision='float32' if name in (DL, SCAN) else 'float64',
                      unit=field['unit'].replace('$sample', book['sample_units'][scenario]))
         rule = numerical_rule(book, scope)
         if rule is None:
@@ -116,6 +133,12 @@ def expected_records(root, number):
             if r['id'] in TICKETS[number].ids and not (number == 14 and r['scenario'] != 'synthetic')}
     for (_, branch, scenario), row in rows.items():
         row['applicability'] = 'CPU 短序列扫描，不含整模型' if number == 14 else f'{scenario}/{branch}'
+        row['capability'] = TICKETS[number].capability
+    if number == 10:
+        verify_conversion(root / 'references')
+        manifest = load(root / 'references/ridge-conversion.json')['manifest_sha256']
+        rows[RIDGE, IMPORT, 'synthetic'] = dict(rows[RIDGE, 'rank_deficient', 'synthetic'],
+            branch=IMPORT, capability='load_predict', applicability=f'合成 joblib 离线转换包：{manifest}')
     if number == 13:
         pack = load(root / 'references/zdt1.json')
         if digest(pack) != ZDT1_SHA:
@@ -142,10 +165,10 @@ def validate_index(root, number, records, book):
         source = expected[row['id'], row['branch'], row['scenario']]
         if (any(row[k] != source[k] for k in ('reference', 'reference_sha256', 'input_sha256',
                                              'task', 'device', 'precision', 'rule_version', 'applicability', 'related_ids'))
-                or row['implementation_version'] != SDK_VERSION or row['features']
+                or row['implementation_version'] != SDK_VERSION or row['features'] != list(TICKETS[number].features)
                 or row['rule_version'] != VERSION or row['approval'] != book['approval']
                 or not preapproved(book, row['comparison_at'])
-                or row['capability'] != TICKETS[number].capability or row['client'] != 'rust-sdk'
+                or row['capability'] != source['capability'] or row['client'] != 'rust-sdk'
                 or row['platform'] not in PLATFORMS or row['status'] not in ('passed', 'failed', 'blocked')):
             raise ValueError(f'#{number} 记录与冻结来源、适用范围或批准不匹配')
         if row['result'] is None:
@@ -183,6 +206,11 @@ def validate_index(root, number, records, book):
         if (build['source_sha256'], build['lock_sha256']) != committed(build['commit']):
             raise ValueError('源码或锁文件与声明的提交不符')
         _validate_cost(perf, perf.get('units'), perf.get('unit'))
+        if number == 11:
+            sample = perf.get('reload')
+            if not isinstance(sample, dict) or not re.fullmatch('[0-9a-f]{64}', sample.get('prediction_sha256', '')):
+                raise ValueError('缺少 DLinear 独立重载的预测摘要')
+            _validate_cost(sample, perf['units'], 'windows')
         if number == 14:
             if set(perf.get('lengths', {})) != {'7', '128', '1024', '4096'}:
                 raise ValueError('缺少扫描长度与峰值内存对照')
@@ -197,12 +225,16 @@ def _validate_cost(sample, units, unit):
         values = sample.get(key)
         if not isinstance(values, list) or len(values) != 3 or any(type(x) is not int or x <= 0 for x in values):
             raise ValueError('缺少实际耗时或峰值内存')
-    if (type(units) is not int or units <= 0 or unit not in ('steps', 'rows', 'proposals', 'evaluations')
+    if (type(units) is not int or units <= 0 or unit not in ('steps', 'rows', 'proposals', 'evaluations', 'windows')
             or any(sample.get(k) != v for k, v in statistics(sample['wall_ns'], units, unit).items())):
         raise ValueError('工作量、延迟分位或吞吐量不符')
 
 
 def validate_measurement(book, row, reference, result):
+    if row['id'] == DL:
+        checksum = row['performance']['reload']['prediction_sha256']
+        if any(digest(result['outputs'][key]) != checksum for key in ('updated_prediction', 'reloaded_prediction')):
+            raise ValueError('DLinear 独立重载预测与实测不符')
     status, errors = evaluate(book, row['id'], row['branch'], row['scenario'], reference,
                               result['outputs'], row['comparison_at'])
     if (workload(row['branch'], reference['inputs']) != (row['performance']['units'], row['performance']['unit'])

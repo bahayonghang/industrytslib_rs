@@ -1,0 +1,376 @@
+use std::fs;
+use std::path::Path;
+
+use its_core::{Error, MemoryPermit, Object, RunContext};
+use serde_json::{Value, json};
+
+use super::{Config, DLinear, ID, Named, workspace};
+use crate::{
+    Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
+    payload::{encode, payload, read_object, write},
+};
+
+mod state;
+
+#[cfg(test)]
+mod tests;
+
+fn io(error: std::io::Error) -> Error {
+    invalid("directory", error.to_string())
+}
+
+// 解析具名字段和字符串列表时，原文、解码暂存和未填满的数组同时存在。
+fn structure(
+    directory: &Path,
+    file: &FileSpec,
+    ctx: &RunContext,
+) -> Result<(Config, MemoryPermit), Error> {
+    let mut permit = ctx.reserve((file.length as usize).saturating_mul(2 * size_of::<String>()))?;
+    let config: Config = read_object(directory, file, "structure", ctx)?;
+    // 当前模型和最佳模型只持有同一份结构。
+    let bytes = size_of::<Config>()
+        + 2 * size_of::<usize>()
+        + config.channels.capacity() * size_of::<String>()
+        + config.channels.iter().map(String::capacity).sum::<usize>();
+    Ok((config, permit.split_off(bytes)?))
+}
+
+struct Partition {
+    _data: MemoryPermit,
+    _index: MemoryPermit,
+}
+
+fn tensors<T>(
+    directory: &Path,
+    file: &FileSpec,
+    field: &str,
+    ctx: &RunContext,
+    decode: impl FnOnce(&[u8]) -> candle_core::Result<T>,
+    index: impl FnOnce(&T) -> std::num::Saturating<usize>,
+) -> Result<(T, Partition), Error> {
+    let error = || {
+        Error::new(
+            "invalid_package",
+            field,
+            &file.path,
+            "张量格式、参数名称、维度或数值无效",
+        )
+    };
+    // safetensors 的前八字节给出 JSON 头长。仅对头部按元数据展开计费，
+    // 数值区另计文件、解码和构建训练变量时可能同时存在的副本。
+    let size = usize::try_from(file.length).map_err(|_| error())?;
+    let mut buffer = ctx.reserve(size.saturating_mul(3))?;
+    let bytes = payload(directory, file, ctx)?;
+    let header = u64::from_le_bytes(bytes.first_chunk().copied().ok_or_else(error)?);
+    if header > file.length - 8 {
+        return Err(error());
+    }
+    let mut metadata = ctx.reserve((header as usize).saturating_mul(2 * size_of::<String>()))?;
+    let result = decode(&bytes).map_err(|_| error())?;
+    ctx.check()?;
+    // 后续分区解码时，数值、键、映射和列投影仍由本分区持有。
+    let retained = Partition {
+        _data: buffer.split_off(size - 8 - header as usize)?,
+        _index: metadata.split_off(workspace::bytes(index(&result))?)?,
+    };
+    Ok((result, retained))
+}
+
+fn identity(directory: &Path) -> Result<&str, Error> {
+    directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("package_id", "需要有效的包目录名"))
+}
+
+/// 训练状态交给恢复器后，整组许可保留至本次恢复校验结束。
+pub struct TrainingPackage {
+    model: DLinear,
+    best: DLinear,
+    velocity: Named,
+    state: Value,
+    _partitions: [Partition; 3],
+    _structure: MemoryPermit,
+    _state: MemoryPermit,
+}
+
+impl TrainingPackage {
+    /// 一次性交付当前模型、最佳模型、动量和状态。恢复器返回前不能单独释放分区许可。
+    /// 恢复后的训练器在下一次计算时按实际工作集计费。
+    pub fn restore<T>(
+        self,
+        initialize: impl FnOnce(DLinear, DLinear, Named, Value) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        initialize(self.model, self.best, self.velocity, self.state)
+    }
+}
+
+struct Bundle {
+    model: DLinear,
+    manifest: Manifest,
+    _manifest: Option<MemoryPermit>,
+    weights: Partition,
+    _structure: MemoryPermit,
+}
+
+struct Training<'a> {
+    best: &'a DLinear,
+    velocity: &'a Named,
+    state: &'a Value,
+}
+
+fn expected<'a>(config: &'a Config, kind: PackageKind, partitions: &'a [String]) -> Expected<'a> {
+    Expected {
+        id: ID,
+        task: "forecasting",
+        implementation_version: "1",
+        kind,
+        columns: &config.channels,
+        transforms: &[],
+        partitions,
+    }
+}
+
+impl DLinear {
+    /// 写入同级临时目录，全部文件落盘且清单检查通过后再整体发布。
+    pub fn save_inference(&self, directory: &Path) -> Result<(), Error> {
+        self.save_bundle(directory, None)
+    }
+
+    /// 训练器提供已冻结的最佳模型、具名动量和逐项结构化状态。
+    pub fn save_training(
+        &self,
+        directory: &Path,
+        best: &DLinear,
+        velocity: &Named,
+        state: &Value,
+    ) -> Result<(), Error> {
+        if self.config() != best.config() {
+            return Err(invalid("best", "最佳模型结构与当前模型不一致"));
+        }
+        self.save_bundle(
+            directory,
+            Some(Training {
+                best,
+                velocity,
+                state,
+            }),
+        )
+    }
+
+    fn save_bundle(&self, directory: &Path, training: Option<Training<'_>>) -> Result<(), Error> {
+        if directory.try_exists().map_err(io)? {
+            return Err(invalid("directory", "不能覆盖已存在的包"));
+        }
+        let parent = directory
+            .parent()
+            .ok_or_else(|| invalid("directory", "缺少父目录"))?;
+        let temporary = tempfile::tempdir_in(parent).map_err(io)?;
+        let dir = temporary.path();
+        let structure = write(dir, "structure.json", &encode("structure", self.config())?)?;
+        let bytes = self
+            .encode()
+            .map_err(|_| invalid("weights", "无法编码模型权重"))?;
+        let weights = write(dir, "weights.safetensors", &bytes)?;
+        let mut manifest = json!({
+            "schema_version":1, "package_id":identity(directory)?, "kind":"inference",
+            "id":ID, "task":"forecasting", "implementation_version":"1", "structure_version":1,
+            "columns":self.config().channels, "structure":structure, "transforms":[],
+            "partitions":[{"name":"weights", "file":weights}],
+        });
+        let mut partitions = vec!["weights".into()];
+        let mut kind = PackageKind::Inference;
+        if let Some(training) = training {
+            kind = PackageKind::Training;
+            partitions.push("best".into());
+            manifest["kind"] = json!("training");
+            let best = training
+                .best
+                .encode()
+                .map_err(|_| invalid("best", "无法编码最佳模型权重"))?;
+            let file = write(dir, "best.safetensors", &best)?;
+            manifest["partitions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"best", "file":file}));
+            let velocity = safetensors::serialize(training.velocity, None)
+                .map_err(|_| invalid("optimizer", "无法编码优化器动量"))?;
+            let mut files = json!({"optimizer":write(dir, "optimizer.safetensors", &velocity)?});
+            for name in [
+                "scheduler",
+                "scaler",
+                "rng",
+                "sampler",
+                "progress",
+                "selection",
+                "snapshot",
+                "config",
+            ] {
+                let value = training
+                    .state
+                    .get(name)
+                    .ok_or_else(|| invalid(name, "缺少训练状态"))?;
+                files[name] = write(dir, &format!("{name}.json"), &encode(name, value)?)?;
+            }
+            manifest["training_state"] = files;
+        }
+        write(dir, MANIFEST, &encode(MANIFEST, &manifest)?)?;
+        check_package(dir, &expected(self.config(), kind, &partitions))?;
+        fs::rename(dir, directory).map_err(io)
+    }
+
+    /// 上下文限制包校验与解码工作区，模型在计算时按实际参数计入工作集。
+    pub fn load_inference(
+        directory: &Path,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        let bundle = Self::load_bundle(
+            directory,
+            &expected(config, PackageKind::Inference, &["weights".into()]),
+            config,
+            ctx,
+        )?;
+        Ok(bundle.model)
+    }
+
+    pub fn load_training(
+        directory: &Path,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<TrainingPackage, Error> {
+        let Bundle {
+            model,
+            manifest,
+            _manifest,
+            weights,
+            _structure,
+        } = Self::load_bundle(
+            directory,
+            &expected(
+                config,
+                PackageKind::Training,
+                &["weights".into(), "best".into()],
+            ),
+            config,
+            ctx,
+        )?;
+        let (best, best_permit) = tensors(
+            directory,
+            &manifest.partitions[1].0.file.0,
+            "best",
+            ctx,
+            |bytes| {
+                let weights =
+                    candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?;
+                model.with_parameters(weights.into_iter().collect())
+            },
+            workspace::model_index,
+        )?;
+        let files = manifest
+            .training_state
+            .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
+        let (velocity, velocity_permit) = tensors(
+            directory,
+            &files.optimizer.0,
+            "optimizer",
+            ctx,
+            |bytes| {
+                let velocity: Named =
+                    candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?
+                        .into_iter()
+                        .collect();
+                if !velocity.is_empty()
+                    && !model
+                        .parameters()
+                        .same_shapes(super::NamedView::from(&velocity))
+                {
+                    candle_core::bail!("动量的参数名或形状与模型不符")
+                }
+                for value in velocity.values() {
+                    super::check_finite(value)?;
+                }
+                Ok(velocity)
+            },
+            workspace::named_index,
+        )?;
+        let sections = [
+            ("scheduler", files.scheduler),
+            ("scaler", files.scaler),
+            ("rng", files.rng),
+            ("sampler", files.sampler),
+            ("progress", files.progress),
+            ("selection", files.selection),
+            ("snapshot", files.snapshot),
+            ("config", files.config),
+        ];
+        // 前面解码的状态对象会保留到最后一个分区完成。一次预留所有对象、键和解析暂存。
+        let state_bytes = sections
+            .iter()
+            .try_fold(0usize, |total, (_, Object(file))| {
+                total.checked_add(usize::try_from(file.length).ok()?)
+            })
+            .ok_or_else(|| invalid("training_state", "训练状态大小溢出"))?;
+        let state_permit = ctx.reserve(state_bytes.saturating_mul(4 * size_of::<Value>()))?;
+        let mut state = json!({});
+        for (name, Object(file)) in sections {
+            state[name] = state::decode(&payload(directory, &file, ctx)?).map_err(|_| {
+                Error::new(
+                    "invalid_package",
+                    name,
+                    &file.path,
+                    "训练状态不是有效的 JSON 或存在重复字段",
+                )
+            })?;
+        }
+        ctx.check()?;
+        Ok(TrainingPackage {
+            model,
+            best,
+            velocity,
+            state,
+            _partitions: [weights, best_permit, velocity_permit],
+            _structure,
+            _state: state_permit,
+        })
+    }
+
+    fn load_bundle(
+        directory: &Path,
+        wanted: &Expected<'_>,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<Bundle, Error> {
+        ctx.check()?;
+        let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx))?;
+        #[cfg(test)]
+        tests::replace_after_check(directory);
+        if manifest.package_id != identity(directory)? {
+            return Err(invalid("package_id", "包目录与发布标识不符"));
+        }
+        let (structure, _structure) = structure(directory, &manifest.structure.0, ctx)?;
+        if structure != *config {
+            return Err(Error::new(
+                "invalid_package",
+                "structure",
+                manifest.structure.0.path,
+                "模型结构与配置不一致",
+            ));
+        }
+        let (model, weights) = tensors(
+            directory,
+            &manifest.partitions[0].0.file.0,
+            "weights",
+            ctx,
+            |bytes| Self::decode(structure, bytes),
+            workspace::model_index,
+        )?;
+        Ok(Bundle {
+            model,
+            manifest,
+            _manifest: permit,
+            weights,
+            _structure,
+        })
+    }
+}

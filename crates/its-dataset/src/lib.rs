@@ -1,10 +1,12 @@
 //! 单实体、单连续工况段的监督窗口。窗口只存锚点，批次才按该锚点还原历史。
 mod batch;
+mod decision;
 mod decode;
 mod fit;
 mod prefix;
 
 pub use batch::{Batch, Batches, Cell};
+pub use decision::{Boundary, Decision, DecisionPlan, InvalidReason};
 pub use fit::{Fitted, SavedDataset, Stats};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_data::{Observation, Reading, Snapshot};

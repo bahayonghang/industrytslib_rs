@@ -1,0 +1,463 @@
+//! Ridge 的单源时序适配。窗口维序为样本、时间、通道，矩阵按行展平。
+
+use its_core::{Error, MemoryPermit, RunContext};
+use its_ml::ridge::{Matrix, Ridge, Values, column_mean};
+use serde::{Deserialize, Serialize};
+
+mod package;
+
+pub const ID: &str = "MLTrainer:regressor:Ridge";
+
+fn invalid(field: &str, reason: &str) -> Error {
+    Error::new("invalid_ridge", field, ID, reason)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Solver {
+    Svd,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Structure {
+    pub seq_len: usize,
+    pub pred_len: usize,
+    pub target_columns: Vec<String>,
+    pub alpha: f64,
+    pub fit_intercept: bool,
+    pub solver: Solver,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Space {
+    Raw,
+    Standardized,
+}
+
+/// 按输入列顺序保存总体标准差（近常量列取 1），拟合区间为左闭右开行号。
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Standardize {
+    pub fit_range: [usize; 2],
+    pub mean: Vec<f64>,
+    pub scale: Vec<f64>,
+}
+
+/// 标准化参数与其底层分配共同持有，仅可借用。
+#[derive(Debug)]
+pub struct FittedStandardize {
+    params: Standardize,
+    _permit: MemoryPermit,
+}
+
+impl std::ops::Deref for FittedStandardize {
+    type Target = Standardize;
+
+    fn deref(&self) -> &Standardize {
+        &self.params
+    }
+}
+
+fn overflow() -> Error {
+    invalid("shape", "工作区字节数溢出")
+}
+
+impl Standardize {
+    pub fn into_fitted(self, ctx: &RunContext) -> Result<FittedStandardize, Error> {
+        self.fitted(ctx, |n| ctx.reserve(n))
+    }
+
+    fn fitted(
+        self,
+        ctx: &RunContext,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+    ) -> Result<FittedStandardize, Error> {
+        let bytes = self
+            .mean
+            .capacity()
+            .checked_add(self.scale.capacity())
+            .and_then(|n| n.checked_mul(size_of::<f64>()))
+            .ok_or_else(overflow)?;
+        let permit = reserve(bytes)?;
+        self.validate(ctx)?;
+        Ok(FittedStandardize {
+            params: self,
+            _permit: permit,
+        })
+    }
+
+    pub fn fit(
+        rows: &[Vec<f64>],
+        fit_range: [usize; 2],
+        ctx: &RunContext,
+    ) -> Result<FittedStandardize, Error> {
+        ctx.check()?;
+        let [start, end] = fit_range;
+        let training = rows
+            .get(start..end)
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| invalid("fit_range", "训练区为空或越界"))?;
+        let width = training[0].len();
+        for block in training.chunks(4096) {
+            ctx.check()?;
+            if width == 0 || block.iter().any(|row| row.len() != width) {
+                return Err(invalid("columns", "训练区列数为空或不一致"));
+            }
+        }
+        let permit = ctx.reserve(
+            width
+                .checked_mul(2 * size_of::<f64>())
+                .ok_or_else(overflow)?,
+        )?;
+        let mut mean = Vec::with_capacity(width);
+        let mut scale = Vec::with_capacity(width);
+        let n = training.len() as f64;
+        let roundoff = n * f64::EPSILON;
+        for j in 0..width {
+            let column = training.iter().map(|row| row[j]);
+            let center = column_mean(column.clone(), ctx)?;
+            let mut residual = 0.;
+            let mut squares = 0.;
+            for (i, value) in column.enumerate() {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                let delta = value - center;
+                residual += delta;
+                squares += delta * delta;
+            }
+            // 均值舍入使离差和不再为零，按 StandardScaler 的两遍算法修正总体方差。
+            let variance = (squares - residual * residual / n) / n;
+            let bound = roundoff * variance + (roundoff * center).powi(2);
+            mean.push(center);
+            scale.push(if variance.is_finite() && variance <= bound {
+                1.
+            } else {
+                variance.sqrt()
+            });
+        }
+        let transform = Self {
+            fit_range,
+            mean,
+            scale,
+        };
+        transform.validate(ctx)?;
+        Ok(FittedStandardize {
+            params: transform,
+            _permit: permit,
+        })
+    }
+
+    fn validate(&self, ctx: &RunContext) -> Result<(), Error> {
+        if self.fit_range[0] >= self.fit_range[1] {
+            return Err(invalid("fit_range", "拟合区间必须非空且有序"));
+        }
+        if self.scale.len() != self.mean.len() {
+            return Err(invalid("scale", "每个输入列需要一个正有限缩放值"));
+        }
+        for (i, (mean, scale)) in self.mean.iter().zip(&self.scale).enumerate() {
+            if i.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            if !mean.is_finite() {
+                return Err(invalid("mean", "每个输入列需要一个有限均值"));
+            }
+            if !scale.is_finite() || *scale <= 0. {
+                return Err(invalid("scale", "每个输入列需要一个正有限缩放值"));
+            }
+        }
+        ctx.check()
+    }
+}
+
+#[derive(Debug)]
+pub struct RidgePlan {
+    columns: Vec<String>,
+    structure: Structure,
+    transform: FittedStandardize,
+    targets: Vec<usize>,
+    _permit: MemoryPermit,
+}
+
+impl RidgePlan {
+    pub fn new(
+        columns: Vec<String>,
+        structure: Structure,
+        transform: FittedStandardize,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        Self::build(columns, structure, transform, ctx, |n| ctx.reserve(n))
+    }
+
+    fn build(
+        columns: Vec<String>,
+        structure: Structure,
+        transform: FittedStandardize,
+        ctx: &RunContext,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+    ) -> Result<Self, Error> {
+        ctx.check()?;
+        let mut bytes = structure
+            .target_columns
+            .len()
+            .checked_mul(size_of::<usize>())
+            .ok_or_else(overflow)?;
+        for names in [&columns, &structure.target_columns] {
+            bytes = bytes
+                .checked_add(names.capacity() * size_of::<String>())
+                .ok_or_else(overflow)?;
+            for (i, name) in names.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                bytes = bytes.checked_add(name.capacity()).ok_or_else(overflow)?;
+            }
+        }
+        let scratch = columns.len().max(structure.target_columns.len()) * size_of::<&String>();
+        let mut permit = reserve(bytes.checked_add(scratch).ok_or_else(overflow)?)?;
+        for (field, names, steps) in [
+            ("columns", &columns, structure.seq_len),
+            (
+                "target_columns",
+                &structure.target_columns,
+                structure.pred_len,
+            ),
+        ] {
+            ctx.check()?;
+            let mut sorted: Vec<_> = names.iter().collect();
+            sorted.sort_unstable();
+            if names.is_empty()
+                || names.iter().any(|n| n.trim().is_empty())
+                || sorted.windows(2).any(|w| w[0] == w[1])
+            {
+                return Err(invalid(field, "列名不能为空或重复"));
+            }
+            if steps == 0
+                || steps
+                    .checked_mul(names.len())
+                    .is_none_or(|n| std::alloc::Layout::array::<f64>(n).is_err())
+            {
+                return Err(invalid(field, "窗口维度为空或溢出"));
+            }
+        }
+        if !structure.alpha.is_finite() || structure.alpha < 0. {
+            return Err(invalid("alpha", "正则系数必须是非负有限数"));
+        }
+        if transform.mean.len() != columns.len() {
+            return Err(invalid("mean", "每个输入列需要一个有限均值"));
+        }
+        let mut targets = Vec::with_capacity(structure.target_columns.len());
+        for name in &structure.target_columns {
+            ctx.check()?;
+            let index = columns
+                .iter()
+                .position(|column| column == name)
+                .ok_or_else(|| invalid("target_columns", "目标列缺少对应的训练区变换"))?;
+            targets.push(index);
+        }
+        ctx.check()?;
+        Ok(Self {
+            columns,
+            structure,
+            transform,
+            targets,
+            _permit: permit.split_off(bytes)?,
+        })
+    }
+
+    pub fn design(
+        &self,
+        windows: &[Vec<Vec<f64>>],
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<Values, Error> {
+        self.validate_samples(windows, false, ctx)?;
+        let mut values = Values::zeros(windows.len(), self.input_size(), ctx)?;
+        self.flatten(windows, space, false, &mut values, ctx)?;
+        Ok(values)
+    }
+
+    pub fn labels(
+        &self,
+        targets: &[Vec<Vec<f64>>],
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<Values, Error> {
+        self.validate_samples(targets, true, ctx)?;
+        let mut values = Values::zeros(targets.len(), self.output_size(), ctx)?;
+        self.flatten(targets, space, true, &mut values, ctx)?;
+        Ok(values)
+    }
+
+    fn shape(&self, labels: bool) -> (&'static str, usize, usize) {
+        if labels {
+            ("targets", self.structure.pred_len, self.targets.len())
+        } else {
+            ("windows", self.structure.seq_len, self.columns.len())
+        }
+    }
+
+    fn validate_samples(
+        &self,
+        samples: &[Vec<Vec<f64>>],
+        labels: bool,
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        ctx.check()?;
+        let (field, steps, channels) = self.shape(labels);
+        let length = samples
+            .first()
+            .ok_or_else(|| invalid(field, "缺少样本"))?
+            .len();
+        if length < steps || (!labels && length != steps) {
+            return Err(invalid(field, "时间步数与窗口定义不匹配"));
+        }
+        for sample in samples {
+            if sample.len() != length {
+                return Err(invalid(field, "样本时间步不一致"));
+            }
+            for rows in sample.chunks(4096) {
+                ctx.check()?;
+                if rows.iter().any(|row| row.len() != channels) {
+                    return Err(invalid(field, "样本通道数不一致"));
+                }
+            }
+        }
+        ctx.check()
+    }
+
+    fn flatten(
+        &self,
+        samples: &[Vec<Vec<f64>>],
+        space: Space,
+        labels: bool,
+        flat: &mut [f64],
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        let (field, steps, _) = self.shape(labels);
+        let mut index = 0usize;
+        for sample in samples {
+            // 标签可含历史，训练只截取末尾 pred_len 步；每步保持目标列顺序。
+            for row in &sample[sample.len() - steps..] {
+                for (i, &value) in row.iter().enumerate() {
+                    if index.is_multiple_of(4096) {
+                        ctx.check()?;
+                    }
+                    let value = match space {
+                        Space::Standardized => value,
+                        Space::Raw => {
+                            let j = if labels { self.targets[i] } else { i };
+                            (value - self.transform.mean[j]) / self.transform.scale[j]
+                        }
+                    };
+                    if !value.is_finite() {
+                        return Err(invalid(field, "样本存在非有限值"));
+                    }
+                    flat[index] = value;
+                    index += 1;
+                }
+            }
+        }
+        ctx.check()
+    }
+
+    fn input_size(&self) -> usize {
+        self.structure.seq_len * self.columns.len()
+    }
+
+    fn output_size(&self) -> usize {
+        self.structure.pred_len * self.targets.len()
+    }
+
+    /// 只用 design 和 labels 得到的标准化矩阵拟合，不接收测试窗口。
+    pub fn fit(
+        self,
+        design: &[f64],
+        labels: &[f64],
+        ctx: &RunContext,
+    ) -> Result<RidgeModel, Error> {
+        let regression = Ridge::fit(
+            Matrix::new(design, self.input_size(), ctx)?,
+            Matrix::new(labels, self.output_size(), ctx)?,
+            self.structure.alpha,
+            self.structure.fit_intercept,
+            ctx,
+        )?;
+        Ok(RidgeModel {
+            plan: self,
+            regression,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct RidgeModel {
+    plan: RidgePlan,
+    regression: Ridge,
+}
+
+impl RidgeModel {
+    pub fn plan(&self) -> &RidgePlan {
+        &self.plan
+    }
+
+    pub fn coefficients(&self) -> &[Vec<f64>] {
+        self.regression.coefficients()
+    }
+
+    pub fn intercept(&self) -> &[f64] {
+        self.regression.intercept()
+    }
+
+    /// 由标准化后的行连续矩阵预测，输出仍在标准化空间。
+    pub fn predict_standardized(&self, design: &[f64], ctx: &RunContext) -> Result<Values, Error> {
+        self.regression
+            .predict(Matrix::new(design, self.plan.input_size(), ctx)?, ctx)
+    }
+
+    /// 输入原始窗口，按预测步、目标列输出原始单位的预测。
+    pub fn predict(
+        &self,
+        columns: &[String],
+        windows: &[Vec<Vec<f64>>],
+        ctx: &RunContext,
+    ) -> Result<Values, Error> {
+        ctx.check()?;
+        if columns != self.plan.columns {
+            return Err(invalid("columns", "输入列名或顺序与训练时不一致"));
+        }
+        self.plan.validate_samples(windows, false, ctx)?;
+        let values = self.regression.predict_with(windows.len(), ctx, |i, row| {
+            self.plan
+                .flatten(&windows[i..=i], Space::Raw, false, row, ctx)
+        })?;
+        self.inverse(values, ctx)
+    }
+
+    /// 特征已经标准化时不再二次缩放，只对目标做反变换。
+    pub fn predict_original_units(
+        &self,
+        design: &[f64],
+        ctx: &RunContext,
+    ) -> Result<Values, Error> {
+        let values = self.predict_standardized(design, ctx)?;
+        self.inverse(values, ctx)
+    }
+
+    fn inverse(&self, mut values: Values, ctx: &RunContext) -> Result<Values, Error> {
+        for step in values.chunks_exact_mut(self.plan.targets.len()) {
+            for (i, (value, &j)) in step.iter_mut().zip(&self.plan.targets).enumerate() {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                *value = *value * self.plan.transform.scale[j] + self.plan.transform.mean[j];
+                if !value.is_finite() {
+                    return Err(invalid("prediction", "反变换结果超出有限数范围"));
+                }
+            }
+        }
+        ctx.check()?;
+        Ok(values)
+    }
+}

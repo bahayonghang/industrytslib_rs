@@ -125,6 +125,22 @@ fn package_is_closed_to_unknown_fields_aliases_and_extra_files() {
 }
 
 #[test]
+fn nested_files_share_only_declared_directories() {
+    let mut package = Package::inference();
+    let prefix = "模型/分区/层";
+    let folder = package.dir.join(prefix);
+    fs::create_dir_all(&folder).unwrap();
+    for name in ["model", "scale"] {
+        fs::rename(package.dir.join(name), folder.join(name)).unwrap();
+    }
+    package.manifest["structure"] = file(&format!("{prefix}/model"));
+    package.manifest["transforms"][0]["file"] = file(&format!("{prefix}/scale"));
+    package.check(PackageKind::Inference).unwrap();
+    fs::create_dir(folder.join("undeclared")).unwrap();
+    package.rejects(PackageKind::Inference, "files");
+}
+
+#[test]
 fn requires_one_manifest_with_no_trailing_document_or_duplicate_key() {
     let package = Package::inference();
     let path = package.dir.join("manifest.json");

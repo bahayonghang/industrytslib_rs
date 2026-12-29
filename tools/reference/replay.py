@@ -3,14 +3,16 @@
 import argparse
 import hashlib
 import json
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 from build import executable, receipts
 from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
                       load, preapproved, resolve_output, save, verify, verify_freeze)
-from measure import HOST, checksum, describe, measure, statistics
+from measure import HOST, checksum, describe, measure, run, statistics
 from native import TICKETS, evaluate, expected_records, workload
+from ridge_import import IMPORT, PACKAGE
 from rules import VERSION
 
 
@@ -18,16 +20,36 @@ def current_time():
     return datetime.now(UTC).isoformat()
 
 
-def run_case(program, request, case, build, number, branch, *, scratch=None):
+def reload_dlinear(program, request, inputs, expected, scratch):
+    config = {key: inputs['config'][key] for key in ('seq_len', 'pred_len', 'moving_avg')}
+    config.update(channels=inputs['channels'], individual=inputs['individual'])
+    features = encode(dict(config=config, x=inputs['x'])).encode()
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        package = Path(folder) / 'updated'
+        saved, _, _ = run([program, '--export', package], request, scratch=scratch)
+        data, sample = measure(program, features, '--predict', package, scratch=scratch)
+    result = json.loads(data, parse_constant=_reject_number)
+    if (digest(result) != digest(expected['updated_prediction'])
+            or digest(result) != digest(expected['reloaded_prediction'])
+            or digest(json.loads(saved, object_pairs_hook=_unique, parse_constant=_reject_number)) != digest(expected)):
+        raise ValueError('独立重载与更新后的预测不一致')
+    return dict(**sample, **statistics(sample['wall_ns'], len(inputs['x']), 'windows'),
+                prediction_sha256=digest(result))
+
+
+def run_case(program, request, case, build, number, branch, *, scratch=None, args=()):
     stage = 'execution'
     try:
-        data, cost = measure(program, request, scratch=scratch)
+        data, cost = measure(program, request, *args, scratch=scratch)
         stage = 'outputs'
         outputs = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
         if not isinstance(outputs, dict) or not outputs:
             raise ValueError('原生结果不是非空对象')
         digest(outputs)
         cost.update(statistics(cost['wall_ns'], *workload(branch, case['inputs'])))
+        if number == 11:
+            stage = 'reload'
+            cost['reload'] = reload_dlinear(program, request, case['inputs'], outputs, scratch)
         if number == 14:
             cost['lengths'] = {}
             for length in (7, 128, 1024, 4096):
@@ -58,11 +80,13 @@ def collect(root, binary, public, private, number, book, build):
         case = _case(source['reference'], source, root, private, sources)
         if digest(case['inputs']) != source['input_sha256']:
             raise ValueError(f'输入摘要不同：{name}/{branch}')
-        request = encode(dict(id=name, branch=branch, inputs=case['inputs'])).encode()
+        args = ('--package', root / 'references' / PACKAGE) if branch == IMPORT else ()
+        request = encode(dict(id=name, branch='rank_deficient' if branch == IMPORT else branch,
+                              inputs=case['inputs'])).encode()
         if not preapproved(book, current_time()):
             raise ValueError('生成结果前必须有有效预批')
         outputs, performance, failure = run_case(program, request, case, hardware, number, branch,
-                                                 scratch=private if controlled else None)
+                                                 scratch=private if controlled else None, args=args)
         stamp = current_time()
         metadata = dict(client='rust-sdk', batch=private_name.removesuffix('.json'), comparison_at=stamp,
                         platform=HOST, input_sha256=source['input_sha256'], performance=performance)
@@ -80,7 +104,7 @@ def collect(root, binary, public, private, number, book, build):
                f'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue {number}')
         if controlled:
             cmd += ' --controlled "$PRIVATE"'
-        records.append({**source, **metadata, 'capability': TICKETS[number].capability,
+        records.append({**source, **metadata,
                         'implementation_version': build['version'], 'features': build['features'],
                         'approval': book['approval'], 'command': cmd, 'status': status, 'error': errors,
                         'reason': reason, 'result': link, 'result_sha256': output_sha})

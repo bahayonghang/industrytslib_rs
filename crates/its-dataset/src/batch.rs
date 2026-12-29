@@ -1,7 +1,7 @@
-use super::{Binding, Dataset, Partition, allocated, invalid, prefix::Scaling};
-use its_core::{Error, MemoryPermit};
+use super::{Binding, Dataset, Input, Partition, allocated, invalid, prefix::Scaling};
+use its_core::{Error, MemoryPermit, RunContext};
 use its_data::Reading;
-use its_preprocess::ColumnState;
+use its_preprocess::{ColumnState, Transform};
 
 /// `raw` 区分未发布、空值、坏质量和非有限；`value` 的存在性即变换后有效掩码。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -36,6 +36,65 @@ impl Cell {
             filled: false,
             value,
         })
+    }
+}
+
+/// 监督批次和无标签决策共用同一条因果路径。每个锚点按自己的可见版本预热。
+pub(super) struct HistoryGrid<'a> {
+    pub anchor: i64,
+    pub first: i64,
+    pub floor: i64,
+    pub step: i64,
+    pub width: usize,
+    pub ctx: &'a RunContext,
+}
+
+impl HistoryGrid<'_> {
+    // 校验与取值必须从同一格开始，窗口之外只消耗当前特征所需的预热区。
+    pub(super) fn start(&self, input: &Input<'_>) -> Result<i64, Error> {
+        let available = ((self.first - self.floor) / self.step) as usize;
+        let start = self.first - input.warmup.min(available) as i64 * self.step;
+        let source = input.binding.source;
+        if start < source.samples().start {
+            return Err(Error::new(
+                "history_expired",
+                "samples",
+                source.source(),
+                "历史或变换预热早于保留范围，须从可验证历史重建",
+            ));
+        }
+        Ok(start)
+    }
+
+    pub fn write_column(
+        &self,
+        input: &Input<'_>,
+        transforms: &[Transform],
+        scale: Scaling,
+        out: &mut [Cell],
+    ) -> Result<(), Error> {
+        let mut grid = self.start(input)?;
+        let mut states = allocated(transforms.len())?;
+        for transform in transforms {
+            states.push(ColumnState::new(transform.clone())?);
+        }
+        loop {
+            self.ctx.check()?;
+            let mut cell = Cell::read(input.binding, grid, self.anchor, scale)?;
+            for state in &mut states {
+                let point = state.update(cell.value)?;
+                cell.value = point.value;
+                cell.filled |= point.filled;
+            }
+            if grid >= self.first {
+                let offset = ((grid - self.first) / self.step) as usize;
+                out[offset * self.width] = cell;
+            }
+            if grid == self.anchor {
+                return Ok(());
+            }
+            grid += self.step;
+        }
     }
 }
 
@@ -118,33 +177,21 @@ impl<'a> Dataset<'a> {
                 Partition::Validation => (cfg.train_end, cfg.validation_end),
                 Partition::Test => (cfg.validation_end, range.end),
             };
-            let floor = if cfg.strict { left } else { range.start };
+            let grid = HistoryGrid {
+                anchor,
+                first,
+                floor: if cfg.strict { left } else { range.start },
+                step,
+                width,
+                ctx: &self.context,
+            };
             for (k, input) in self.inputs.iter().enumerate() {
-                // 各锚点可见的版本不同，不得沿用更晚锚点的滚动状态。
-                let transforms = &cfg.features[k].transforms;
-                let mut states = allocated(transforms.len())?;
-                for transform in transforms {
-                    states.push(ColumnState::new(transform.clone())?);
-                }
-                let scale = self.prefixes.feature(index, k, cfg, &self.fit.features[k]);
-                let mut grid = anchor.saturating_sub(input.lookback(cfg)).max(floor);
-                loop {
-                    self.context.check()?;
-                    let mut cell = Cell::read(input.binding, grid, anchor, scale)?;
-                    for state in &mut states {
-                        let point = state.update(cell.value)?;
-                        cell.value = point.value;
-                        cell.filled |= point.filled;
-                    }
-                    if grid >= first {
-                        let offset = ((grid - first) / step) as usize;
-                        history[(b * cfg.history + offset) * width + k] = cell;
-                    }
-                    if grid == anchor {
-                        break;
-                    }
-                    grid += step;
-                }
+                grid.write_column(
+                    input,
+                    &cfg.features[k].transforms,
+                    self.prefixes.feature(index, k, cfg, &self.fit.features[k]),
+                    &mut history[b * cfg.history * width + k..],
+                )?;
             }
             let cutoff = right - 1;
             for j in 1..=cfg.horizon {

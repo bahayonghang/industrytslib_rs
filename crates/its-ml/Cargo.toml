@@ -1,0 +1,18 @@
+[package]
+name = "its-ml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+ridge = ["dep:its-core", "dep:faer"]
+
+[dependencies]
+its-core = { workspace = true, optional = true }
+faer = { workspace = true, optional = true }
+
+[[test]]
+name = "ridge"
+required-features = ["ridge"]

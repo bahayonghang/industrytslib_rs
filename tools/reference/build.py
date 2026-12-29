@@ -52,10 +52,7 @@ def executable(binary, number):
     return binary / (TICKETS[number].example + ('.exe' if sys.platform == 'win32' else ''))
 
 
-def build(build_path):
-    identity = source()
-    tool = toolchain()
-    target = PLATFORMS[HOST].target
+def compiler_tools(build_path=None):
     env = os.environ.copy()
     for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CUDA_PATH', 'CUDA_HOME',
                 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTDOC'):
@@ -66,34 +63,50 @@ def build(build_path):
     suffix = '.exe' if sys.platform == 'win32' else ''
     tools = Path(sysroot) / 'bin'
     env['RUSTC'] = str(tools / ('rustc' + suffix))
-    command = [str(tools / ('cargo' + suffix)), 'build', '--release', '--locked', '--no-default-features',
+    return str(tools / ('cargo' + suffix)), env
+
+
+def build(build_path):
+    identity = source()
+    tool = toolchain()
+    target = PLATFORMS[HOST].target
+    cargo, env = compiler_tools(build_path)
+    command = [cargo, 'build', '--release', '--locked', '--no-default-features',
                '--target', target, '--target-dir', str(target_dir(tool)), '--examples',
                '--message-format=json-render-diagnostics']
-    for ticket in TICKETS.values():
-        command.extend(['-p', ticket.package])
-    messages = subprocess.check_output(command, cwd=ROOT, env=env)
+    # 按特性分次构建，避免 DLinear 把 Candle 带进扫描，或让 Ridge 链接神经网络。
+    groups = {}
+    for number, ticket in TICKETS.items():
+        groups.setdefault(ticket.features, {})[ticket.example] = number
     artifacts = {}
-    targets = {ticket.example: n for n, ticket in TICKETS.items()}
-    for line in messages.splitlines():
-        message = json.loads(line)
-        if message['reason'] != 'compiler-artifact' or message['target']['kind'] != ['example']:
-            continue
-        name = message['target']['name']
-        if name not in targets:
-            continue
-        n = targets[name]
-        profile = message['profile']
-        expected = ROOT / 'crates' / TICKETS[n].package / 'Cargo.toml'
-        path = executable(directory(tool), n)
-        if (name in artifacts or Path(message['manifest_path']).resolve() != expected.resolve()
-                or not message['package_id'].endswith('#' + SDK_VERSION) or message['features']
-                or profile['test'] or profile['debug_assertions'] or profile['opt_level'] != '3'
-                or not message['executable'] or Path(message['executable']).resolve() != path):
-            raise ValueError(f'构建来源或 release 配置不符：{name}')
-        artifacts[name] = dict(**identity, **tool, target=target,
-                               package=TICKETS[n].package, version=SDK_VERSION, features=message['features'],
-                               profile='release', binary_sha256=sha256(path))
-    if artifacts.keys() != targets.keys() or source() != identity:
+    for features, targets in groups.items():
+        options = []
+        for package in sorted({TICKETS[n].package for n in targets.values()}):
+            options.extend(['-p', package])
+            for feature in features:
+                options.extend(['--features', f'{package}/{feature}'])
+        messages = subprocess.check_output(command + options, cwd=ROOT, env=env)
+        for line in messages.splitlines():
+            message = json.loads(line)
+            if message['reason'] != 'compiler-artifact' or message['target']['kind'] != ['example']:
+                continue
+            name = message['target']['name']
+            if name not in targets:
+                continue
+            n = targets[name]
+            profile = message['profile']
+            expected = ROOT / 'crates' / TICKETS[n].package / 'Cargo.toml'
+            path = executable(directory(tool), n)
+            if (name in artifacts or Path(message['manifest_path']).resolve() != expected.resolve()
+                    or not message['package_id'].endswith('#' + SDK_VERSION)
+                    or message['features'] != list(features)
+                    or profile['test'] or profile['debug_assertions'] or profile['opt_level'] != '3'
+                    or not message['executable'] or Path(message['executable']).resolve() != path):
+                raise ValueError(f'构建来源或 release 配置不符：{name}')
+            artifacts[name] = dict(**identity, **tool, target=target,
+                                   package=TICKETS[n].package, version=SDK_VERSION, features=message['features'],
+                                   profile='release', binary_sha256=sha256(path))
+    if len(artifacts) != len(TICKETS) or source() != identity:
         raise ValueError('缺少原生示例或构建期间源码发生变更')
     save(directory(tool) / 'build.json', artifacts)
     print(f'{target}：已登记 {len(artifacts)} 个 release 示例，源码 {identity["commit"]}')
@@ -112,7 +125,8 @@ def receipts(binary, numbers):
         row = records[TICKETS[n].example]
         if (any(row[key] != value for key, value in current.items())
                 or row['target'] != PLATFORMS[HOST].target or row['package'] != TICKETS[n].package
-                or row['profile'] != 'release' or row['version'] != SDK_VERSION or row['features']
+                or row['profile'] != 'release' or row['version'] != SDK_VERSION
+                or row['features'] != list(TICKETS[n].features)
                 or row['binary_sha256'] != sha256(executable(binary, n))):
             raise ValueError(f'#{n} 构建回执与当前源码、锁文件或二进制不符')
     return records

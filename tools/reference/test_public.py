@@ -94,6 +94,35 @@ class ReleasedPackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'joblib'):
                     verify_model(ROOT / 'evidence', root)
 
+    def test_untrusted_joblib_is_rejected_before_loading_or_creating_a_package(self):
+        from ridge_import import convert
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private, output = root / 'private', root / 'out'
+            private.mkdir()
+            (private / 'synthetic.joblib').write_bytes(b'not the frozen model')
+            with self.assertRaisesRegex(ValueError, 'joblib.*摘要'):
+                convert(private, output)
+            self.assertFalse(output.exists())
+
+    def test_public_ridge_mapping_rejects_a_substituted_transform_or_missing_weights(self):
+        from ridge_import import verify_conversion
+        with tempfile.TemporaryDirectory() as directory:
+            refs = Path(directory) / 'references'
+            shutil.copytree(ROOT / 'evidence/references', refs)
+            package = verify_conversion(refs)
+            transform = package / 'transform.json'
+            original = transform.read_bytes()
+            changed = load(transform)
+            changed['scale'][1] *= 2
+            save(transform, changed)
+            with self.assertRaisesRegex(ValueError, 'transform.json'):
+                verify_conversion(refs)
+            transform.write_bytes(original)
+            (package / 'weights.json').unlink()
+            with self.assertRaisesRegex(ValueError, '转换包'):
+                verify_conversion(refs)
+
     def test_same_id_with_distinct_clients_branches_and_results(self):
         name = 'direct:preprocess:impute_forward_fill'
         sources = ROOT / 'evidence'

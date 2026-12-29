@@ -19,6 +19,9 @@ pub(super) struct Simple {
     parts: Vec<f64>,
     #[serde(skip)]
     blocks: i128,
+    // 清洗中的 NaN 占据窗口位置，但不能进入可逆累加器。
+    #[serde(skip)]
+    nan_count: usize,
 }
 
 impl PartialEq for Simple {
@@ -95,39 +98,67 @@ impl Simple {
         }
     }
 
-    pub(super) fn update(
+    // 试算只改累加器，提交前保留原始窗口。拒绝后与重载一样按需重建。
+    pub(super) fn discard(&mut self) {
+        self.parts.clear();
+        self.blocks = 0;
+        self.nan_count = 0;
+    }
+
+    pub(super) fn prepare(
         &mut self,
         value: Option<f64>,
         window: usize,
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
-            self.values.clear();
-            self.parts.clear();
-            self.blocks = 0;
             return Ok(None);
         };
         if window == 1 {
             return Ok(Some(value));
         }
-        if self.parts.is_empty() {
+        if self.parts.is_empty() && self.nan_count == 0 {
             for &x in &self.values {
-                Self::add(&mut self.parts, &mut self.blocks, x);
+                if x.is_nan() {
+                    self.nan_count += 1;
+                } else {
+                    Self::add(&mut self.parts, &mut self.blocks, x);
+                }
             }
         }
-        Self::add(&mut self.parts, &mut self.blocks, value);
-        let result = if self.values.len() + 1 == window {
-            let mean = finite(self.total()).inspect_err(|_| {
-                self.parts.clear();
-                self.blocks = 0;
-            })? / window as f64;
-            Self::add(&mut self.parts, &mut self.blocks, -self.values[0]);
-            self.values.pop_front();
-            Some(mean)
+        if value.is_nan() {
+            self.nan_count += 1;
         } else {
-            None
+            Self::add(&mut self.parts, &mut self.blocks, value);
+        }
+        if self.values.len() + 1 < window {
+            return Ok(None);
+        }
+        if self.nan_count > 0 {
+            return Ok(Some(f64::NAN));
+        }
+        Ok(Some(
+            finite(self.total()).inspect_err(|_| self.discard())? / window as f64,
+        ))
+    }
+
+    pub(super) fn commit(&mut self, value: Option<f64>, window: usize) {
+        let Some(value) = value else {
+            self.values.clear();
+            self.discard();
+            return;
         };
+        if window == 1 {
+            return;
+        }
+        if self.values.len() + 1 == window {
+            let expired = self.values.pop_front().unwrap();
+            if expired.is_nan() {
+                self.nan_count -= 1;
+            } else {
+                Self::add(&mut self.parts, &mut self.blocks, -expired);
+            }
+        }
         self.values.push_back(value);
-        Ok(result)
     }
 }
 
@@ -156,20 +187,19 @@ impl Weighted {
             && Self::new(weights).is_ok_and(|w| self.total_weight == w.total_weight)
     }
 
-    pub(super) fn update(
-        &mut self,
+    pub(super) fn prepare(
+        &self,
         value: Option<f64>,
         weights: &[f64],
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
-            self.values.clear();
             return Ok(None);
         };
         if weights.len() == 1 {
             return Ok(Some(value));
         }
         let result = if self.values.len() + 1 == weights.len() {
-            let mean = self
+            let mean: f64 = self
                 .values
                 .iter()
                 .copied()
@@ -177,14 +207,28 @@ impl Weighted {
                 .zip(weights)
                 .map(|(x, w)| x * (w / self.total_weight))
                 .sum();
-            let mean = finite(mean)?;
-            self.values.pop_front();
+            if !mean.is_nan() || !(value.is_nan() || self.values.iter().any(|x| x.is_nan())) {
+                finite(mean)?;
+            }
             Some(mean)
         } else {
             None
         };
-        self.values.push_back(value);
         Ok(result)
+    }
+
+    pub(super) fn commit(&mut self, value: Option<f64>, window: usize) {
+        let Some(value) = value else {
+            self.values.clear();
+            return;
+        };
+        if window == 1 {
+            return;
+        }
+        if self.values.len() + 1 == window {
+            self.values.pop_front();
+        }
+        self.values.push_back(value);
     }
 }
 
@@ -223,7 +267,9 @@ impl Exponential {
         };
         let new = if adjust { 1. } else { alpha };
         let total = old + new;
-        if mean != value {
+        if mean.is_nan() || value.is_nan() {
+            self.mean = Some(f64::NAN);
+        } else if mean != value {
             self.mean = Some(finite((old * mean + new * value) / total)?);
         }
         self.weight = if adjust { total } else { 1. };

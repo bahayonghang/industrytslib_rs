@@ -109,7 +109,7 @@ verify() {
     fi
 
     check_workspace workspace Cargo.toml "$artifacts" its-core its-models its-runtime its-cli \
-        its-data its-dataset its-preprocess its-opt its-nn
+        its-data its-dataset its-preprocess its-opt its-nn its-ml its-train
     cli="$PWD/$artifacts/$target/release/industryts-rs$suffix"
     check_linkage "$cli" its-cli
     ITS_CLI=$cli
@@ -172,15 +172,42 @@ with open(sys.argv[1], encoding="utf-8") as stream:
 
     local examples=(-p its-nn -p its-preprocess -p its-opt --examples)
     "${cargo[@]}" test "${args[@]}" "${examples[@]}"
+    local backend
+    for backend in ridge dlinear; do
+        local packages
+        if [[ "$backend" == ridge ]]; then
+            packages=(-p its-ml -p its-models --features its-models/ridge)
+        else
+            packages=(-p its-nn -p its-models -p its-train --features its-train/dlinear)
+        fi
+        tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${packages[@]}")
+        "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$backend.normal-build.txt"
+        "${tree[@]}" -e features > "$out/$backend.features.txt"
+        "${tree[@]}" -d -e normal,build > "$out/$backend.duplicates.txt"
+        check_dependencies "$out/$backend.normal-build.txt"
+        "${cargo[@]}" test "${args[@]}" "${packages[@]}" --tests --examples
+        if [[ "$backend" == dlinear ]]; then
+            # 默认工作区关闭模型特性，无法覆盖训练结果和参数视图的编译期反例。
+            "${cargo[@]}" test "${args[@]}" "${packages[@]}" --doc
+        fi
+    done
+    grep -Eq '^[0-9]+faer ' "$out/ridge.normal-build.txt"
+    grep -Eq '^[0-9]+candle-core ' "$out/dlinear.normal-build.txt"
+    if grep -E '^[0-9]+(its-nn|candle-core) ' "$out/ridge.normal-build.txt" ||
+        grep -E '^[0-9]+(its-ml|faer) ' "$out/dlinear.normal-build.txt" ||
+        grep -E '^[0-9]+(faer|candle-core|reqwest) ' "$out"/its-*.normal-build.txt; then
+        echo '模型或网络后端越过特性边界' >&2
+        return 1
+    fi
     "$python" -B -S tools/reference/build.py --build-path "$native_path"
     local bin="$PWD/$artifacts/$target/release/examples" example
-    for example in preprocess_reference solver_reference scan_reference; do
+    for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
     "$python" -B -S tools/reference/evidence.py
-    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog)
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
 }
 
