@@ -80,6 +80,7 @@ impl Nsga2 {
         mut proposal: Proposal,
     ) -> Result<bool> {
         let ops = &self.operators;
+        spec.validate_genes(&proposal.x, false)?;
         if let Some(fixed) = (ops.repair.apply)(spec, &proposal.x)? {
             proposal.original = Some(std::mem::replace(&mut proposal.x, fixed));
         }
@@ -101,6 +102,22 @@ impl Nsga2 {
     }
 }
 impl Solver for Nsga2 {
+    fn retained_bytes(&self) -> usize {
+        let point = |x: &Point| x.capacity() * size_of::<Gene>();
+        let warm =
+            size_of_val(self.initial.as_ref()) + self.initial.iter().map(point).sum::<usize>();
+        let Some(fixed) = &self.fixed else {
+            return warm;
+        };
+        let rows = &fixed.proposals.rows;
+        warm + size_of::<FixedInitial>()
+            + crate::protocol::FrozenSpec::heap(&fixed.spec, true).0
+            + rows.capacity() * size_of::<Proposal>()
+            + rows
+                .iter()
+                .map(|p| point(&p.x) + p.original.as_ref().map_or(0, point))
+                .sum::<usize>()
+    }
     fn checkpoint_version(&self) -> Option<String> {
         let op = &self.operators;
         let versions = [

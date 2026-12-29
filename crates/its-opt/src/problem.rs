@@ -205,14 +205,25 @@ impl ProblemSpec {
     }
 
     pub fn validate_point(&self, x: &[Gene]) -> Result<()> {
+        self.validate_genes(x, true)
+    }
+
+    // 修复前允许越界或偏离整数步长，不接受额外列、错误编码和非有限值。
+    pub(crate) fn validate_genes(&self, x: &[Gene], repaired: bool) -> Result<()> {
         if x.len() != self.variables.len() {
             return Err(error("shape", "X", "变量列数不符"));
         }
         for (v, gene) in self.variables.iter().zip(x) {
             let valid = match (&v.domain, gene) {
-                (Domain::Real { min, max }, Gene::Real(x)) => min <= x && x <= max && x.is_finite(),
+                (Domain::Real { min, max }, Gene::Real(x)) => {
+                    x.is_finite() && (!repaired || min <= x && x <= max)
+                }
                 (Domain::Integer { min, max, step }, Gene::Integer(x)) => {
-                    min <= x && x <= max && *step != 0 && x.abs_diff(*min).is_multiple_of(*step)
+                    !repaired
+                        || min <= x
+                            && x <= max
+                            && *step != 0
+                            && x.abs_diff(*min).is_multiple_of(*step)
                 }
                 (Domain::Binary, Gene::Binary(_)) => true,
                 (Domain::Choice(dict), Gene::Choice(i)) => *i < dict.len(),

@@ -20,6 +20,7 @@ struct Pending<S> {
     since: Instant,
     // 分片暂存区不属于事件产物。整批通过停止检查后才一起发布。
     results: Vec<Option<Arc<Evaluation>>>,
+    marks: ShardMarks,
     _workspace: MemoryPermit,
 }
 
@@ -27,8 +28,37 @@ struct Pending<S> {
 struct LateBatch {
     start: usize,
     received: Vec<bool>,
+    marks: ShardMarks,
     remaining: usize,
     last: Instant,
+}
+
+// 只能用已发出批次的行数分配标记。每个分片换一代，非法分片也不会污染下一次校验。
+struct ShardMarks {
+    rows: Vec<u32>,
+    epoch: u32,
+    _permit: MemoryPermit,
+}
+
+impl ShardMarks {
+    fn new(count: usize, context: &RunContext) -> Result<Self> {
+        let permit = context.reserve(count.saturating_mul(size_of::<u32>() + size_of::<bool>()))?;
+        Ok(Self {
+            rows: vec![0; count],
+            epoch: 0,
+            _permit: permit,
+        })
+    }
+    fn begin(&mut self) {
+        if self.epoch == u32::MAX {
+            self.rows.fill(0);
+            self.epoch = 0;
+        }
+        self.epoch += 1;
+    }
+    fn insert(&mut self, row: usize) -> bool {
+        std::mem::replace(&mut self.rows[row], self.epoch) != self.epoch
+    }
 }
 
 pub struct AskTell<S> {
@@ -38,6 +68,7 @@ pub struct AskTell<S> {
     pub(crate) config: Config,
     iteration: Iteration<S>,
     context: RunContext,
+    _solver_inputs: MemoryPermit,
     solver: S,
     rng: Random,
     report: Report,
@@ -84,6 +115,7 @@ impl<S: Solver> AskTell<S> {
         config: Config,
         context: RunContext,
     ) -> Result<Self> {
+        let solver_inputs = context.reserve(solver.retained_bytes())?;
         let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
         let spec = &frozen.spec;
         let iteration = solver.iteration(spec)?;
@@ -130,6 +162,7 @@ impl<S: Solver> AskTell<S> {
             config,
             context,
             iteration,
+            _solver_inputs: solver_inputs,
             solver,
             pending: None,
             late: None,
@@ -181,6 +214,7 @@ impl<S: Solver> AskTell<S> {
                 self.late = Some(LateBatch {
                     start: p.start,
                     received: p.results.iter().map(Option::is_some).collect(),
+                    marks: p.marks,
                     remaining: p.remaining,
                     last: now,
                 });
@@ -305,6 +339,7 @@ impl<S: Solver> AskTell<S> {
                     3 * size_of::<Individual>() + size_of::<Ranked>() + size_of::<Candidate>(),
                 ),
             )?;
+            let marks = ShardMarks::new(count, &self.context)?;
             let proposals = solver.propose(
                 Search {
                     spec,
@@ -321,6 +356,9 @@ impl<S: Solver> AskTell<S> {
             }
             for p in &proposals.rows {
                 self.spec().validate_point(&p.x)?;
+                if let Some(original) = &p.original {
+                    self.spec().validate_genes(original, false)?;
+                }
             }
             self.check()?;
             let start = self.report.events.len();
@@ -376,6 +414,7 @@ impl<S: Solver> AskTell<S> {
                 rng,
                 since: Instant::now(),
                 results,
+                marks,
                 _workspace: workspace,
             });
             self.check()?;
@@ -387,19 +426,20 @@ impl<S: Solver> AskTell<S> {
     }
 
     fn validate_ids(
-        &self,
+        &mut self,
         ids: impl ExactSizeIterator<Item = EventId>,
         expected: Option<&[Candidate]>,
     ) -> Result<()> {
-        let start = match (&self.pending, &self.late) {
-            (Some(p), _) => p.start,
-            (_, Some(late)) => late.start,
+        let (start, remaining, seen, pending, late) = match (&mut self.pending, &mut self.late) {
+            (Some(p), _) => (p.start, p.remaining, &mut p.marks, Some(&p.results), None),
+            (_, Some(p)) => (p.start, p.remaining, &mut p.marks, None, Some(&p.received)),
             _ => return Err(error("closed", "batch", "没有可提交的批次")),
         };
-        if ids.len() == 0 || expected.is_some_and(|b| b.len() != ids.len()) {
+        if ids.len() == 0 || ids.len() > remaining || expected.is_some_and(|b| b.len() != ids.len())
+        {
             return Err(error("shape", "batch", "评价分片行数不符"));
         }
-        let mut seen = HashSet::with_capacity(ids.len());
+        seen.begin();
         for id in ids {
             let event = self.report.events[start..]
                 .get(id.row)
@@ -407,12 +447,9 @@ impl<S: Solver> AskTell<S> {
             if event.is_none() {
                 return Err(error("unknown", "event", "评价事件不属于当前请求"));
             }
-            let received = self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.results[id.row].is_some())
-                || self.late.as_ref().is_some_and(|p| p.received[id.row]);
-            if received || !seen.insert(id) {
+            let received = pending.is_some_and(|rows| rows[id.row].is_some())
+                || late.is_some_and(|rows| rows[id.row]);
+            if received || !seen.insert(id.row) {
                 return Err(error("duplicate", "event", "重复回传评价事件"));
             }
             if expected.is_some_and(|b| b.binary_search_by_key(&id.row, |c| c.id.row).is_err()) {
@@ -421,7 +458,7 @@ impl<S: Solver> AskTell<S> {
         }
         Ok(())
     }
-    fn validate(&self, replies: &[Reply], expected: Option<&[Candidate]>) -> Result<()> {
+    fn validate(&mut self, replies: &[Reply], expected: Option<&[Candidate]>) -> Result<()> {
         self.validate_ids(replies.iter().map(|r| r.id), expected)?;
         for reply in replies {
             if reply.columns != self.columns {

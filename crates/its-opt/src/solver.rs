@@ -107,6 +107,10 @@ pub struct Search<'a> {
 /// 求解器只控制提议与生存，不能直接写入事件、预算或可行档案。
 /// Clone 必须生成独立的搜索状态，不能通过内部可变性提前提交一代。
 pub trait Solver: Clone + Sized {
+    /// 会话接管、各代共享的只读配置堆内存。无堆配置的求解器不占用此项。
+    fn retained_bytes(&self) -> usize {
+        0
+    }
     /// 仅当求解器持有完整可恢复的状态时声明版本指纹，外部未声明的扩展不能精确续跑。
     fn checkpoint_version(&self) -> Option<String> {
         None

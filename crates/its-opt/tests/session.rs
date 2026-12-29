@@ -135,6 +135,81 @@ fn survivor_history_charges_the_whole_population_for_each_small_batch() -> Resul
 }
 
 #[test]
+fn fixed_population_cannot_hide_a_second_large_dictionary() -> Result<()> {
+    let mut problem = spec();
+    problem.variables[0].domain = Domain::Choice(vec!["x".repeat(40 * 1024)]);
+    let mut solver = Nsga2::new(1);
+    solver.fix_initial(&problem, vec![vec![Gene::Choice(0)]])?;
+    let tiny = RunContext::new(65536, None);
+    assert!(matches!(
+        solver.clone().start(problem.clone(), Config::new(1, 0), tiny.clone()),
+        Err(e) if e.code == "resource_exhausted"
+    ));
+    assert_eq!(tiny.used_bytes(), 0);
+    let mut session = solver.start(problem, Config::new(1, 0), ctx())?;
+    let batch = session.ask()?.unwrap();
+    assert!(session.tell(vec![score(&batch[0])])?);
+    assert_eq!(session.report().stats.committed, 1);
+    Ok(())
+}
+
+#[test]
+fn original_proposal_must_have_one_gene_per_variable() -> Result<()> {
+    #[derive(Clone)]
+    struct WrongWidth;
+    impl Solver for WrongWidth {
+        fn setup(&self, _: &ProblemSpec) -> Result<Schedule> {
+            Ok(Schedule {
+                initial: 1,
+                offspring: 1,
+                population: 1,
+            })
+        }
+        fn propose(&mut self, _: Search<'_>, _: &mut Random) -> Result<Proposals> {
+            let mut rows = Proposals::new([vec![Gene::Integer(1)]]);
+            rows.rows[0].original = Some(vec![Gene::Integer(1); 65536]);
+            Ok(rows)
+        }
+    }
+    let ctx = RunContext::new(65536, None);
+    let mut session = WrongWidth.start(spec(), Config::new(1, 0), ctx.clone())?;
+    let used = ctx.used_bytes();
+    assert_eq!(session.ask().unwrap_err().code, "shape");
+    assert_eq!(ctx.used_bytes(), used);
+    assert_eq!(session.report().stats.issued, 0);
+    assert!(session.report().events.is_empty());
+    Ok(())
+}
+
+#[test]
+fn oversized_shards_are_rejected_before_deduplication_even_after_failure() -> Result<()> {
+    let ctx = RunContext::new(65536, None);
+    let mut session = Grid.start(spec(), Config::new(3, 0), ctx.clone())?;
+    let rows = session.ask()?.unwrap();
+    let err = || Error::new("failed", "F", "driver", "远端失败");
+    session.tell(vec![score(&rows[0]), score(&rows[1])])?;
+    let peak = ctx.peak_bytes();
+    let too_many = vec![rows[2].id; 65536];
+    assert_eq!(session.fail(&too_many, err()).unwrap_err().code, "shape");
+    assert_eq!(
+        session.tell(vec![score(&rows[2]); 2]).unwrap_err().code,
+        "shape"
+    );
+    assert_eq!(session.missing(), [rows[2].id]);
+    ctx.cancel();
+    assert_eq!(session.ask().unwrap_err().code, "cancelled");
+    assert_eq!(session.fail(&too_many, err()).unwrap_err().code, "shape");
+    assert_eq!(ctx.peak_bytes(), peak);
+    assert_eq!(session.report().stats.actual_rows, 2);
+    assert_eq!(
+        session.tell(vec![score(&rows[2])]).unwrap_err().code,
+        "closed"
+    );
+    assert_eq!(session.report().stats.actual_rows, 3);
+    Ok(())
+}
+
+#[test]
 fn parallel_results_have_the_same_single_objective_optimum() -> Result<()> {
     let mut session = Grid.start(spec(), Config::new(6, 0), ctx())?;
     while let Some(batch) = session.ask()? {

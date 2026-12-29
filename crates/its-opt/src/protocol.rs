@@ -31,16 +31,11 @@ pub(crate) struct FrozenSpec {
 }
 
 impl FrozenSpec {
-    pub(crate) fn freeze(
-        spec: Cow<'_, ProblemSpec>,
-        ctx: &RunContext,
-    ) -> Result<(Arc<Self>, Arc<Columns>)> {
-        // 接管已有缓冲区时计容量；从评价方借入时只复制已使用的元素。
-        let owned = matches!(spec, Cow::Owned(_));
+    // 接管已有缓冲区时计容量；从评价方借入时只复制已使用的元素。
+    pub(crate) fn heap(spec: &ProblemSpec, owned: bool) -> (usize, usize) {
         let retained = |len, capacity| if owned { capacity } else { len };
         let text = |s: &String| retained(s.len(), s.capacity());
-        let mut bytes = size_of::<Self>()
-            + text(&spec.id)
+        let mut bytes = text(&spec.id)
             + text(&spec.version)
             + spec.context.as_ref().map_or(0, text)
             + retained(spec.variables.len(), spec.variables.capacity()) * size_of::<Variable>()
@@ -64,7 +59,15 @@ impl FrozenSpec {
             bytes += text(name) + text(unit);
             columns_bytes += size_of::<String>() + name.len();
         }
-        let permit = ctx.reserve(bytes)?;
+        (bytes, columns_bytes)
+    }
+
+    pub(crate) fn freeze(
+        spec: Cow<'_, ProblemSpec>,
+        ctx: &RunContext,
+    ) -> Result<(Arc<Self>, Arc<Columns>)> {
+        let (bytes, columns_bytes) = Self::heap(&spec, matches!(spec, Cow::Owned(_)));
+        let permit = ctx.reserve(bytes + size_of::<Self>())?;
         let columns_permit = ctx.reserve(columns_bytes)?;
         spec.validate()?;
         let mut columns = Columns::from(spec.as_ref());
