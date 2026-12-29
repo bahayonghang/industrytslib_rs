@@ -142,6 +142,7 @@ class NativeComparisonTest(unittest.TestCase):
                        lambda r: r.update(platform='linux-x86_64' if r['platform'].startswith('win') else 'win32-AMD64'),
                        lambda r: r['performance'].pop('binary_sha256'),
                        lambda r: r['performance']['build'].update(profile='debug'),
+                       lambda r: r['performance']['build'].update(rustc_commit='0' * 40),
                        lambda r: r['performance']['build'].update(features=['cuda']),
                        lambda r: r['performance']['build'].update(binary_sha256='0' * 64),
                        lambda r: r['performance']['build'].pop('lock_sha256'),

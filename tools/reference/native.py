@@ -157,7 +157,10 @@ def validate_index(root, number, records, book):
                 or build.get('version') != row['implementation_version'] or build.get('features') != row['features']
                 or not re.fullmatch('[0-9a-f]{40}', build.get('commit', ''))
                 or any(not re.fullmatch('[0-9a-f]{64}', build.get(k, '')) for k in ('lock_sha256', 'source_sha256'))
-                or not build.get('rustc', '').startswith('rustc ') or build.get('binary_sha256') != perf['binary_sha256']
+                or not re.fullmatch('[0-9a-f]{40}', build.get('rustc_commit', ''))
+                or not build.get('rustc', '').startswith('rustc ')
+                or f"({build['rustc_commit'][:9]} " not in build['rustc']
+                or build.get('binary_sha256') != perf['binary_sha256']
                 or builds.setdefault(group, build) != build):
             raise ValueError('缺少匹配的 release 构建回执')
         _validate_cost(perf, perf.get('units'), perf.get('unit'))

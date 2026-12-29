@@ -68,10 +68,14 @@ verify() {
         rustfmt --version
     } > "$out/toolchain.txt"
     cat "$out/toolchain.txt"
-    local host target sysroot suffix='' objdump cli consumer linker tool
+    local host target sysroot suffix='' objdump cli consumer linker tool compiler artifacts
     host=$(awk '/^host:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
     target=${CPU_TARGET:-$host}
     [[ "$target" == "$host" ]]
+    # 同一 target 中的无哈希同名程序可能由另一版编译器留下。整组产物按编译器提交隔离。
+    compiler=$(awk '/^commit-hash:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
+    [[ "$compiler" =~ ^[0-9a-f]{40}$ ]]
+    artifacts="target/${compiler:0:16}"
     sysroot=$(rustc --print sysroot)
     local isolated=(env -i PATH="$PWD/$out/empty")
     mkdir "$out/empty"
@@ -97,23 +101,24 @@ verify() {
         build_path+=":$linker"
     fi
     local cargo=(env -u PYTHONHOME -u PYTHONPATH -u VIRTUAL_ENV -u CUDA_PATH -u CUDA_HOME
-        -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER PATH="$build_path" "$sysroot/bin/cargo$suffix")
+        -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTC -u RUSTDOC
+        PATH="$build_path" "$sysroot/bin/cargo$suffix")
     if PATH="$build_path" command -v python python3 py nvcc nvidia-smi > "$out/unexpected-tools.txt"; then
         echo "构建路径中存在 Python 或 GPU 工具" >&2
         return 1
     fi
 
-    check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli \
+    check_workspace workspace Cargo.toml "$artifacts" its-core its-models its-runtime its-cli \
         its-data its-dataset its-preprocess its-opt its-nn
-    cli="$PWD/target/$target/release/industryts-rs$suffix"
+    cli="$PWD/$artifacts/$target/release/industryts-rs$suffix"
     check_linkage "$cli" its-cli
     ITS_CLI=$cli
     if [[ -n "$suffix" ]]; then
         ITS_CLI=$(cygpath -aw "$cli")
     fi
     export ITS_CLI
-    check_workspace consumer tests/consumer/Cargo.toml target/consumer its-consumer
-    consumer="$PWD/target/consumer/$target/release/its-consumer$suffix"
+    check_workspace consumer tests/consumer/Cargo.toml "$artifacts/consumer" its-consumer
+    consumer="$PWD/$artifacts/consumer/$target/release/its-consumer$suffix"
     check_linkage "$consumer" its-consumer
 
     "${isolated[@]}" "$cli" list > "$out/list.json"
@@ -126,13 +131,13 @@ verify() {
     diff -u "$out/cli.json" "$out/consumer.json"
 
     # 第三方优化消费者只链接独立求解库，不能由工作区其它成员带入模型后端。
-    check_workspace opt-consumer tests/opt-consumer/Cargo.toml target/opt-consumer its-opt-consumer
-    local opt="$PWD/target/opt-consumer/$target/release/its-opt-consumer$suffix"
+    check_workspace opt-consumer tests/opt-consumer/Cargo.toml "$artifacts/opt-consumer" its-opt-consumer
+    local opt="$PWD/$artifacts/opt-consumer/$target/release/its-opt-consumer$suffix"
     check_linkage "$opt" its-opt-consumer
     "${isolated[@]}" "$opt" > "$out/optimization.txt"
     test -s "$out/optimization.txt"
 
-    local args=(--locked --no-default-features --target "$target" --target-dir target)
+    local args=(--locked --no-default-features --target "$target" --target-dir "$artifacts")
     local files=(-p its-data -p its-dataset --features its-dataset/files)
     "${cargo[@]}" test "${args[@]}" "${files[@]}"
     local python=python3 native_path="$build_path"
@@ -168,7 +173,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     local examples=(-p its-nn -p its-preprocess -p its-opt --examples)
     "${cargo[@]}" test "${args[@]}" "${examples[@]}"
     "$python" -B -S tools/reference/build.py --build-path "$native_path"
-    local bin="$PWD/target/$target/release/examples" example
+    local bin="$PWD/$artifacts/$target/release/examples" example
     for example in preprocess_reference solver_reference scan_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done

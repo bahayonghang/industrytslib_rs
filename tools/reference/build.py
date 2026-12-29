@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,8 +33,22 @@ def source():
                 lock_sha256=sha256(ROOT / 'Cargo.lock'), dirty=False)
 
 
-def directory():
-    return (ROOT / 'target' / TARGETS[sys.platform] / 'release/examples').resolve()
+def toolchain():
+    compiler = subprocess.check_output(['rustc', '-Vv'], cwd=ROOT, text=True).splitlines()
+    if f'host: {TARGETS[sys.platform]}' not in compiler:
+        raise ValueError('正式对照需要在目标主机上构建')
+    commit, = [line.split()[1] for line in compiler if line.startswith('commit-hash:')]
+    if not re.fullmatch('[a-f0-9]{40}', commit):
+        raise ValueError('编译器缺少提交标识')
+    return dict(rustc=compiler[0], rustc_commit=commit)
+
+
+def target_dir(identity):
+    return ROOT / 'target' / identity['rustc_commit'][:16]
+
+
+def directory(identity):
+    return (target_dir(identity) / TARGETS[sys.platform] / 'release/examples').resolve()
 
 
 def executable(binary, number):
@@ -42,20 +57,21 @@ def executable(binary, number):
 
 def build(build_path):
     identity = source()
+    tool = toolchain()
     target = TARGETS[sys.platform]
-    compiler = subprocess.check_output(['rustc', '-Vv'], cwd=ROOT, text=True)
-    if f'host: {target}' not in compiler.splitlines():
-        raise ValueError('正式对照需要在目标主机上构建')
     env = os.environ.copy()
-    cargo = 'cargo'
+    for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CUDA_PATH', 'CUDA_HOME',
+                'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTDOC'):
+        env.pop(key, None)
     if build_path:
-        for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CUDA_PATH', 'CUDA_HOME',
-                    'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER'):
-            env.pop(key, None)
         env['PATH'] = build_path
-        cargo = str(Path(build_path.split(os.pathsep)[0]) / ('cargo.exe' if sys.platform == 'win32' else 'cargo'))
-    command = [cargo, 'build', '--release', '--locked', '--no-default-features', '--target', target,
-               '--target-dir', 'target', '--examples', '--message-format=json-render-diagnostics']
+    sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], cwd=ROOT, text=True).strip()
+    suffix = '.exe' if sys.platform == 'win32' else ''
+    tools = Path(sysroot) / 'bin'
+    env['RUSTC'] = str(tools / ('rustc' + suffix))
+    command = [str(tools / ('cargo' + suffix)), 'build', '--release', '--locked', '--no-default-features',
+               '--target', target, '--target-dir', str(target_dir(tool)), '--examples',
+               '--message-format=json-render-diagnostics']
     for ticket in TICKETS.values():
         command.extend(['-p', ticket.package])
     messages = subprocess.check_output(command, cwd=ROOT, env=env)
@@ -71,27 +87,30 @@ def build(build_path):
         n = targets[name]
         profile = message['profile']
         expected = ROOT / 'crates' / TICKETS[n].package / 'Cargo.toml'
-        path = executable(directory(), n)
+        path = executable(directory(tool), n)
         if (name in artifacts or Path(message['manifest_path']).resolve() != expected.resolve()
                 or not message['package_id'].endswith('#' + SDK_VERSION) or message['features']
                 or profile['test'] or profile['debug_assertions'] or profile['opt_level'] != '3'
                 or not message['executable'] or Path(message['executable']).resolve() != path):
             raise ValueError(f'构建来源或 release 配置不符：{name}')
-        artifacts[name] = dict(**identity, target=target, rustc=compiler.splitlines()[0],
+        artifacts[name] = dict(**identity, **tool, target=target,
                                package=TICKETS[n].package, version=SDK_VERSION, features=message['features'],
                                profile='release', binary_sha256=sha256(path))
     if artifacts.keys() != targets.keys() or source() != identity:
         raise ValueError('缺少原生示例或构建期间源码发生变更')
-    save(directory() / 'build.json', artifacts)
+    save(directory(tool) / 'build.json', artifacts)
     print(f'{target}：已登记 {len(artifacts)} 个 release 示例，源码 {identity["commit"]}')
 
 
 def receipts(binary, numbers):
     manifest = binary / 'build.json'
-    if binary != directory() or not manifest.is_file():
+    if not manifest.is_file():
         raise ValueError('需要本工作树 release 示例的构建回执，请先运行 tools/reference/build.py')
     records = load(manifest)
-    current = source()
+    tool = toolchain()
+    if binary != directory(tool):
+        raise ValueError('构建回执目录不属于当前工作树或编译器')
+    current = {**source(), **tool}
     for n in numbers:
         row = records[TICKETS[n].example]
         if (any(row[key] != value for key, value in current.items())
