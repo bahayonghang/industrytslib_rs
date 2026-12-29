@@ -10,46 +10,74 @@ fn finite(x: f64) -> Result<f64, Error> {
     Ok(x)
 }
 
-// 用补偿和保留小量，避免大值离开窗口后仍影响后续均值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sum {
-    total: f64,
-    correction: f64,
-}
-
-impl Sum {
-    fn add(&mut self, value: f64) -> Result<(), Error> {
-        let next = finite(self.total + value)?;
-        let error = if self.total.abs() >= value.abs() {
-            (self.total - next) + value
-        } else {
-            (value - next) + self.total
-        };
-        self.correction = finite(self.correction + error)?;
-        self.total = next;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Simple {
-    // 新值累计入栈；旧栈顶是仍在窗内那一段的和。出窗只弹栈，不减去大数。
-    incoming: Vec<f64>,
-    sum: Sum,
-    outgoing: Vec<Sum>,
+    values: VecDeque<f64>,
+    // 只保存原始窗口。重载后用它重建和，不信任外部提供的中间统计量。
+    #[serde(skip)]
+    parts: Vec<f64>,
+}
+
+impl PartialEq for Simple {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
 }
 
 impl Simple {
     pub(super) fn matches(&self, window: usize) -> bool {
-        self.incoming.len() + self.outgoing.len() < window
-            && self.incoming.iter().all(|v| v.is_finite())
-            && self
-                .outgoing
-                .iter()
-                .chain([&self.sum])
-                .all(|v| v.total.is_finite() && v.correction.is_finite())
+        self.values.len() < window && self.values.iter().all(|v| v.is_finite())
+    }
+
+    // FastTwoSum：按绝对值从小到大合并，不把不同数量级的余量再挤进同一个 f64。
+    // 因而加入相反数能精确移除旧观测，累加工作量受浮点指数范围限制。
+    fn add(parts: &mut Vec<f64>, mut value: f64) -> Result<(), Error> {
+        let mut kept = 0;
+        for i in 0..parts.len() {
+            let mut other = parts[i];
+            if value.abs() < other.abs() {
+                std::mem::swap(&mut value, &mut other);
+            }
+            let high = value + other;
+            if !high.is_finite() {
+                parts.clear();
+                return Err(invalid("average", "移动平均溢出"));
+            }
+            let low = other - (high - value);
+            if low != 0. {
+                parts[kept] = low;
+                kept += 1;
+            }
+            value = high;
+        }
+        parts.truncate(kept);
+        parts.push(value);
+        Ok(())
+    }
+
+    fn total(&self) -> f64 {
+        let mut parts = self.parts.iter().rev().copied();
+        let mut sum = parts.next().unwrap();
+        while let Some(term) = parts.next() {
+            let next = sum + term;
+            let tail = term - (next - sum);
+            sum = next;
+            if tail != 0. {
+                // 正好落在两个相邻浮点数的中点时，更低位的同号余量决定舍入方向。
+                if parts
+                    .next()
+                    .is_some_and(|v| v.is_sign_positive() == tail.is_sign_positive())
+                {
+                    let step = 2. * tail;
+                    if (sum + step) - sum == step {
+                        sum += step;
+                    }
+                }
+                break;
+            }
+        }
+        sum
     }
 
     pub(super) fn update(
@@ -58,42 +86,28 @@ impl Simple {
         window: usize,
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
-            // 只输出完整窗口。有缺失时，之前的值不再属于任何可用窗口。
-            self.incoming.clear();
-            self.outgoing.clear();
-            self.sum = Sum::default();
+            self.values.clear();
+            self.parts.clear();
             return Ok(None);
         };
         if window == 1 {
             return Ok(Some(value));
         }
-        let full = self.incoming.len() + self.outgoing.len() + 1 == window;
-        if full && self.outgoing.is_empty() {
-            // 每个观测至多转移一次；各后缀独立于已移出的前缀。
-            let mut suffix = Sum::default();
-            for &x in self.incoming.iter().rev() {
-                if let Err(err) = suffix.add(x) {
-                    self.outgoing.clear();
-                    return Err(err);
-                }
-                self.outgoing.push(suffix);
+        if self.parts.is_empty() {
+            for &x in &self.values {
+                Self::add(&mut self.parts, x)?;
             }
-            self.incoming.clear();
-            self.sum = Sum::default();
         }
-        let mut sum = self.sum;
-        sum.add(value)?;
-        let result = if let Some(mut combined) = self.outgoing.last().copied().filter(|_| full) {
-            combined.add(sum.total)?;
-            combined.add(sum.correction)?;
-            let mean = finite(combined.total + combined.correction)? / window as f64;
-            self.outgoing.pop();
+        Self::add(&mut self.parts, value)?;
+        let result = if self.values.len() + 1 == window {
+            let mean = self.total() / window as f64;
+            Self::add(&mut self.parts, -self.values[0])?;
+            self.values.pop_front();
             Some(mean)
         } else {
             None
         };
-        self.incoming.push(value);
-        self.sum = sum;
+        self.values.push_back(value);
         Ok(result)
     }
 }

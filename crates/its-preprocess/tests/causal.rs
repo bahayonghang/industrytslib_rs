@@ -230,6 +230,27 @@ fn expired_large_values_cannot_affect_a_reloaded_window() {
 }
 
 #[test]
+fn cancellation_in_the_window_does_not_depend_on_the_stream_start() {
+    let a = 2_f64.powi(120);
+    let b = 2_f64.powi(60);
+    let readings = [0., a, b, 1., -b, -a].map(Some);
+    for start in 0..=1 {
+        for chunk in 1..=6 {
+            let (out, _) = run(Transform::Simple { window: 5 }, &readings[start..], chunk);
+            assert_eq!(out.last(), Some(&Some(0.2)));
+        }
+    }
+}
+
+#[test]
+fn a_rejected_mean_does_not_consume_the_oldest_value() {
+    let mut state = ColumnState::new(Transform::Simple { window: 2 }).unwrap();
+    state.update(Some(f64::MAX)).unwrap();
+    assert!(state.update(Some(f64::MAX)).is_err());
+    assert_eq!(state.update(Some(-f64::MAX)).unwrap().value, Some(0.));
+}
+
+#[test]
 fn exponential_mean_accounts_for_missing_intervals_and_adjustment() {
     let data = [None, Some(2.), Some(6.), None, Some(10.)];
     for (adjust, second, last) in [(true, 14. / 3., 94. / 11.), (false, 4., 8.)] {

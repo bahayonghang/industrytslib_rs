@@ -114,7 +114,14 @@ impl Transform {
             }
             Self::Simple { window } => {
                 let n = window - 1;
-                (n, storage(n.min(rows), 3 * size_of::<f64>()))
+                let history = storage(n.min(rows), size_of::<f64>());
+                // 每行至多插入两次；不重叠的非零分量分别占据不同的二进制位。
+                let parts = if n == 0 {
+                    0
+                } else {
+                    rows.saturating_mul(2).min(2099)
+                };
+                (n, history.saturating_add(storage(parts, size_of::<f64>())))
             }
             Self::Weighted { weights } => {
                 Weighted::new(weights)?;
