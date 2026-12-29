@@ -79,7 +79,9 @@ impl Update {
             .collect::<Vec<_>>();
         // 自定义选择可能丢弃更优层。只有这时才重排幸存者的层号，保留亲本选择用的联合池拥挤距离。
         if let Some(last) = population.iter().filter_map(|p| p.rank).max()
-            && order.iter().any(|r| r.rank.is_some_and(|n| n < last) && !seen.contains(&r.row))
+            && order
+                .iter()
+                .any(|r| r.rank.is_some_and(|n| n < last) && !seen.contains(&r.row))
         {
             let entries = population
                 .iter()
@@ -121,23 +123,27 @@ impl Update {
         infeasible.truncate(config.infeasible_capacity);
         let before = candidates.len();
         rank(spec, &mut candidates)?;
-        let (archive, full_archive) = if let Some(cap) = config.archive_capacity.filter(|&n| n < before) {
-            let event_key = |p: &Individual| (p.candidate.id.batch, p.candidate.id.row);
-            let mut indices = (0..before).collect::<Vec<_>>();
-            indices.sort_unstable_by(|&i, &j| {
-                let (a, b) = (&candidates[i], &candidates[j]);
-                b.crowding.partial_cmp(&a.crowding).unwrap().then_with(|| {
-                    match config.archive_tie {
-                        Order::Earlier => event_key(a).cmp(&event_key(b)),
-                        Order::Later => event_key(b).cmp(&event_key(a)),
-                    }
-                })
-            });
-            let representatives = indices[..cap].iter().map(|&i| candidates[i].clone()).collect();
-            (representatives, Some(candidates))
-        } else {
-            (candidates, None)
-        };
+        let (archive, full_archive) =
+            if let Some(cap) = config.archive_capacity.filter(|&n| n < before) {
+                let event_key = |p: &Individual| (p.candidate.id.batch, p.candidate.id.row);
+                let mut indices = (0..before).collect::<Vec<_>>();
+                indices.sort_unstable_by(|&i, &j| {
+                    let (a, b) = (&candidates[i], &candidates[j]);
+                    b.crowding.partial_cmp(&a.crowding).unwrap().then_with(|| {
+                        match config.archive_tie {
+                            Order::Earlier => event_key(a).cmp(&event_key(b)),
+                            Order::Later => event_key(b).cmp(&event_key(a)),
+                        }
+                    })
+                });
+                let representatives = indices[..cap]
+                    .iter()
+                    .map(|&i| candidates[i].clone())
+                    .collect();
+                (representatives, Some(candidates))
+            } else {
+                (candidates, None)
+            };
         let snapshot = Snapshot {
             survivors: population.iter().map(|p| p.candidate.id).collect(),
             archive_before: before,

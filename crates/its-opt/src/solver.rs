@@ -113,7 +113,11 @@ pub trait Solver: Clone + Sized {
     }
     /// 固定日程实现 setup；动态求解器改为实现 iteration，无需虚构初代或种群。
     fn setup(&self, _spec: &ProblemSpec) -> Result<Schedule> {
-        Err(crate::error("unsupported", "schedule", "未声明固定求解日程"))
+        Err(crate::error(
+            "unsupported",
+            "schedule",
+            "未声明固定求解日程",
+        ))
     }
     fn iteration(&self, spec: &ProblemSpec) -> Result<Iteration<Self>> {
         self.setup(spec).map(Iteration::Fixed)

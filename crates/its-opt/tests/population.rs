@@ -28,13 +28,15 @@ fn fixed_initial_charges_only_distinct_repaired_rows() -> Result<()> {
     assert_eq!(session.report().stats.discarded, 3);
     assert_eq!(session.report().stats.issued, 3);
     assert_eq!(session.report().remaining(), 0);
-    assert!(session.tell(
-        batch
-            .iter()
-            .rev()
-            .map(|c| c.reply(Values::objectives(vec![c.id.row as f64])))
-            .collect(),
-    )?);
+    assert!(
+        session.tell(
+            batch
+                .iter()
+                .rev()
+                .map(|c| c.reply(Values::objectives(vec![c.id.row as f64])))
+                .collect(),
+        )?
+    );
     assert!(session.ask()?.is_none());
     let report = session.report();
     assert_eq!(report.stop, Some(Stop::Budget));

@@ -21,12 +21,7 @@ impl Cell {
         self.value.is_some()
     }
 
-    fn read(
-        binding: Binding<'_>,
-        grid: i64,
-        cutoff: i64,
-        scaling: Scaling,
-    ) -> Result<Self, Error> {
+    fn read(binding: Binding<'_>, grid: i64, cutoff: i64, scaling: Scaling) -> Result<Self, Error> {
         let Some((row, raw)) = binding.read(grid, cutoff) else {
             return Ok(Self::default());
         };

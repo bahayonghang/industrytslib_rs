@@ -86,7 +86,9 @@ impl<S: Solver> AskTell<S> {
     ) -> Result<Self> {
         spec.validate()?;
         let iteration = solver.iteration(&spec)?;
-        if config.micro_batch == 0 || config.budget == 0 || config.archive_capacity == Some(0)
+        if config.micro_batch == 0
+            || config.budget == 0
+            || config.archive_capacity == Some(0)
             || matches!(&iteration, Iteration::Fixed(s) if [s.initial, s.offspring, s.population].contains(&0))
         {
             return Err(error(
@@ -220,7 +222,8 @@ impl<S: Solver> AskTell<S> {
 
     fn finish(&mut self, reason: Stop) -> Result<Option<Vec<Candidate>>> {
         // 动态日程启动前不能预知总批量，提前停止时必须显式报告未兑现的精确预算。
-        if self.config.exact && matches!(self.iteration, Iteration::Dynamic(_))
+        if self.config.exact
+            && matches!(self.iteration, Iteration::Dynamic(_))
             && self.report.remaining() != 0
         {
             self.report.stop = Some(Stop::Failed);
@@ -241,7 +244,11 @@ impl<S: Solver> AskTell<S> {
                 return Err(error("in_flight", "batch", "上一批尚未收齐"));
             }
             let batch = self.report.snapshots.len();
-            let stage = if batch == 0 { Stage::Initial } else { Stage::Offspring };
+            let stage = if batch == 0 {
+                Stage::Initial
+            } else {
+                Stage::Offspring
+            };
             let remaining = self.report.remaining();
             if remaining == 0 {
                 return self.finish(Stop::Budget);
@@ -262,7 +269,11 @@ impl<S: Solver> AskTell<S> {
             };
             let BatchPlan { count, population } = plan;
             if count == 0 {
-                return Err(error("invalid_size", "batch", "提议数必须为正，停止请返回 None"));
+                return Err(error(
+                    "invalid_size",
+                    "batch",
+                    "提议数必须为正，停止请返回 None",
+                ));
             }
             if remaining < count {
                 return self.finish(Stop::Remainder);
@@ -396,7 +407,10 @@ impl<S: Solver> AskTell<S> {
             if event.is_none() {
                 return Err(error("unknown", "event", "评价事件不属于当前请求"));
             }
-            let received = self.pending.as_ref().is_some_and(|p| p.results[id.row].is_some())
+            let received = self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.results[id.row].is_some())
                 || self.late.as_ref().is_some_and(|p| p.received[id.row]);
             if received || !seen.insert(id) {
                 return Err(error("duplicate", "event", "重复回传评价事件"));
@@ -502,13 +516,7 @@ impl<S: Solver> AskTell<S> {
             .iter()
             .zip(&p.results)
             .map(|(e, r)| (e, r.as_deref().unwrap()));
-        let update = Update::prepare(
-            self,
-            batch,
-            p.population,
-            &mut p.solver,
-            &mut p.rng,
-        );
+        let update = Update::prepare(self, batch, p.population, &mut p.solver, &mut p.rng);
         self.check()?;
         let update = update.inspect_err(|_| self.report.stop = Some(Stop::Failed))?;
         for i in p.start..self.report.events.len() {

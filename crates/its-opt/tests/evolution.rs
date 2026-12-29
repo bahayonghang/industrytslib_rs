@@ -75,7 +75,11 @@ fn sign_sensitive_evaluation_distinguishes_zero_in_cache_after_resume() -> Resul
     struct Signs;
     impl Solver for Signs {
         fn setup(&self, _: &ProblemSpec) -> Result<Schedule> {
-            Ok(Schedule { initial: 3, offspring: 3, population: 3 })
+            Ok(Schedule {
+                initial: 3,
+                offspring: 3,
+                population: 3,
+            })
         }
         fn checkpoint_version(&self) -> Option<String> {
             Some("符号1".into())
@@ -92,16 +96,32 @@ fn sign_sensitive_evaluation_distinguishes_zero_in_cache_after_resume() -> Resul
     config.cache_capacity = 2;
     let mut session = Signs.start(spec.clone(), config, ctx())?;
     let batch = session.ask()?.unwrap();
-    session.tell(batch.iter().map(|c| {
-        let s = x(c).signum();
-        c.reply(Values::objectives(vec![s, -s]))
-    }).collect())?;
+    session.tell(
+        batch
+            .iter()
+            .map(|c| {
+                let s = x(c).signum();
+                c.reply(Values::objectives(vec![s, -s]))
+            })
+            .collect(),
+    )?;
     let mut session = session.checkpoint()?.resume(&spec, &Signs)?;
     assert!(session.ask()?.is_none());
     let report = session.report();
     let stats = report.stats;
-    assert_eq!((stats.actual_rows, stats.unique, stats.merged, stats.cache_hits), (2, 2, 1, 3));
-    assert_eq!((stats.issued, stats.committed, report.remaining()), (6, 6, 0));
+    assert_eq!(
+        (
+            stats.actual_rows,
+            stats.unique,
+            stats.merged,
+            stats.cache_hits
+        ),
+        (2, 2, 1, 3)
+    );
+    assert_eq!(
+        (stats.issued, stats.committed, report.remaining()),
+        (6, 6, 0)
+    );
     for e in &report.events {
         let Outcome::Valid(values) = &e.evaluation.as_ref().unwrap().outcome else {
             panic!("符号输入必须有效")
@@ -184,7 +204,10 @@ fn final_front_uses_survivors_not_the_joint_pool() -> Result<()> {
     let report = session.report();
     assert_eq!(report.archive[0].values.f, [0., 0.]);
     assert_eq!(
-        report.final_front().map(|p| p.values.f[0]).collect::<Vec<_>>(),
+        report
+            .final_front()
+            .map(|p| p.values.f[0])
+            .collect::<Vec<_>>(),
         [2.]
     );
     Ok(())

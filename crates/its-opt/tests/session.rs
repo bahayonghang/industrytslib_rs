@@ -96,7 +96,10 @@ fn interrupted_shards_release_workspace_and_never_publish_evaluations() -> Resul
         for index in [0, 1] {
             assert!(session.tell(vec![score(&batch[index])]).is_err());
         }
-        assert_eq!(session.report().stats.evaluation_time, at_stop.evaluation_time);
+        assert_eq!(
+            session.report().stats.evaluation_time,
+            at_stop.evaluation_time
+        );
         assert_eq!(session.report().stats.actual_rows, 2);
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(
@@ -111,7 +114,13 @@ fn interrupted_shards_release_workspace_and_never_publish_evaluations() -> Resul
         assert_eq!((stats.calls, stats.actual_rows, stats.completed), (3, 3, 1));
         assert_eq!(stats.evaluation_time, late.evaluation_time);
         assert_eq!(stats.committed, 0);
-        assert!(session.report().events.iter().all(|e| e.evaluation.is_none()));
+        assert!(
+            session
+                .report()
+                .events
+                .iter()
+                .all(|e| e.evaluation.is_none())
+        );
         assert!(session.report().archive.is_empty());
         assert!(session.ask()?.is_none());
     }
@@ -156,7 +165,10 @@ impl Solver for Adaptive {
                 2 if report.archive[0].values.f == [0.] => 2,
                 _ => return Ok(None),
             };
-            Ok(Some(BatchPlan { count, population: 0 }))
+            Ok(Some(BatchPlan {
+                count,
+                population: 0,
+            }))
         }))
     }
     fn checkpoint_version(&self) -> Option<String> {
@@ -170,7 +182,9 @@ impl Solver for Adaptive {
         };
         assert_eq!(search.count, x.len());
         self.round += 1;
-        Ok(Proposals::new(x.into_iter().map(|v| vec![Gene::Integer(v)])))
+        Ok(Proposals::new(
+            x.into_iter().map(|v| vec![Gene::Integer(v)]),
+        ))
     }
 }
 
@@ -188,7 +202,10 @@ fn adaptive_batches_follow_committed_results_and_stop_without_a_population() -> 
     let report = session.report();
     assert!(report.snapshots.iter().all(|s| s.survivors.is_empty()));
     assert_eq!(report.archive[0].values.f, [0.]);
-    assert_eq!((report.stop, report.remaining()), (Some(Stop::Termination), 4));
+    assert_eq!(
+        (report.stop, report.remaining()),
+        (Some(Stop::Termination), 4)
+    );
     assert_eq!((report.stats.issued, report.stats.committed), (6, 6));
 
     let mut frozen = spec();
@@ -198,7 +215,14 @@ fn adaptive_batches_follow_committed_results_and_stop_without_a_population() -> 
     cfg.cache_capacity = 4;
     let direct = solver.clone().solve(&mut Square(frozen), cfg, ctx())?;
     assert_eq!(direct.stop, Some(Stop::Budget));
-    assert_eq!((direct.stats.committed, direct.stats.actual_rows, direct.stats.cache_hits), (6, 5, 1));
+    assert_eq!(
+        (
+            direct.stats.committed,
+            direct.stats.actual_rows,
+            direct.stats.cache_hits
+        ),
+        (6, 5, 1)
+    );
     let short = solver.solve(&mut Square(spec()), Config::new(5, 1), ctx())?;
     assert_eq!((short.stop, short.stats.issued), (Some(Stop::Remainder), 4));
     Ok(())
@@ -218,7 +242,10 @@ fn exact_adaptive_search_cannot_finish_with_unspent_budget() -> Result<()> {
         } else {
             assert_eq!(result.unwrap_err().code, "budget");
             assert_eq!(session.report().stop, Some(Stop::Failed));
-            assert_eq!(session.report().stats.issued, if budget == 5 { 4 } else { 6 });
+            assert_eq!(
+                session.report().stats.issued,
+                if budget == 5 { 4 } else { 6 }
+            );
         }
     }
     Ok(())
@@ -233,10 +260,16 @@ fn checkpoint_checks_the_run_and_the_declared_schedule() -> Result<()> {
             Some("网格1".into())
         }
         fn setup(&self, _: &ProblemSpec) -> Result<Schedule> {
-            Ok(Schedule { initial: 3, offspring: self.0, population: 3 })
+            Ok(Schedule {
+                initial: 3,
+                offspring: self.0,
+                population: 3,
+            })
         }
         fn propose(&mut self, search: Search<'_>, _: &mut Random) -> Result<Proposals> {
-            Ok(Proposals::new((0..search.count).map(|i| vec![Gene::Integer(i as i64)])))
+            Ok(Proposals::new(
+                (0..search.count).map(|i| vec![Gene::Integer(i as i64)]),
+            ))
         }
     }
     let run = || -> Result<AskTell<Fixed>> {
@@ -299,7 +332,9 @@ fn reply_storage_quota_is_atomic_even_for_spare_capacity() -> Result<()> {
         batch[1].invalid("a".repeat(1 << 16)),
         batch[1].reply(Values::objectives(values)),
     ] {
-        let err = session.tell(vec![batch[0].invalid("原因"), oversized]).unwrap_err();
+        let err = session
+            .tell(vec![batch[0].invalid("原因"), oversized])
+            .unwrap_err();
         assert_eq!(err.code, "resource_exhausted");
         assert_eq!(session.missing().len(), 3);
         assert_eq!(context.used_bytes(), before);
@@ -320,7 +355,11 @@ fn shared_reply_allocations_outlive_the_session_but_deep_copies_do_not_pin_it() 
         reply.evidence = Some("b".repeat(6000));
         let mut f = Vec::with_capacity(1024);
         f.push(1.);
-        session.tell(vec![reply, batch[1].reply(Values::objectives(f)), score(&batch[2])])?;
+        session.tell(vec![
+            reply,
+            batch[1].reply(Values::objectives(f)),
+            score(&batch[2]),
+        ])?;
         Ok(session.into_report())
     };
     let content = run()?.events[0].candidate.content.clone();
@@ -416,14 +455,23 @@ fn cancelled_driver_counts_malformed_micro_batch_as_failed_work() -> Result<()> 
         let mut cfg = Config::new(3, 1);
         cfg.micro_batch = 2;
         let mut s = Grid.start(spec(), cfg, ctx())?;
-        assert_eq!(s.drive(&mut Broken(spec(), nonfinite)).unwrap_err().code, "cancelled");
+        assert_eq!(
+            s.drive(&mut Broken(spec(), nonfinite)).unwrap_err().code,
+            "cancelled"
+        );
         let report = s.report();
         assert_eq!(report.stop, Some(Stop::Cancelled));
         let stats = report.stats;
         assert_eq!((stats.calls, stats.actual_rows, stats.failed), (1, 2, 2));
-        assert_eq!((stats.completed, stats.committed, report.uncommitted()), (0, 0, 3));
+        assert_eq!(
+            (stats.completed, stats.committed, report.uncommitted()),
+            (0, 0, 3)
+        );
         assert!(report.events.iter().all(|e| e.evaluation.is_none()));
-        let retransmit = report.events[..2].iter().map(|e| score(&e.candidate)).collect();
+        let retransmit = report.events[..2]
+            .iter()
+            .map(|e| score(&e.candidate))
+            .collect();
         assert!(s.tell(retransmit).is_err());
         assert_eq!(s.report().stats.actual_rows, 2);
     }

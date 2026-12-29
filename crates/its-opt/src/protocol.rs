@@ -31,10 +31,14 @@ impl PartialEq for ContentId {
         // 评价函数能观察到零的符号，不能按浮点数值相等合并实际输入。
         self.variables == other.variables
             && self.x.len() == other.x.len()
-            && self.x.iter().zip(other.x.iter()).all(|(a, b)| match (a, b) {
-                (Gene::Real(x), Gene::Real(y)) => x.to_bits() == y.to_bits(),
-                _ => a == b,
-            })
+            && self
+                .x
+                .iter()
+                .zip(other.x.iter())
+                .all(|(a, b)| match (a, b) {
+                    (Gene::Real(x), Gene::Real(y)) => x.to_bits() == y.to_bits(),
+                    _ => a == b,
+                })
     }
 }
 impl Eq for ContentId {}

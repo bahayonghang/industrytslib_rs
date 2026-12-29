@@ -123,7 +123,12 @@ impl PartialEq for Values {
 }
 impl Values {
     pub fn new(f: Vec<f64>, g: Vec<f64>, h: Vec<f64>) -> Self {
-        Self { f, g, h, permit: None }
+        Self {
+            f,
+            g,
+            h,
+            permit: None,
+        }
     }
     pub fn objectives(f: Vec<f64>) -> Self {
         Self::new(f, Vec::new(), Vec::new())
