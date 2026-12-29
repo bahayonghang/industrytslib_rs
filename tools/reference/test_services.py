@@ -63,6 +63,23 @@ class ServiceReceiptTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 validate_services(root, 8, records)
 
+    def test_driver_build_requires_actual_runtime_versions(self):
+        from evidence import ROOT, load
+        from services import validate_services
+        root = ROOT / 'evidence'
+        for issue, name, field, altered in [
+            (6, 'sqlite', 'sqlite', None), (6, 'sqlite', 'cc', ''),
+            (6, 'sqlite', 'sqlite', '3.53.0'), (6, 'sqlite', 'cc', 'unknown'),
+            (8, 'influx2', 'image_ids', ['sha256:' + '0' * 64]),
+            (6, 'postgres', 'images', []), (8, 'influx2', 'images', ['influxdb:latest']),
+            (8, 'disconnected', 'images', []),
+        ]:
+            rows = load(root / f'issues/{issue}.json')['records']
+            row = next(r for r in rows if r['branch'] == name)
+            row['performance'][field] = altered
+            with self.subTest(name=name, field=field), self.assertRaisesRegex(ValueError, '版本|镜像'):
+                validate_services(root, issue, rows)
+
     def test_partial_service_index_is_not_a_complete_ticket(self):
         from services import require_suites
         for issue, branches in [(6, ['sqlite']), (8, ['influx2', 'influx3']),

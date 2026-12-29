@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,22 +49,50 @@ def build_test(suite, origin, compiler):
     return program, details
 
 
+def observed_images(name, case):
+    # 按容器实际使用的镜像 ID 反查，不能以脚本里的标签代替启动结果。
+    refs = case['inputs']['images']
+    containers = {'postgres': ('PG',), 'influx2': ('INFLUX2',), 'influx3': ('INFLUX3',),
+                  'disconnected': ('INFLUX2', 'INFLUX3')}
+    ids = []
+    for driver, ref in zip(containers.get(name, ()), refs, strict=True):
+        cid = os.environ[f'ITS_{driver}_CONTAINER']
+        actual = subprocess.check_output(
+            ['docker', 'container', 'inspect', '--format', '{{.Image}}', cid], text=True).strip()
+        expected = subprocess.check_output(
+            ['docker', 'image', 'inspect', '--format', '{{.Id}}', ref], text=True).strip()
+        if actual != expected or not re.fullmatch(r'sha256:[a-f0-9]{64}', actual):
+            raise ValueError(f'{name} 实际启动的容器与冻结镜像不符')
+        ids.append(actual)
+    if ids:
+        print(f'{name} 镜像核验：{", ".join(ids)}', flush=True)
+    return dict(images=refs, image_ids=ids)
+
+
 def trial(name, program, case):
     suite = SUITES[name]
     command = [program, '--test-threads=1', '--color', 'never', '--format', 'pretty']
     forward = ()
-    if name == 'postgres':
+    if name == 'sqlite':
+        command.append('--show-output')
+    elif name == 'postgres':
         forward = ('ITS_PG_ADMIN_URL', 'ITS_PG_READER_URL', 'ITS_PG_WRITER_URL')
         command.extend(['--ignored', 'postgres::'])
     elif suite.issue == 8:
         versions = (2, 3) if name == 'disconnected' else (int(name[-1]),)
         forward = tuple(f'ITS_INFLUX{v}_{field}' for v in versions for field in ('URL', 'TOKEN'))
         command.extend(['--ignored', '--exact', *case['outputs']['tests']])
+    runtime = observed_images(name, case)
     data, elapsed, peak = run(command, b'', cwd=ROOT / 'crates' / suite.package, forward=forward)
-    tests = checked_tests(name, data.decode())
+    text = data.decode()
+    tests = checked_tests(name, text)
+    if name == 'sqlite':
+        (version, compiler), = re.findall(r'^ITS_SQLITE_VERSION=(\S+) ITS_SQLITE_CC=([^\r\n]+)', text, re.M)
+        runtime.update(sqlite=version, cc=compiler)
+        print(f'SQLite {version} / {compiler}', flush=True)
     check_observed(name, case, {'tests': tests})
     print(f'{name}: {len(tests)} 项，{elapsed} ns，{peak} bytes', flush=True)
-    return dict(tests=tests, wall_ns=elapsed, peak_bytes=peak)
+    return dict(tests=tests, wall_ns=elapsed, peak_bytes=peak, runtime=runtime)
 
 
 def worker(driver, directory, program, cases):
@@ -126,11 +155,14 @@ def capture(output, issues, cases):
                 raise ValueError(f'{name} 实测期间测试程序发生变更')
             case = cases[name]
             cost = summarize(trials[name])
+            runtime = trials[name][0]['runtime']
+            if any(trial['runtime'] != runtime for trial in trials[name]):
+                raise ValueError(f'{name} 各次运行的库或容器镜像不一致')
             observed = {'tests': trials[name][0]['tests']}
             check_observed(name, case, observed)
             row = identity(name, case)
             row.update(platform=HOST, implementation_version=origin['commit'], batch=batch,
-                       comparison_at=datetime.now(UTC).isoformat(), performance=dict(**env, **cost),
+                       comparison_at=datetime.now(UTC).isoformat(), performance=dict(**env, **cost, **runtime),
                        result_sha256=digest(observed))
             results[name] = dict(client=row['client'], batch=batch, input_sha256=row['input_sha256'],
                                  comparison_at=row['comparison_at'], outputs=observed)

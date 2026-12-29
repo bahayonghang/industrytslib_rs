@@ -56,7 +56,7 @@ ITS_PG_READER_URL="postgres://its_reader:$(docker_cmd exec "$cid" cat /run/its/r
 ITS_PG_WRITER_URL="postgres://its_writer:$(docker_cmd exec "$cid" cat /run/its/writer)@$endpoint/postgres?sslmode=disable"
 export ITS_PG_ADMIN_URL ITS_PG_READER_URL ITS_PG_WRITER_URL
 if (( $# )); then
-    "$@"
+    ITS_PG_CONTAINER="$cid" "$@"
 else
     cargo test --locked -p its-data --no-default-features --features files,postgres --test sql -- postgres:: --ignored
 fi

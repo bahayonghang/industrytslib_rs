@@ -94,6 +94,7 @@ def validate_services(root, issue, records):
     cases = contracts(root)
     groups = set()
     binaries = {}
+    images = {}
     for row in records:
         name = row['branch']
         case = cases[name]
@@ -110,6 +111,19 @@ def validate_services(root, issue, records):
                 or perf.get('warmups') != 0 or not perf.get('cpu') or not perf.get('os')
                 or not re.fullmatch('[0-9a-f]{64}', perf.get('binary_sha256', ''))):
             raise ValueError(f'{name} 缺少实测环境或程序摘要')
+        # libsqlite3-sys 0.40.0 的 bundled 引擎。编译器可随主机变化，但须有名字和版本。
+        if name == 'sqlite' and (
+                perf.get('sqlite') != '3.54.1' or not isinstance(perf.get('cc'), str)
+                or not re.fullmatch(r'(?:msvc|gcc|clang)-[0-9][A-Za-z0-9 ._()+-]{0,95}', perf['cc'])):
+            raise ValueError('SQLite 版本或 C 编译器版本不符')
+        refs = case['inputs']['images']
+        ids = perf.get('image_ids')
+        if perf.get('images') != refs or not isinstance(ids, list) or len(ids) != len(refs):
+            raise ValueError(f'{name} 缺少实测镜像或与冻结版本不符')
+        for ref, image in zip(refs, ids):
+            if (not isinstance(image, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', image)
+                    or images.setdefault(ref, image) != image):
+                raise ValueError(f'{name} 运行和停服的镜像身份不符')
         build = perf.get('build')
         if (not isinstance(build, dict) or build.get('commit') != row['implementation_version']
                 or build.get('dirty') is not False or build.get('profile') != 'release'

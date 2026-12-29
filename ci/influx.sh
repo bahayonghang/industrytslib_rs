@@ -61,6 +61,7 @@ ITS_INFLUX3_TOKEN=$(docker exec "$id3" influxdb3 create token --admin 2>&1 | tr 
     { echo '未能在 InfluxDB Core 签发唯一的管理员令牌' >&2; exit 1; }
 export ITS_INFLUX2_URL ITS_INFLUX3_URL ITS_INFLUX2_TOKEN ITS_INFLUX3_TOKEN
 if (( $# )); then
+    export ITS_INFLUX2_CONTAINER="$id2" ITS_INFLUX3_CONTAINER="$id3"
     ITS_INFLUX_PHASE=connected "$@"
 else
     "${test_cmd[@]}" -- --ignored --exact influx2_flux_history influx3_sql_history --test-threads=1
