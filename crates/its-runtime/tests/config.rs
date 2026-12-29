@@ -110,6 +110,24 @@ fn tables_require_names_and_duplicate_keys_never_expose_comments() {
 }
 
 #[test]
+fn duplicate_keys_use_their_decoded_table_path() {
+    let runtime = Registry::builtin().freeze();
+    for text in [
+        "runtime.device='cpu'\nruntime.device='cuda'",
+        "[runtime]\ndevice='cpu'\n\"device\"='cuda'",
+        "[model]\ndevice='cpu'\n[runtime]\ndevice='cpu'\ndevice='cuda'",
+        "runtime={ device='cpu', 'device'='cuda' }",
+        "['runtime']\ndevice='cpu'\n\"dev\\u0069ce\"='cuda'",
+    ] {
+        let err = runtime.check_str(text, Path::new("test.toml")).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_toml", "runtime.device")
+        );
+    }
+}
+
+#[test]
 fn invalid_package_expectations_fail_at_the_project_before_file_access() {
     let runtime = Registry::builtin().freeze();
     let project = format!(

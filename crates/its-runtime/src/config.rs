@@ -75,28 +75,38 @@ impl Package {
     }
 }
 
-// 重复键只从解析成功的前文查找。注释、多行字符串和其他语法错误不回显。
-fn syntax_field(text: &str, error: &toml::de::Error) -> String {
-    let offset = error.span().map_or(0, |span| span.start);
-    let prefix = &text[..offset];
-    let start = prefix.rfind('\n').map_or(0, |i| i + 1);
-    if error.message().starts_with("duplicate key")
-        && let Some((key, _)) = text[start..]
-            .lines()
-            .next()
-            .and_then(|line| line.split_once('='))
-        && let Ok(table) = toml::from_str::<toml::Table>(&text[..start])
-    {
-        let key = key.trim();
-        if table.contains_key(key) {
-            return key.to_owned();
+// 重复键在 TOML 语法树中会被丢弃。仅为定位诊断，临时改名并按原偏移找回所属表。
+fn duplicate_key(text: &str, span: std::ops::Range<usize>) -> Option<String> {
+    let raw = text.get(span.clone())?;
+    let key = toml::from_str::<toml::Table>(&format!("{raw}=0"))
+        .ok()?
+        .into_iter()
+        .next()?
+        .0;
+    let mut diagnostic = text.to_owned();
+    diagnostic.replace_range(span.clone(), &format!("__its_key_{}", span.start));
+    let (root, _) = toml::de::DeTable::parse_recoverable(&diagnostic);
+    for (name, value) in root.get_ref() {
+        if name.span().start == span.start {
+            return Some(key);
         }
-        for section in ["model", "runtime", "package"] {
-            if table.get(section).and_then(|s| s.get(key)).is_some() {
-                return format!("{section}.{key}");
-            }
+        if let toml::de::DeValue::Table(table) = value.get_ref()
+            && table.keys().any(|k| k.span().start == span.start)
+        {
+            return Some(format!("{}.{key}", name.get_ref()));
         }
     }
+    None
+}
+
+fn syntax_field(text: &str, error: &toml::de::Error) -> String {
+    if error.message().starts_with("duplicate key")
+        && let Some(field) = error.span().and_then(|span| duplicate_key(text, span))
+    {
+        return field;
+    }
+    let offset = error.span().map_or(0, |span| span.start);
+    let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
     format!(
         "line {} column {}",
         text[..start].lines().count() + 1,
