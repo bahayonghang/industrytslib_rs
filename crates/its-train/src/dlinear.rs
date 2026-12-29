@@ -6,12 +6,106 @@ mod epoch;
 mod workspace;
 pub use epoch::{Batch, Data, Epoch, Settings, Trainer};
 
+/// 训练结果持有内存许可，不能单独移走前向张量或克隆其共享存储。
+///
+/// ```compile_fail,E0616
+/// use its_train::dlinear::Step;
+/// fn take(step: Step) -> candle_core::Tensor {
+///     step.forward.prediction
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use its_train::dlinear::Step;
+/// fn retain(step: &Step) -> candle_core::Tensor {
+///     step.input_gradient.clone()
+/// }
+/// ```
 pub struct Step {
-    pub forward: Forward,
-    pub loss: f32,
-    pub input_gradient: Tensor,
-    pub gradients: Named,
+    forward: Forward,
+    loss: f32,
+    input_gradient: Tensor,
+    gradients: Named,
     _permit: MemoryPermit,
+}
+
+/// 只借用张量。`to_vec*` 按逻辑维度拷出独立数值，不转交 Candle 存储。
+///
+/// ```compile_fail,E0308
+/// use its_train::dlinear::Step;
+/// fn retain(step: &Step) -> candle_core::Tensor {
+///     step.input_gradient().clone()
+/// }
+/// ```
+#[derive(Clone, Copy)]
+pub struct TensorView<'a>(&'a Tensor);
+
+impl<'a> From<&'a Tensor> for TensorView<'a> {
+    fn from(tensor: &'a Tensor) -> Self {
+        Self(tensor)
+    }
+}
+
+impl TensorView<'_> {
+    pub fn dims(&self) -> &[usize] {
+        self.0.dims()
+    }
+
+    pub fn to_vec1(&self) -> candle_core::Result<Vec<f32>> {
+        self.0.to_vec1()
+    }
+
+    pub fn to_vec2(&self) -> candle_core::Result<Vec<Vec<f32>>> {
+        self.0.to_vec2()
+    }
+
+    pub fn to_vec3(&self) -> candle_core::Result<Vec<Vec<Vec<f32>>>> {
+        self.0.to_vec3()
+    }
+}
+
+impl Step {
+    pub fn loss(&self) -> f32 {
+        self.loss
+    }
+
+    pub fn padded(&self) -> TensorView<'_> {
+        TensorView(&self.forward.parts.padded)
+    }
+
+    pub fn residual(&self) -> TensorView<'_> {
+        TensorView(&self.forward.parts.residual)
+    }
+
+    pub fn trend(&self) -> TensorView<'_> {
+        TensorView(&self.forward.parts.trend)
+    }
+
+    pub fn seasonal_projection(&self) -> TensorView<'_> {
+        TensorView(&self.forward.seasonal_projection)
+    }
+
+    pub fn trend_projection(&self) -> TensorView<'_> {
+        TensorView(&self.forward.trend_projection)
+    }
+
+    pub fn prediction(&self) -> TensorView<'_> {
+        TensorView(&self.forward.prediction)
+    }
+
+    pub fn input_gradient(&self) -> TensorView<'_> {
+        TensorView(&self.input_gradient)
+    }
+
+    pub fn gradient(&self, name: &str) -> Option<TensorView<'_>> {
+        self.gradients.get(name).map(TensorView)
+    }
+
+    pub fn gradients(&self) -> impl Iterator<Item = (&str, TensorView<'_>)> {
+        self.gradients
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), TensorView(tensor)))
+    }
 }
 
 struct Update {
@@ -64,7 +158,14 @@ impl Sgd {
         run.check()?;
         let plan = workspace::step(model, input, target, self)?;
         let mut workspace = run.reserve(plan.peak)?;
-        let update = self.compute(model, input, target).map_err(backend)?;
+        let mut update = self.compute(model, input, target).map_err(backend)?;
+        // 首次更新的方向与梯度相同。公开返回梯度时，不能让可克隆的优化器
+        // 在 Step 归还许可后继续持有那一块存储；整轮内部不导出梯度，无需拆分。
+        if self.velocity.is_empty() {
+            for direction in update.velocity.values_mut() {
+                *direction = direction.copy().map_err(backend)?;
+            }
+        }
         let step = Step {
             forward: update.forward,
             loss: update.loss,
@@ -84,7 +185,8 @@ impl Sgd {
         input: &Tensor,
         target: &Tensor,
     ) -> candle_core::Result<Update> {
-        let x = Var::from_tensor(input)?;
+        // 外部 Var 仍可被调用方覆写，不能让补边结果共享它的存储。
+        let x = Var::from_tensor(&input.detach())?;
         let mut forward = model.forward(&x)?;
         check_finite(target)?;
         // 监督是本步的常量，不沿调用方的计算图反传。

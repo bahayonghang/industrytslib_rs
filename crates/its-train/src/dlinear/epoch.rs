@@ -28,16 +28,54 @@ pub struct Settings {
     pub momentum: f32,
 }
 
+/// 顺序和损失只能随轮次结果借用，不能在归还配额后继续持有原数组。
+///
+/// ```compile_fail,E0616
+/// use its_train::dlinear::Epoch;
+/// fn take(epoch: Epoch) -> Vec<u32> {
+///     epoch.order
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Epoch {
-    pub number: u64,
-    pub order: Vec<u32>,
-    pub losses: Vec<f32>,
-    pub lr: f32,
-    pub validation_mse: f32,
-    pub best_epoch: u64,
-    pub best_mse: f32,
+    number: u64,
+    order: Vec<u32>,
+    losses: Vec<f32>,
+    lr: f32,
+    validation_mse: f32,
+    best_epoch: u64,
+    best_mse: f32,
     _permit: MemoryPermit,
+}
+
+impl Epoch {
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    pub fn order(&self) -> &[u32] {
+        &self.order
+    }
+
+    pub fn losses(&self) -> &[f32] {
+        &self.losses
+    }
+
+    pub fn lr(&self) -> f32 {
+        self.lr
+    }
+
+    pub fn validation_mse(&self) -> f32 {
+        self.validation_mse
+    }
+
+    pub fn best_epoch(&self) -> u64 {
+        self.best_epoch
+    }
+
+    pub fn best_mse(&self) -> f32 {
+        self.best_mse
+    }
 }
 
 impl PartialEq for Epoch {
@@ -110,15 +148,13 @@ impl Batch {
 }
 
 impl Trainer {
-    fn score(&self, model: &DLinear, run: Option<&RunContext>) -> Result<f32, Error> {
+    fn score(&self, model: &DLinear, run: &RunContext) -> Result<f32, Error> {
         let validation = &self.data.validation;
         let samples = validation.input.dims()[0];
         let batch = self.settings.batch_size;
         let mut weighted = 0.;
         for start in (0..samples).step_by(batch) {
-            if let Some(run) = run {
-                run.check()?;
-            }
+            run.check()?;
             let count = batch.min(samples - start);
             let input = validation.input.narrow(0, start, count).map_err(backend)?;
             let target = validation.target.narrow(0, start, count).map_err(backend)?;
@@ -205,7 +241,7 @@ impl Trainer {
             model = update.model;
             optimizer.velocity = update.velocity;
         }
-        let validation_mse = self.score(&model, Some(run))?;
+        let validation_mse = self.score(&model, run)?;
         run.check()?;
         if self
             .best

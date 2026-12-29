@@ -12,7 +12,7 @@ use std::path::Path;
 use candle_core::{Device, Tensor};
 use its_core::RunContext;
 use its_models::dlinear::{Config, DLinear, ID, Named};
-use its_train::dlinear::Sgd;
+use its_train::dlinear::{Sgd, TensorView};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -70,15 +70,17 @@ enum Parameter {
     Bias([f32; 2]),
 }
 
-fn named(values: &Named) -> candle_core::Result<Value> {
+fn named<'a>(
+    values: impl Iterator<Item = (&'a str, TensorView<'a>)>,
+) -> candle_core::Result<Value> {
     let mut out = serde_json::Map::new();
     for (name, tensor) in values {
-        let value = match tensor.rank() {
-            1 => json!(tensor.to_vec1::<f32>()?),
-            2 => json!(tensor.to_vec2::<f32>()?),
+        let value = match tensor.dims().len() {
+            1 => json!(tensor.to_vec1()?),
+            2 => json!(tensor.to_vec2()?),
             _ => candle_core::bail!("投影参数必须为向量或矩阵"),
         };
-        out.insert(name.clone(), value);
+        out.insert(name.to_owned(), value);
     }
     Ok(Value::Object(out))
 }
@@ -151,18 +153,21 @@ fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<
     model.save_inference(package)?;
     let restored = DLinear::load_inference(package, &config)?;
     let reloaded = restored.forward(&x)?.prediction;
-    let trace = step.forward;
+    let weights = model
+        .parameters()
+        .iter()
+        .map(|(name, tensor)| (name.as_str(), TensorView::from(tensor)));
     let output = json!({
-        "padded": trace.parts.padded.to_vec3::<f32>()?,
-        "residual": trace.parts.residual.to_vec3::<f32>()?,
-        "trend": trace.parts.trend.to_vec3::<f32>()?,
-        "seasonal_projection": trace.seasonal_projection.to_vec3::<f32>()?,
-        "trend_projection": trace.trend_projection.to_vec3::<f32>()?,
-        "prediction": trace.prediction.to_vec3::<f32>()?,
-        "loss": step.loss,
-        "input_gradient": step.input_gradient.to_vec3::<f32>()?,
-        "gradients": named(&step.gradients)?,
-        "updated_weights": named(model.parameters())?,
+        "padded": step.padded().to_vec3()?,
+        "residual": step.residual().to_vec3()?,
+        "trend": step.trend().to_vec3()?,
+        "seasonal_projection": step.seasonal_projection().to_vec3()?,
+        "trend_projection": step.trend_projection().to_vec3()?,
+        "prediction": step.prediction().to_vec3()?,
+        "loss": step.loss(),
+        "input_gradient": step.input_gradient().to_vec3()?,
+        "gradients": named(step.gradients())?,
+        "updated_weights": named(weights)?,
         "updated_prediction": updated.to_vec3::<f32>()?,
         "reloaded_prediction": reloaded.to_vec3::<f32>()?,
     });

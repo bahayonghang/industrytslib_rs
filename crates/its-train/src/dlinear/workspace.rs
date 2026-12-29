@@ -47,6 +47,26 @@ fn storage<const N: usize>(tensors: [&Tensor; N]) -> Result<Words, Error> {
     Ok(total)
 }
 
+fn tensors(data: &Data) -> [&Tensor; 4] {
+    [
+        &data.train.input,
+        &data.train.target,
+        &data.validation.input,
+        &data.validation.target,
+    ]
+}
+
+fn parameters(config: &Config) -> (Words, Words) {
+    let matrix = Count(config.seq_len) * Count(config.pred_len);
+    let groups = if config.individual {
+        Count(config.channels.len())
+    } else {
+        Count(1)
+    };
+    let branch = (matrix + Count(config.pred_len)) * groups;
+    (matrix, branch + branch)
+}
+
 struct Shapes {
     history: Words,
     future: Words,
@@ -66,20 +86,14 @@ impl Shapes {
         let padded = history + rows * Count(config.moving_avg - 1);
         let projections = future + future;
         let trace = padded + history + history + projections + future;
-        let matrix = Count(config.seq_len) * Count(config.pred_len);
-        let groups = if config.individual {
-            channels
-        } else {
-            Count(1)
-        };
-        let branch = (matrix + Count(config.pred_len)) * groups;
+        let (matrix, parameters) = parameters(config);
         Self {
             history,
             future,
             padded,
             trace,
             projections,
-            parameters: branch + branch,
+            parameters,
             matrix,
         }
     }
@@ -151,8 +165,47 @@ pub(super) fn step(
         return Err(invalid("data", "训练输入或监督维度与模型不符"));
     }
     let shapes = Shapes::new(config, batch);
-    let (peak, result) = shapes.training(config, !optimizer.velocity.is_empty());
+    let (mut peak, result) = shapes.training(config, !optimizer.velocity.is_empty());
+    if optimizer.momentum != 0. && optimizer.velocity.is_empty() {
+        // 首步导出时旧权重、更新权重及独立的动量同时存在。
+        let weights = shapes.parameters;
+        peak = peak.max(result + weights + weights + weights);
+    }
     plan(storage([input, target])? + peak, result)
+}
+
+// 批量在核对冻结配置前不可信。先为两个权重分区、动量和数据连续化预留，
+// 配置通过后再核算验证批次，与已有许可重叠的空间只计一次。
+pub(super) fn restore(config: &Config, data: &Data) -> Result<usize, Error> {
+    let tensors = tensors(data);
+    let input = storage(tensors)?;
+    let copies = tensors
+        .iter()
+        .filter(|tensor| !tensor.is_contiguous())
+        .fold(Count(0), |total, tensor| total + Count(tensor.elem_count()));
+    let (_, weights) = parameters(config);
+    // 恢复配置尚未核对，必须为包中可能存在的完整动量分区留空间。
+    let velocity = weights;
+    let peak = input + weights + weights + velocity + copies;
+    Ok(plan(peak, Count(0))?.peak)
+}
+
+pub(super) fn restored_score(
+    config: &Config,
+    data: &Data,
+    settings: Settings,
+    earlier_best: bool,
+) -> Result<usize, Error> {
+    let rows = data.validation.input.dims()[0].min(settings.batch_size);
+    let shapes = Shapes::new(config, rows);
+    let mut resident = storage(tensors(data))? + shapes.parameters;
+    if earlier_best {
+        resident += shapes.parameters;
+    }
+    if settings.momentum != 0. {
+        resident += shapes.parameters;
+    }
+    Ok(plan(resident + shapes.validation(config), Count(0))?.peak)
 }
 
 pub(super) fn epoch(
@@ -165,12 +218,7 @@ pub(super) fn epoch(
     let samples = data.train.input.dims()[0];
     let batches = samples.div_ceil(settings.batch_size);
     let result = Count(samples) + Count(batches);
-    let snapshot = storage([
-        &data.train.input,
-        &data.train.target,
-        &data.validation.input,
-        &data.validation.target,
-    ])?;
+    let snapshot = storage(tensors(data))?;
 
     let batch = samples.min(settings.batch_size);
     let train = Shapes::new(config, batch);

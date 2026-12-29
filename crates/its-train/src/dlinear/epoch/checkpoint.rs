@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use candle_core::{CpuStorage, Storage};
-use its_core::Error;
+use its_core::{Error, RunContext};
 use its_models::dlinear::{Config, DLinear, TrainingPackage, check_finite};
 use serde_json::{Value, json};
 
-use super::{Best, Data, Settings, Trainer, backend, invalid};
+use super::{Best, Data, Settings, Trainer, backend, invalid, workspace};
 
 impl Trainer {
     fn state(&self, best: &Best) -> Value {
@@ -35,18 +35,24 @@ impl Trainer {
 
     /// 仅接受同一数据、网络结构与训练配置的整轮包，不将缺失状态解释为初始状态。
     pub fn resume(
+        run: &RunContext,
         directory: &Path,
         network: &Config,
         data: Data,
         settings: Settings,
     ) -> Result<Self, Error> {
+        run.check()?;
+        let restoring = workspace::restore(network, &data)?;
+        let _restore = run.reserve(restoring)?;
         let TrainingPackage {
             model,
             best,
             velocity,
             state,
         } = DLinear::load_training(directory, network)?;
+        run.check()?;
         let mut trainer = Self::new(model, data, settings)?;
+        run.check()?;
         let integer = |section: &str, key: &str| {
             state[section][key]
                 .as_u64()
@@ -94,26 +100,38 @@ impl Trainer {
         }
         trainer.completed = completed;
         trainer.rng.set_word_pos(position.into());
-        let mse = trainer.score(&best, None)?;
-        if best_epoch < completed && trainer.score(&trainer.model, None)? < mse {
-            return Err(invalid("selection", "当前模型优于记录的最佳模型"));
-        }
+        let mse = state["selection"]["best_mse"]
+            .as_f64()
+            .map(|value| value as f32)
+            .filter(|value| value.is_finite() && *value >= 0.)
+            .ok_or_else(|| invalid("selection", "缺少有效的最佳分数"))?;
         let best = Best {
             epoch: best_epoch,
             model: if best_epoch == completed {
+                drop(best);
                 trainer.model.clone()
             } else {
                 best
             },
             mse,
         };
-        // 校验整个冻结状态，包括数据摘要、固定调度器、精度、下一批游标和选优规则。
+        // 先核对冻结配置、数据摘要、调度器、精度、游标和选优规则，再按已核对的批量验证。
         if trainer.state(&best) != state {
             return Err(invalid(
                 "training_state",
                 "训练配置、数据快照或恢复状态不一致",
             ));
         }
+        let scoring =
+            workspace::restored_score(network, &trainer.data, settings, best_epoch < completed)?;
+        let _validation = run.reserve(scoring.saturating_sub(restoring))?;
+        if trainer.score(&best.model, run)? != mse {
+            return Err(invalid("selection", "最佳模型与记录的验证误差不符"));
+        }
+        if best_epoch < completed && trainer.score(&trainer.model, run)? < mse {
+            return Err(invalid("selection", "当前模型优于记录的最佳模型"));
+        }
+        run.check()?;
         trainer.best = Some(best);
         trainer.optimizer.velocity = velocity;
         Ok(trainer)

@@ -55,10 +55,22 @@ fn step_reserves_backprop_before_mutation_and_charges_the_result()
     assert_eq!(run.used_bytes(), result_bytes);
     assert!(run.peak_bytes() > result_bytes);
     let expected = control.step(&RunContext::new(1 << 20, None), &mut reference, &x, &target)?;
-    assert_eq!(actual.loss, expected.loss);
+    assert_eq!(actual.loss(), expected.loss());
     assert_eq!(model.encode()?, reference.encode()?);
     drop(actual);
     assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn step_does_not_share_padding_with_a_mutable_input() -> Result<(), Box<dyn std::error::Error>> {
+    let mut model = scalar_model(1)?;
+    let run = RunContext::new(1 << 20, None);
+    let input = candle_core::Var::new(&[[[1f32]]], &Device::Cpu)?;
+    let zeros = input.zeros_like()?;
+    let step = Sgd::new(0.1, 0.)?.step(&run, &mut model, &input, &zeros)?;
+    input.set(&zeros)?;
+    assert_eq!(step.padded().to_vec3()?, [[[1.]]]);
     Ok(())
 }
 
@@ -69,14 +81,14 @@ fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::E
     let x = Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?;
     let run = RunContext::new(1 << 20, None);
     let step = optimizer.step(&run, &mut model, &x, &x.zeros_like()?)?;
-    assert_eq!(step.loss, 2.5);
-    assert_eq!(step.input_gradient.to_vec3::<f32>()?, [[[1.]], [[2.]]]);
+    assert_eq!(step.loss(), 2.5);
+    assert_eq!(step.input_gradient().to_vec3()?, [[[1.]], [[2.]]]);
     assert_eq!(
-        step.gradients["Linear_Trend.weight"].to_vec2::<f32>()?,
+        step.gradient("Linear_Trend.weight").unwrap().to_vec2()?,
         [[5.]]
     );
     assert_eq!(
-        step.gradients["Linear_Seasonal.weight"].to_vec2::<f32>()?,
+        step.gradient("Linear_Seasonal.weight").unwrap().to_vec2()?,
         [[0.]]
     );
     let y = model
@@ -119,14 +131,19 @@ fn strided_training_preserves_input_gradient_and_named_updates()
     let run = RunContext::new(1 << 20, None);
     let step = Sgd::new(0.25, 0.)?.step(&run, &mut model, &input, &target)?;
     // 预测为首个趋势减去末个残差，按时间的导数为 (2, 2, -1) / 3。
-    assert_eq!(step.forward.prediction.to_vec3::<f32>()?, [[[5., -1.]]]);
+    let mut copy = step.prediction().to_vec3()?;
+    copy[0][0][0] = 0.;
+    assert_eq!(step.prediction().to_vec3()?, [[[5., -1.]]]);
     assert_eq!(
-        step.input_gradient.to_vec3::<f32>()?,
+        step.input_gradient().to_vec3()?,
         [[[2., 0.], [2., 0.], [-1., 0.]]]
     );
     assert_eq!(
         model.parameters()["Linear_Trend.weight"].to_vec2::<f32>()?,
         [[-1.25, -3., -3.75]]
     );
+    drop(step);
+    assert_eq!(run.used_bytes(), 0);
+    assert_eq!(copy, [[[0., -1.]]]);
     Ok(())
 }
