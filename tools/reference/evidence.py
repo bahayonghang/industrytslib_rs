@@ -296,15 +296,22 @@ def _check_outputs(book, record, outputs):
             raise ValueError(f'首批输出缺少规则：{name}/{field}')
 
 
+# 只允许 #3 在锁定环境生成的可分发合成对象；不能通过替换参考包来授权反序列化。
+SYNTHETIC_JOBLIB = '4aedd1e7687c754e8488525c005baaa4c9587e90c1dfd48050f55e7f9afbf6a9'
+
+
 def verify_model(root, controlled):
     model = controlled / 'synthetic.joblib'
     if model.is_symlink() or not model.is_file():
         raise ValueError('受控目录缺少合成 Ridge 的 joblib 普通文件')
     public = load(root / 'references/synthetic.json')
     expected = public['items']['MLTrainer:regressor:Ridge']['rank_deficient']['outputs']['joblib_sha256']
+    # 返回核过摘要的同一份字节，避免校验与转换之间重开路径。
     with model.open('rb') as stream:
-        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
-            raise ValueError('合成 Ridge 的 joblib 原始字节摘要不符')
+        raw = stream.read(776)
+    if len(raw) != 775 or expected != SYNTHETIC_JOBLIB or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError('合成 Ridge 的 joblib 原始字节摘要不符')
+    return raw
 
 
 def verify_catalogs(root, directory):

@@ -1,0 +1,1 @@
+{"alpha":1.0,"fit_intercept":true,"pred_len":2,"seq_len":3,"solver":"svd","target_columns":["value","double_value"]}
