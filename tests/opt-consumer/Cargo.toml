@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "its-opt-consumer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+publish = false
+
+[dependencies]
+its-opt = { path = "../../crates/its-opt", default-features = false }
