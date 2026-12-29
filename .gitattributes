@@ -8,3 +8,5 @@
 .trellis/workspace/*/journal-*.md merge=union
 
 /ci/cpu.sh text eol=lf
+/evidence/**/*.json text eol=lf
+/tools/reference/*.py text eol=lf
