@@ -1,12 +1,14 @@
 //! 单实体、单连续工况段的监督窗口。窗口只存锚点，批次才按该锚点还原历史。
 mod batch;
 mod fit;
+mod prefix;
 
 pub use batch::{Batch, Batches, Cell};
-pub use fit::{Fitted, Stats};
+pub use fit::{Fitted, SavedDataset, Stats};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_data::{Observation, Reading, Snapshot};
-use its_preprocess::{ColumnState, Transform};
+use its_preprocess::Transform;
+use prefix::Prefixes;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,7 +45,7 @@ pub struct Plan {
     pub validation_end: i64,
     /// 严格模式要求历史及其预热依赖都不越过分区起点。
     pub strict: bool,
-    /// 先对观测做训练区标准化，再依次执行因果变换。
+    /// 变换前按训练锚点可见前缀标准化；验证、测试使用冻结的整折参数。
     pub standardize: bool,
     pub features: Vec<Feature>,
     pub targets: Vec<Column>,
@@ -71,6 +73,37 @@ pub struct Excluded {
 
 fn invalid(field: &'static str, reason: &'static str) -> Error {
     Error::new("invalid_dataset", field, "dataset", reason)
+}
+
+fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
+    let mut items = Vec::new();
+    items.try_reserve_exact(capacity).map_err(|_| {
+        Error::new(
+            "resource_exhausted",
+            "memory_bytes",
+            "dataset",
+            "数据集内存不足",
+        )
+    })?;
+    Ok(items)
+}
+
+impl Plan {
+    fn heap_bytes(&self) -> usize {
+        let column_bytes = |c: &Column| c.source.capacity() + c.signal.capacity();
+        let mut bytes = self.features.capacity() * size_of::<Feature>()
+            + self.targets.capacity() * size_of::<Column>();
+        for feature in &self.features {
+            bytes += column_bytes(&feature.column)
+                + feature.transforms.capacity() * size_of::<Transform>();
+            for transform in &feature.transforms {
+                if let Transform::Weighted { weights } = transform {
+                    bytes += weights.capacity() * size_of::<f64>();
+                }
+            }
+        }
+        bytes + self.targets.iter().map(column_bytes).sum::<usize>()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,57 +135,41 @@ impl<'a> Binding<'a> {
 struct Input<'a> {
     binding: Binding<'a>,
     warmup: usize,
+    required: usize,
     state_bytes: usize,
 }
 
 impl<'a> Input<'a> {
     fn new(sources: &[&'a Snapshot], feature: &Feature, rows: usize) -> Result<Self, Error> {
         let binding = Binding::resolve(sources, &feature.column)?;
-        let mut warmup = 0usize;
+        let mut required = 0usize;
+        let mut from_start = false;
         let mut state_bytes = 0usize;
         for transform in &feature.transforms {
-            // 预热依赖逐层相加，指数平滑必须从段首重放。
-            let (lag, history) = match transform {
-                Transform::ForwardFill { limit: Some(n) } => (*n, 0),
-                Transform::ForwardFill { limit: None } => {
-                    return Err(invalid("limit", "前向填补须声明最大间隔"));
-                }
-                Transform::Difference {
-                    order,
-                    seasonal_periods,
-                } => {
-                    let period = seasonal_periods.filter(|&p| p > 1).unwrap_or(0);
-                    (
-                        order.saturating_add(period),
-                        order.saturating_mul(2).saturating_add(period),
-                    )
-                }
-                Transform::Simple { window } => (window.saturating_sub(1), *window),
-                Transform::Weighted { weights } => (
-                    weights.len().saturating_sub(1),
-                    weights.len().saturating_mul(2),
-                ),
-                Transform::Exponential { .. } => (rows, 0),
-                Transform::AutoDifference => {
-                    return Err(Error::new(
-                        "unsupported_preprocess",
-                        "order",
-                        "dataset",
-                        "不支持自动定阶",
-                    ));
-                }
-            };
-            ColumnState::new(transform.clone())?;
-            warmup = warmup.saturating_add(lag).min(rows);
-            state_bytes = state_bytes
-                .saturating_add(size_of::<ColumnState>())
-                .saturating_add(history.saturating_mul(2 * size_of::<Option<f64>>()));
+            if matches!(transform, Transform::ForwardFill { limit: None }) {
+                return Err(invalid("limit", "前向填补须声明最大间隔"));
+            }
+            let (lag, bytes) = transform.requirements(rows)?;
+            // 有限预热须留足隔离带；递归状态从当前分区首行开始，不要求段外历史。
+            if matches!(transform, Transform::Exponential { .. }) {
+                from_start |= lag != 0;
+            } else {
+                required = required.saturating_add(lag).min(rows);
+            }
+            state_bytes = state_bytes.saturating_add(bytes);
         }
         Ok(Self {
             binding,
-            warmup,
+            warmup: if from_start { rows } else { required },
+            required,
             state_bytes,
         })
+    }
+
+    fn lookback(&self, plan: &Plan) -> i64 {
+        let span = self.binding.source.samples();
+        let rows = ((span.end - span.start) / plan.step_ms) as usize;
+        (plan.history - 1).saturating_add(self.warmup).min(rows) as i64 * plan.step_ms
     }
 }
 
@@ -164,6 +181,7 @@ pub struct Dataset<'a> {
     windows: Vec<Window>,
     excluded: Excluded,
     fit: Fitted,
+    prefixes: Prefixes,
     context: RunContext,
     _permit: MemoryPermit,
 }
@@ -213,8 +231,9 @@ impl<'a> Dataset<'a> {
             .ok_or_else(|| invalid("samples", "窗口索引过大"))?;
         let permit = ctx.reserve(
             bytes
-                + plan.features.len() * (size_of::<Input>() + size_of::<Stats>())
-                + plan.targets.len() * (size_of::<Binding>() + size_of::<Stats>()),
+                .saturating_add(plan.heap_bytes())
+                .saturating_add(plan.features.len() * (size_of::<Input>() + size_of::<Stats>()))
+                .saturating_add(plan.targets.len() * (size_of::<Binding>() + size_of::<Stats>())),
         )?;
         for (i, source) in sources.iter().enumerate() {
             if source.entity() != first.entity()
@@ -234,28 +253,18 @@ impl<'a> Dataset<'a> {
                 return Err(invalid("step_ms", "采样时刻不在指定网格上"));
             }
         }
-        let inputs = plan
-            .features
-            .iter()
-            .map(|f| Input::new(sources, f, rows))
-            .collect::<Result<Vec<_>, _>>()?;
-        let targets = plan
-            .targets
-            .iter()
-            .map(|c| Binding::resolve(sources, c))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut windows = Vec::new();
-        windows.try_reserve_exact(capacity).map_err(|_| {
-            Error::new(
-                "resource_exhausted",
-                "memory_bytes",
-                "dataset",
-                "窗口索引内存不足",
-            )
-        })?;
+        let mut inputs = allocated(plan.features.len())?;
+        for feature in &plan.features {
+            inputs.push(Input::new(sources, feature, rows)?);
+        }
+        let mut targets = allocated(plan.targets.len())?;
+        for column in &plan.targets {
+            targets.push(Binding::resolve(sources, column)?);
+        }
+        let mut windows = allocated(capacity)?;
         let mut excluded = Excluded::default();
         let mut populated = [false; 3];
-        let warmup = inputs.iter().map(|i| i.warmup).max().unwrap();
+        let warmup = inputs.iter().map(|i| i.required).max().unwrap();
         for i in plan.history..=rows - plan.horizon {
             ctx.check()?;
             let start = range.start + i as i64 * step;
@@ -304,6 +313,7 @@ impl<'a> Dataset<'a> {
                 "切分后存在无有效监督的分区",
             ));
         }
+        let prefixes = Prefixes::build(&plan, &inputs, &windows, ctx)?;
         ctx.check()?;
         Ok(Self {
             plan,
@@ -313,6 +323,7 @@ impl<'a> Dataset<'a> {
             windows,
             excluded,
             fit: Fitted::default(),
+            prefixes,
             context: ctx.clone(),
             _permit: permit,
         })

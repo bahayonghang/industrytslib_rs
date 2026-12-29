@@ -1,4 +1,4 @@
-use super::{Binding, Dataset, Partition, Stats, invalid};
+use super::{Binding, Dataset, Partition, allocated, invalid, prefix::Scaling};
 use its_core::{Error, MemoryPermit};
 use its_data::Reading;
 use its_preprocess::ColumnState;
@@ -25,16 +25,13 @@ impl Cell {
         binding: Binding<'_>,
         grid: i64,
         cutoff: i64,
-        stats: Option<&Stats>,
+        scaling: Scaling,
     ) -> Result<Self, Error> {
         let Some((row, raw)) = binding.read(grid, cutoff) else {
             return Ok(Self::default());
         };
         let value = match raw {
-            Reading::Valid(x) => Some(match stats {
-                Some(scale) => scale.apply(x)?,
-                None => x,
-            }),
+            Reading::Valid(x) => Some(scaling.apply(x)?),
             _ => None,
         };
         Ok(Self {
@@ -121,18 +118,21 @@ impl<'a> Dataset<'a> {
             let anchor = w.anchor;
             anchors.push(anchor);
             let first = anchor - (cfg.history - 1) as i64 * step;
+            let (left, right) = match w.partition {
+                Partition::Train => (range.start, cfg.train_end),
+                Partition::Validation => (cfg.train_end, cfg.validation_end),
+                Partition::Test => (cfg.validation_end, range.end),
+            };
+            let floor = if cfg.strict { left } else { range.start };
             for (k, input) in self.inputs.iter().enumerate() {
                 // 各锚点可见的版本不同，不得沿用更晚锚点的滚动状态。
-                let mut states = cfg.features[k]
-                    .transforms
-                    .iter()
-                    .cloned()
-                    .map(ColumnState::new)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let start =
-                    first - input.warmup.min(((first - range.start) / step) as usize) as i64 * step;
-                let scale = cfg.standardize.then_some(&self.fit.features[k]);
-                let mut grid = start;
+                let transforms = &cfg.features[k].transforms;
+                let mut states = allocated(transforms.len())?;
+                for transform in transforms {
+                    states.push(ColumnState::new(transform.clone())?);
+                }
+                let scale = self.prefixes.feature(index, k, cfg, &self.fit.features[k]);
+                let mut grid = anchor.saturating_sub(input.lookback(cfg)).max(floor);
                 loop {
                     self.context.check()?;
                     let mut cell = Cell::read(input.binding, grid, anchor, scale)?;
@@ -151,16 +151,16 @@ impl<'a> Dataset<'a> {
                     grid += step;
                 }
             }
-            let cutoff = match w.partition {
-                Partition::Train => cfg.train_end,
-                Partition::Validation => cfg.validation_end,
-                Partition::Test => range.end,
-            } - 1;
+            let cutoff = right - 1;
             for j in 1..=cfg.horizon {
                 self.context.check()?;
                 for (k, &target) in self.targets.iter().enumerate() {
-                    let stats = cfg.standardize.then_some(&self.fit.targets[k]);
-                    labels.push(Cell::read(target, anchor + j as i64 * step, cutoff, stats)?);
+                    let scale = if cfg.standardize {
+                        Scaling::frozen(&self.fit.targets[k])
+                    } else {
+                        Scaling::Raw
+                    };
+                    labels.push(Cell::read(target, anchor + j as i64 * step, cutoff, scale)?);
                 }
             }
         }
