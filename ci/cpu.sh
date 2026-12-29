@@ -50,6 +50,7 @@ verify() {
     set -x
     cp Cargo.lock "$out/Cargo.lock"
     cp tests/consumer/Cargo.lock "$out/consumer.lock"
+    cp tests/opt-consumer/Cargo.lock "$out/opt-consumer.lock"
     cp tests/consumer/project.toml "$out/project.toml"
     git rev-parse --verify HEAD > "$out/HEAD.txt"
     : "${RUSTUP_TOOLCHAIN:?请指定 RUSTUP_TOOLCHAIN}"
@@ -95,7 +96,8 @@ verify() {
         return 1
     fi
 
-    check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli
+    check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli \
+        its-data its-dataset its-preprocess its-opt its-nn
     cli="$PWD/target/$target/release/industryts-rs$suffix"
     check_linkage "$cli" its-cli
     ITS_CLI=$cli
@@ -115,6 +117,46 @@ verify() {
     diff -u "$out/list.json" "$out/consumer-list.json"
     test -s "$out/cli.json"
     diff -u "$out/cli.json" "$out/consumer.json"
+
+    # 第三方优化消费者只链接独立求解库，不能由工作区其它成员带入模型后端。
+    check_workspace opt-consumer tests/opt-consumer/Cargo.toml target/opt-consumer its-opt-consumer
+    local opt="$PWD/target/opt-consumer/$target/release/its-opt-consumer$suffix"
+    check_linkage "$opt" its-opt-consumer
+    if grep -Ei 'candle|polars|its-(models|train|runtime|nn)' \
+        "$out/its-opt-consumer.normal-build.txt" "$out/its-opt.normal-build.txt"; then
+        echo "独立优化库引入模型或数据框架" >&2
+        return 1
+    fi
+    "${isolated[@]}" "$opt" > "$out/optimization.txt"
+    test -s "$out/optimization.txt"
+
+    local args=(--locked --no-default-features --target "$target" --target-dir target)
+    local files=(-p its-data -p its-dataset --features its-dataset/files)
+    "${cargo[@]}" test "${args[@]}" "${files[@]}"
+    "${cargo[@]}" build "${args[@]}" --release "${files[@]}"
+    local tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${files[@]}")
+    "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/files.normal-build.txt"
+    "${tree[@]}" -e features > "$out/files.features.txt"
+    "${tree[@]}" -d -e normal,build > "$out/files.duplicates.txt"
+    check_dependencies "$out/files.normal-build.txt"
+
+    local examples=(-p its-nn -p its-preprocess -p its-opt --examples)
+    "${cargo[@]}" test "${args[@]}" "${examples[@]}"
+    "${cargo[@]}" build --release "${args[@]}" "${examples[@]}"
+    local bin="$PWD/target/$target/release/examples" example
+    for example in preprocess_reference solver_reference scan_reference; do
+        check_linkage "$bin/$example$suffix" "$example"
+    done
+
+    # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
+    local python=python3
+    if [[ -n "$suffix" ]]; then
+        python=python
+    fi
+    export PYTHONUTF8=1
+    "$python" -B -S tools/reference/evidence.py
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog)
+    "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
 }
 
 verify 2>&1 | tee "$out/verify.log"
