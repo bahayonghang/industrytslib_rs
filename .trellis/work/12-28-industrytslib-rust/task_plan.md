@@ -4,7 +4,7 @@
 
 目标是在没有 Python 的环境中独立完成数据接入、特征处理、训练、推理、优化和影子回放，并通过 PyO3 暴露同一套计算。以 [Python 4.0.1 固定提交](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为范围，3.7.8 只用于追溯变化。
 
-**已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8–#11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
+**已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
 **当前交付：[模型发布 #12](https://github.com/bahayonghang/industrytslib_rs/issues/12)。** 复用 #10 的 `MLTrainer:regressor:Ridge` 和 #11 的 `time_series:forecasting:DLinear` 原生 CPU 推理包及其既定判定，不新增算法、旧权重格式或 GPU 结论。按[整包发布约定](../../../docs/模型与实验.md#打包发布与重载)验收：只按验证集均方误差选优，同分保留先到的候选。测试区只用于最后评价。用合成数据和同一段阳泉控制序列检查独立进程重载、发布竞争、在途读者、指定版本损坏及显式回滚。发布前后使用相同固定输入，模型、列序、变换和输出须整包一致；不另设数值容差。
 
@@ -26,7 +26,7 @@ Windows x64 本地 SDK 按 `e205cbc` 的 release 构建复核以下范围。Rust
 
 ### 文件窗口之后的验收边界
 
-#5 的十个直达入口均适用业务验证：在 #3 封存的阳泉控制序列上逐列核对，另用合成数据检查相同分支。离线结果不进入在线历史。三端互读、GPU 实机和总清单结算分别归 #15–#16、#21 和 #73。
+#5 的十个直达入口均适用业务验证：在 #3 封存的阳泉控制序列上逐列核对，另用合成数据检查相同分支。离线结果不进入在线历史。三端互读、GPU 实机和总清单结算分别归 #15 和 #16、#21 和 #73。
 
 | 票和规范 ID | 原生结果生成前确定的验收边界 |
 |---|---|
