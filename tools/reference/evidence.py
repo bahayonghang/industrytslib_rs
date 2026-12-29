@@ -234,9 +234,11 @@ def verify(path, ids, controlled=None, *, frozen=None):
     public = frozen if frozen is not None else results
     from native import TICKETS, validate_index, validate_measurement
     from services import ISSUES, check_observed, validate_services
+    from publication import ISSUE, validate_observations, validate_publication
     number = index['issue']
     native = number in TICKETS
     service = number in ISSUES
+    publication = number == ISSUE
     book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or number == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
@@ -244,12 +246,14 @@ def verify(path, ids, controlled=None, *, frozen=None):
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
         if (record['status'] == 'passed' and not native
-                or record['status'] == 'contract_verified' and not service):
+                or record['status'] == 'contract_verified' and not (service or publication)):
             raise ValueError('参考记录不得代签算法通过')
     if native:
         validate_index(public, number, index['records'], book)
     elif service:
         validate_services(public, number, index['records'])
+    elif publication:
+        validate_publication(public, index['records'])
     for record in index['records']:
         key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
@@ -272,6 +276,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
                 validate_measurement(book, record, ref, measured)
             elif service:
                 check_observed(record['branch'], ref, measured['outputs'])
+            elif publication:
+                validate_observations(ref, record['performance'], measured['outputs'])
         pending += ref is None or measured is None
     return len(seen) - pending, pending
 
@@ -375,8 +381,9 @@ def verify_freeze(root):
 def issue_paths(root):
     from native import TICKETS
     from services import ISSUES
+    from publication import ISSUE
     paths = sorted((root / 'issues').glob('*.json'))
-    missing = {2, 3, *TICKETS, *ISSUES} - {int(p.stem) for p in paths}
+    missing = {2, 3, *TICKETS, *ISSUES, ISSUE} - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
     return paths

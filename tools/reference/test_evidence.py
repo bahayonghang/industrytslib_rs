@@ -66,6 +66,122 @@ class EvidenceTest(unittest.TestCase):
             self.check([r], self.root)
 
 
+class PublicationTest(unittest.TestCase):
+    def test_publication_requires_all_five_cpu_consumers_without_filtering(self):
+        from publication import checked_publication, contract
+        case = contract(ROOT / 'evidence')
+        tests = [
+            'dlinear::selected_cpu_package_reloads_in_a_fresh_process',
+            'ridge::conditional_publish_pins_readers_and_replays_rollback',
+            'ridge::one_cross_process_writer_wins_and_stale_revision_cannot_return',
+            'ridge::rejected_switch_never_substitutes_or_changes_current',
+            'ridge::validation_selects_before_test_and_cancellation_preserves_current',
+        ]
+        text = ('running 5 tests\n' + ''.join(f'test {name} ... ok\n' for name in tests)
+                + '\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; '
+                '0 filtered out; finished in 0.31s\n')
+        self.assertEqual(checked_publication(case, text), tests)
+        for altered in (text.replace(tests[0], 'selection::ridge'),
+                        text.replace(tests[0], tests[1]), text.replace('0 ignored', '1 ignored'),
+                        text.replace('0 filtered', '1 filtered'), text.replace('5 passed', '4 passed'),
+                        text.replace('5 tests', '4 tests'), text + text):
+            with self.subTest(output=altered), self.assertRaises(ValueError):
+                checked_publication(case, altered)
+
+    def test_history_or_other_success_cannot_be_relabelled_as_publication(self):
+        from evidence import inventory
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+            # 即使原始文件、输入、输出和摘要都能互相对上，也不是整包切换。
+            record = load(ROOT / 'evidence/issues/9.json')['records'][0]
+            record.update(status='difference_only')
+            save(Path(folder) / 'runs/9.json', load(ROOT / 'evidence/runs/9.json'))
+            save(path, dict(schema_version=1, issue=12, records=[record]))
+            with self.assertRaisesRegex(ValueError, '发布'):
+                verify(path, set(inventory()), frozen=ROOT / 'evidence')
+
+    def test_claiming_the_right_test_names_does_not_prove_a_release_run(self):
+        from evidence import inventory
+        from publication import contract, identity
+        case = contract(ROOT / 'evidence')
+        row = identity(case)
+        old = load(ROOT / 'evidence/issues/9.json')['records'][0]
+        row.update(platform=old['platform'], implementation_version=old['implementation_version'],
+                   batch='publication-20261229T160101621969Z', comparison_at=old['comparison_at'],
+                   result_sha256=digest(case['outputs']))
+        result = {k: row[k] for k in ('client', 'batch', 'input_sha256', 'comparison_at')}
+        result['outputs'] = case['outputs']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+            save(Path(folder) / 'runs/12.json', {'items': {'model-publication': {'publication': result}}})
+            for perf in (None, old['performance']):
+                row['performance'] = perf
+                save(path, dict(schema_version=1, issue=12, records=[row]))
+                with self.subTest(performance=perf), self.assertRaisesRegex(ValueError, '发布'):
+                    verify(path, set(inventory()), frozen=ROOT / 'evidence')
+
+    def test_pre_publication_commit_cannot_be_relabelled_as_a_release_pair(self):
+        from publication import contract, identity, validate_publication
+        root = ROOT / 'evidence'
+        row = load(root / 'issues/9.json')['records'][0]
+        row.update(identity(contract(root)), batch='publication-20261229T160101621969Z')
+        row['performance'].update(memory_scope='test_parent_process', verifier_sha256='a' * 64)
+        row['performance']['build'].update(
+            package='its-runtime', test='publication', features=['dlinear', 'publication', 'ridge'],
+            version='0.1.0', consumer='tests/publication.rs', verifier='its-verify',
+            verifier_source='src/bin/its-verify.rs', verifier_sha256='a' * 64)
+        with self.assertRaisesRegex(ValueError, '源码'):
+            validate_publication(root, [row])
+
+    def test_verifier_must_come_from_the_same_release_as_the_consumer(self):
+        import sys
+        from capture_publication import release_pair
+        from publication import contract
+        case = contract(ROOT / 'evidence')
+        package = ROOT / 'crates/its-runtime'
+        suffix = '.exe' if sys.platform == 'win32' else ''
+        # 只检查 Cargo 消息及其指向的文件，不启动或登记任何测试进程。
+        with tempfile.TemporaryDirectory() as folder:
+            release = Path(folder).resolve() / 'release'
+            binary = release / 'deps' / ('publication-123456789abcdef0' + suffix)
+            verifier = release / ('its-verify' + suffix)
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'consumer')
+            verifier.write_bytes(b'verifier')
+            test = dict(reason='compiler-artifact', package_id='path+file:///its-runtime#0.1.0',
+                        manifest_path=str(package / 'Cargo.toml'), features=['dlinear', 'publication', 'ridge'],
+                        profile=dict(test=True, opt_level='3', debug_assertions=False),
+                        target=dict(name='publication', kind=['test'], src_path=str(package / 'tests/publication.rs')),
+                        executable=str(binary))
+            child = dict(test, profile=dict(test['profile'], test=False), executable=str(verifier),
+                         target=dict(name='its-verify', kind=['bin'], src_path=str(package / 'src/bin/its-verify.rs')))
+            self.assertEqual(release_pair(case, release, [child, test]), (binary, verifier))
+            for messages in ([test], [test, child, child], [test, dict(child, features=['publication'])],
+                             [test, dict(child, profile=test['profile'])],
+                             [test, dict(child, package_id='path+file:///different#0.1.0')],
+                             [test, dict(child, executable=str(binary))],
+                             [dict(test, target=dict(test['target'], src_path=str(package / 'tests/selection.rs'))),
+                              child]):
+                with self.subTest(messages=messages), self.assertRaises(ValueError):
+                    release_pair(case, release, messages)
+
+    def test_publication_binds_all_transcripts_to_the_recorded_build_and_timings(self):
+        from publication import contract, validate_observations
+        case = contract(ROOT / 'evidence')
+        tests = case['outputs']['tests']
+        report = ('running 5 tests\n' + ''.join(f'test {name} ... ok\n' for name in tests)
+                  + '\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; '
+                  '0 filtered out; finished in 0.04s\n')
+        perf = {'wall_ns': [51000000, 52000000, 53000000], 'build': {'verifier_sha256': 'a' * 64}}
+        output = dict(tests=tests, trials=[report] * 3, performance_sha256=digest(perf))
+        for changed in (dict(output, trials=[report] * 2),
+                        dict(output, trials=[report, report.replace(tests[1], 'selection'), report]),
+                        dict(output, performance_sha256=digest(dict(perf, build={'verifier_sha256': 'b' * 64}))),
+                        dict(output, performance_sha256=digest(dict(perf, wall_ns=[1, 2, 3])))):
+            with self.subTest(output=changed), self.assertRaises(ValueError):
+                validate_observations(case, perf, changed)
+
+
 class ComparisonTest(unittest.TestCase):
     def test_only_one_preapproved_exact_scope_can_pass(self):
         keys = dict(id='time_series:forecasting:DLinear', task='forecasting', output='prediction',
