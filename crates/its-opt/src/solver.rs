@@ -1,6 +1,6 @@
 use crate::{
     AskTell, Individual, Problem, ProblemSpec, Proposals, Ranked, Report, Result, RunContext,
-    survivors,
+    operators::survivor_rows,
 };
 
 /// 本地 SplitMix64 流。每批只在完整提交时推进会话持有的状态。
@@ -135,7 +135,7 @@ pub trait Solver: Clone + Sized {
         limit: usize,
         _rng: &mut Random,
     ) -> Result<Vec<usize>> {
-        Ok(survivors(order, limit).into_iter().map(|r| r.row).collect())
+        Ok(survivor_rows(order, limit))
     }
     fn start(
         self,

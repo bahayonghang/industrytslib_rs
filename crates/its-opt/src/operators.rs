@@ -247,6 +247,10 @@ pub type Duplicate = fn(&[Gene], &[Gene]) -> bool;
 pub type Survival =
     fn(&ProblemSpec, &[Individual], &[Ranked], usize, &mut Random) -> Result<Vec<usize>>;
 
+pub(crate) fn survivor_rows(order: &[Ranked], limit: usize) -> Vec<usize> {
+    survivors(order, limit).into_iter().map(|r| r.row).collect()
+}
+
 #[derive(Clone, Copy)]
 pub struct Operators {
     pub sampling: Operator<Sampling>,
@@ -267,7 +271,7 @@ impl Default for Operators {
             repair: Operator::mixed("bounds_step", "1", repair),
             duplicate: Operator::mixed("exact", "1", |a, b| a == b),
             survival: Operator::mixed("rank_crowding", "1", |_, _, order, n, _| {
-                Ok(survivors(order, n).into_iter().map(|r| r.row).collect())
+                Ok(survivor_rows(order, n))
             }),
         }
     }
