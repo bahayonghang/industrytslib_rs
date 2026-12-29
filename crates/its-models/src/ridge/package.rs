@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{ID, RidgeModel, RidgePlan, Standardize, Structure};
 use crate::{
-    Expected, FileSpec, MANIFEST, PackageKind, checked_manifest, invalid,
+    Expected, FileSpec, MANIFEST, PackageKind, PackagePin, checked_manifest, invalid,
     payload::{encode, read_object, write},
 };
 
@@ -95,6 +95,27 @@ impl RidgeModel {
         expected: &Structure,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        Self::load_expected(directory, &columns, expected, None, ctx)
+    }
+
+    /// 从发布记录指定的清单加载，不接受同目录下其他合法版本的清单。
+    pub fn load_pinned(
+        directory: &Path,
+        columns: &[String],
+        expected: &Structure,
+        pin: PackagePin<'_>,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        Self::load_expected(directory, columns, expected, Some(pin), ctx)
+    }
+
+    fn load_expected(
+        directory: &Path,
+        columns: &[String],
+        expected: &Structure,
+        pin: Option<PackagePin<'_>>,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         let (manifest, _manifest_permit) = checked_manifest(
             directory,
@@ -103,12 +124,14 @@ impl RidgeModel {
                 task: "regressor",
                 implementation_version: "1",
                 kind: PackageKind::Inference,
-                columns: &columns,
+                columns,
                 transforms: &["standardize".into()],
                 partitions: &["main".into()],
             },
             Some(ctx),
+            pin,
         )?;
+        let columns = manifest.columns;
         #[cfg(test)]
         tests::replace_after_check(directory);
         let structure_path = &manifest.structure.0.path;

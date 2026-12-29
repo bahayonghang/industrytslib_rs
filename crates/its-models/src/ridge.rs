@@ -1,7 +1,8 @@
 //! Ridge 的单源时序适配。窗口维序为样本、时间、通道，矩阵按行展平。
 
 use its_core::{Error, MemoryPermit, RunContext};
-use its_ml::ridge::{Matrix, Ridge, Values, column_mean};
+pub use its_ml::ridge::Values;
+use its_ml::ridge::{Matrix, Ridge, column_mean};
 use serde::{Deserialize, Serialize};
 
 mod package;
@@ -181,6 +182,10 @@ pub struct RidgePlan {
 }
 
 impl RidgePlan {
+    pub fn structure(&self) -> &Structure {
+        &self.structure
+    }
+
     pub fn new(
         columns: Vec<String>,
         structure: Structure,
@@ -348,7 +353,7 @@ impl RidgePlan {
                         Space::Standardized => value,
                         Space::Raw => {
                             let j = if labels { self.targets[i] } else { i };
-                            (value - self.transform.mean[j]) / self.transform.scale[j]
+                            self.standardize(value, j)
                         }
                     };
                     if !value.is_finite() {
@@ -360,6 +365,10 @@ impl RidgePlan {
             }
         }
         ctx.check()
+    }
+
+    fn standardize(&self, value: f64, column: usize) -> f64 {
+        (value - self.transform.mean[column]) / self.transform.scale[column]
     }
 
     fn input_size(&self) -> usize {
@@ -432,6 +441,39 @@ impl RidgeModel {
             self.plan
                 .flatten(&windows[i..=i], Space::Raw, false, row, ctx)
         })?;
+        self.inverse(values, ctx)
+    }
+
+    /// 连续原始窗口按批、时间、通道排列。仅在预测工作区内标准化当前一行。
+    pub fn predict_flat(
+        &self,
+        columns: &[String],
+        windows: &[f64],
+        ctx: &RunContext,
+    ) -> Result<Values, Error> {
+        ctx.check()?;
+        if columns != self.plan.columns {
+            return Err(invalid("columns", "输入列名或顺序与训练时不一致"));
+        }
+        let width = self.plan.input_size();
+        if !windows.len().is_multiple_of(width) {
+            return Err(invalid("windows", "输入不是完整的历史窗口"));
+        }
+        let values = self
+            .regression
+            .predict_with(windows.len() / width, ctx, |i, row| {
+                let sample = &windows[i * width..(i + 1) * width];
+                for (j, (out, &value)) in row.iter_mut().zip(sample).enumerate() {
+                    if j.is_multiple_of(4096) {
+                        ctx.check()?;
+                    }
+                    *out = self.plan.standardize(value, j % columns.len());
+                    if !out.is_finite() {
+                        return Err(invalid("windows", "标准化结果不是有限数"));
+                    }
+                }
+                Ok(())
+            })?;
         self.inverse(values, ctx)
     }
 

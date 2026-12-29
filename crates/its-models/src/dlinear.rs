@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 mod package;
 mod prediction;
 pub mod workspace;
-pub use package::TrainingPackage;
-pub use prediction::{Backward, Pending, Prediction};
+pub use package::{InferencePackage, TrainingPackage};
+pub use prediction::{Backward, FlatPrediction, Pending, Prediction};
 
 pub const ID: &str = "time_series:forecasting:DLinear";
 pub type Named = BTreeMap<String, Tensor>;

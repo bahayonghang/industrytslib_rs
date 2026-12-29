@@ -3,7 +3,9 @@ use std::fs;
 use std::path::Path;
 
 use its_core::RunContext;
+use sha2::{Digest, Sha256};
 
+use crate::PackagePin;
 use crate::ridge::{RidgeModel, RidgePlan, Solver, Standardize, Structure};
 
 thread_local! {
@@ -19,6 +21,53 @@ pub(super) fn replace_after_check(directory: &Path) {
         *digit = if *digit == b'1' { b'2' } else { b'1' };
         fs::write(path, bytes).unwrap();
     }
+}
+
+#[test]
+fn pin_checks_exact_manifest_bytes_and_not_just_directory_name() {
+    let version = format!("its-ridge-pinned-{}", std::process::id());
+    let dir = std::env::temp_dir().join(&version);
+    let ctx = RunContext::new(1 << 20, None);
+    let columns = vec!["x".into()];
+    let config = || Structure {
+        seq_len: 1,
+        pred_len: 1,
+        target_columns: columns.clone(),
+        alpha: 1.,
+        fit_intercept: true,
+        solver: Solver::Svd,
+    };
+    let transform = Standardize::fit(&[vec![0.], vec![2.]], [0, 2], &ctx).unwrap();
+    RidgePlan::new(columns.clone(), config(), transform, &ctx)
+        .unwrap()
+        .fit(&[0., 1.], &[2., 2.], &ctx)
+        .unwrap()
+        .save(&dir, &version)
+        .unwrap();
+    let path = dir.join("manifest.json");
+    let mut bytes = fs::read(&path).unwrap();
+    let load = |source: &[u8]| {
+        let pin = PackagePin {
+            version: &version,
+            manifest: Sha256::digest(source).into(),
+        };
+        RidgeModel::load_pinned(&dir, &columns, &config(), pin, &ctx)
+    };
+    let model = load(&bytes).unwrap();
+    assert_eq!(&*model.predict_flat(&columns, &[1.], &ctx).unwrap(), &[3.]);
+    drop(model);
+    let mut changed = bytes.clone();
+    changed.push(b'\n');
+    fs::write(&path, changed).unwrap();
+    assert_eq!(load(&bytes).unwrap_err().field, "manifest.sha256");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    manifest["package_id"] = "other".into();
+    bytes = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let error = load(&bytes).unwrap_err();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(error.field, "package_id");
+    assert_eq!(ctx.used_bytes(), 0);
 }
 
 #[test]

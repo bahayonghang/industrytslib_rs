@@ -5,8 +5,10 @@ use std::path::Path;
 use candle_core::{Device, Tensor};
 use its_core::RunContext;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::{Config, DLinear, MANIFEST, Named};
+use crate::PackagePin;
 
 // 只在调用线程的预验和加载之间替换真实文件，避免靠休眠猜测竞态窗口。
 thread_local! {
@@ -45,6 +47,43 @@ fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
     });
     model.save_training(directory, &model, &model.parameters, &state)?;
     Ok(config)
+}
+
+#[test]
+fn pinned_package_and_flat_forecast_hold_separate_permits() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let train = temp.path().join("training");
+    let config = checkpoint(&train)?;
+    let ctx = RunContext::new(1 << 20, None);
+    let dir = temp.path().join("frozen");
+    DLinear::load_training(&train, &config, &ctx)?
+        .restore(|model, _, _, _| model.save_inference(&dir))?;
+    let manifest = fs::read(dir.join(MANIFEST))?;
+    let pin = PackagePin {
+        version: "frozen",
+        manifest: Sha256::digest(manifest).into(),
+    };
+    let package = DLinear::load_pinned(&dir, &config, pin, &ctx)?;
+    let held = ctx.used_bytes();
+    assert!(held >= 4 * size_of::<f32>());
+    let prediction = package.predict_flat(&[1., 2.], &ctx)?;
+    assert_eq!(prediction.values(), &[3., 4.]);
+    assert_eq!(ctx.used_bytes(), held + 2 * size_of::<f64>());
+    drop(package);
+    assert_eq!(ctx.used_bytes(), 2 * size_of::<f64>());
+    drop(prediction);
+    assert_eq!(ctx.used_bytes(), 0);
+    let pin = PackagePin {
+        version: "frozen",
+        manifest: [0; 32],
+    };
+    let error = DLinear::load_pinned(&dir, &config, pin, &ctx)
+        .err()
+        .expect("错误清单摘要不应加载");
+    assert_eq!(error.field, "manifest.sha256");
+    assert_eq!(ctx.used_bytes(), 0);
+    Ok(())
 }
 
 #[test]
