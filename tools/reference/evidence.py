@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +25,7 @@ def resolve_output(output, controlled):
         return public, None
     private = controlled.resolve()
     # 工作树内的 target 可能被构建器重定向到库外缓存；两个方向的链接都不能绕过隔离。
-    for path in (controlled.absolute(), private):
+    for path in (Path(os.path.abspath(controlled)), private):
         if (any((p / '.git').exists() for p in (path, *path.parents))
                 or public.is_relative_to(path) or path.is_relative_to(public)):
             raise ValueError('受控结果必须与 Git 工作树和公开目录隔离')
@@ -340,6 +341,15 @@ def verify_freeze(root):
             raise ValueError('规则版本不匹配')
 
 
+def issue_paths(root):
+    from native import TICKETS
+    paths = sorted((root / 'issues').glob('*.json'))
+    missing = {2, 3, *TICKETS} - {int(p.stem) for p in paths}
+    if missing:
+        raise ValueError(f'缺少分票记录：{sorted(missing)}')
+    return paths
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--controlled', type=Path, help='受控参考包所在目录，不提供时单列待复核数')
@@ -356,9 +366,8 @@ if __name__ == '__main__':
         print('合成 Ridge joblib 字节摘要一致')
     else:
         print('合成 Ridge joblib 待受控复核')
-    paths = sorted((args.root / 'issues').glob('*.json'))
-    if not paths:
-        parser.error('未找到分票记录')
-    for path in paths:
+    for path in issue_paths(args.root):
         verified, pending = verify(path, ids, args.controlled)
         print(f'#{path.stem} 摘要核对 {verified}，受控待复核 {pending}')
+        if any(row['status'] in ('blocked', 'failed') for row in load(path)['records']):
+            parser.error(f'#{path.stem} 仍有失败或受阻项')

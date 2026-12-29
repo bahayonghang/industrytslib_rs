@@ -1,4 +1,7 @@
 import copy
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +32,76 @@ class NativeComparisonTest(unittest.TestCase):
         self.assertEqual(report['first_difference'], 'chunk_diagnostic.states[0][3][1][0]')
         self.assertGreater(report['max_abs']['chunk_diagnostic.states'], 0.09)
 
+    def test_terminal_error_cannot_hide_the_first_divergent_scan_step(self):
+        def change(out):
+            out['whole']['states'][0][1][0][2] += 1.
+            out['whole']['final_state'][0][0][2] += 1.
+        status, error = self.assess('time_series:forecasting:MambaSimple', 'selective_scan', change)
+        self.assertEqual(status, 'failed')
+        self.assertEqual(error['first_difference'], 'whole.states[0][1][0][2]')
+
+    def test_repeated_issues_and_unattested_binaries_cannot_start_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for flags, reason in [(['--issue', '4', '--issue', '4'], '重复票号'),
+                                  (['--issue', '14'], '构建回执')]:
+                result = subprocess.run([sys.executable, '-B', '-S', str(ROOT / 'tools/reference/replay.py'),
+                                         '--bin', tmp, '--output', str(Path(tmp) / 'results'), *flags],
+                                        capture_output=True, encoding='utf-8', env={**os.environ, 'PYTHONUTF8': '1'})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse((Path(tmp) / 'results').exists())
+
+    def test_missing_solver_index_cannot_be_hidden_by_other_tickets(self):
+        from evidence import issue_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for n in (2, 3, 4, 14):
+                save(root / f'issues/{n}.json', {})
+            with self.assertRaisesRegex(ValueError, '13'):
+                issue_paths(root)
+
+    def test_failure_and_separate_batches_are_not_a_duplicate_pass(self):
+        from native import validate_index
+        sources = ROOT / 'evidence'
+        receipt = load(sources / 'issues/14.json')['records'][0]
+        failed = dict(receipt, batch='retry', result=None, result_sha256=None, status='failed',
+                      error={'first_difference': 'scan'}, reason='原生退出 1', performance=None)
+        validate_index(sources, 14, [receipt, failed], self.book)
+        with self.assertRaises(ValueError):
+            validate_index(sources, 14, [receipt, dict(failed, status='passed')], self.book)
+
+    def test_unavailable_scan_keeps_input_and_error_without_a_passing_result(self):
+        from replay import run_case
+        case = self.ref['time_series:forecasting:MambaSimple']['selective_scan']
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs, cost, failure = run_case(Path(tmp) / 'absent', b'{}', case, {}, 14, 'selective_scan')
+            self.assertIsNone(outputs)
+            self.assertIsNone(cost)
+            self.assertEqual(failure['first_difference'], 'execution')
+            self.assertIn('FileNotFoundError', failure['reason'])
+            self.assertNotIn(tmp, failure['reason'])
+
+    def test_missing_seed_keeps_the_rejection_for_the_failed_run(self):
+        name = 'optimization:solver:NSGA2'
+        branch = 'synthetic_zdt1_2d'
+        case = load(ROOT / 'evidence/references/zdt1.json')['items'][name][branch]
+        actual = copy.deepcopy(case['outputs'])
+        actual['runs'].pop()
+        status, errors = evaluate(self.book, name, branch, 'synthetic', case, actual, self.stamp)
+        self.assertEqual(status, 'failed')
+        self.assertEqual(errors['first_difference'], 'runs')
+        self.assertIn('种子', errors['rejection'])
+
+    def test_length_mode_requires_a_real_checksum_and_measured_quantiles(self):
+        from measure import statistics, checksum
+        for output in (b'', b'{}', b'{"checksum":true}', b'{"checksum":1e999}'):
+            with self.assertRaises(ValueError):
+                checksum(output)
+        self.assertEqual(checksum(b'{"checksum":0.25}'), 0.25)
+        report = statistics([30, 10, 20], 2, 'rows')
+        self.assertEqual(report['latency_ns'], {'p50': 20, 'p95': 30, 'p99': 30})
+        self.assertEqual(report['units_per_second'], 100_000_000.)
+
     def test_metadata_is_exact_and_tolerance_does_not_leak_to_another_column(self):
         name = 'direct:preprocess:impute_forward_fill'
         def changed(column):
@@ -53,6 +126,13 @@ class NativeComparisonTest(unittest.TestCase):
             self.assertEqual(resolve_output(base / 'public', base / 'private'),
                              ((base / 'public').resolve(), (base / 'private').resolve()))
 
+    def test_parent_relative_controlled_directory_outside_checkout_is_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / 'work/.git').mkdir(parents=True)
+            private = base / 'work/../private'
+            self.assertEqual(resolve_output(base / 'work/out', private)[1], (base / 'private').resolve())
+
     def test_scan_receipt_cannot_relabel_the_binary_or_omit_a_peak(self):
         from native import validate_index
         sources = ROOT / 'evidence'
@@ -61,6 +141,13 @@ class NativeComparisonTest(unittest.TestCase):
                        lambda r: r.update(implementation_version='4.0.1'),
                        lambda r: r.update(platform='linux-x86_64' if r['platform'].startswith('win') else 'win32-AMD64'),
                        lambda r: r['performance'].pop('binary_sha256'),
+                       lambda r: r['performance']['build'].update(profile='debug'),
+                       lambda r: r['performance']['build'].update(features=['cuda']),
+                       lambda r: r['performance']['build'].update(binary_sha256='0' * 64),
+                       lambda r: r['performance']['build'].pop('lock_sha256'),
+                       lambda r: r['performance']['lengths']['7'].pop('checksum'),
+                       lambda r: r['performance']['lengths']['1024'].update(units_per_second=1),
+                       lambda r: r['performance']['latency_ns'].update(p95=0),
                        lambda r: r['performance']['lengths']['128']['peak_bytes'].pop()):
             records = copy.deepcopy(receipt)
             change(records[0])

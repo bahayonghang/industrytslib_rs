@@ -1,6 +1,8 @@
 """直接启动已构建的 Rust 示例，测冷进程墙钟时间和内核记录的峰值驻留内存。"""
 
 import hashlib
+import json
+import math
 import os
 import platform
 import subprocess
@@ -65,6 +67,23 @@ def describe(executable):
     return dict(cpu=cpu, os=platform.release(), binary_sha256=binary, threads=1,
                 method='cold_process_with_json', warmups=0,
                 memory='PeakWorkingSetSize' if sys.platform == 'win32' else 'wait4_maxrss')
+
+
+def statistics(times, units, unit):
+    """三次独立冷启动，最近秩分位；吞吐按累计工作量除以总时间。"""
+    ordered = sorted(times)
+    latency = {f'p{p}': ordered[(len(times) * p - 1) // 100] for p in (50, 95, 99)}
+    return dict(latency_ns=latency, units=units, unit=unit,
+                units_per_second=units * len(times) * 1_000_000_000 / sum(times))
+
+
+def checksum(data):
+    from evidence import _unique
+    result = json.loads(data, object_pairs_hook=_unique)
+    if (not isinstance(result, dict) or set(result) != {'checksum'}
+            or type(result['checksum']) is not float or not math.isfinite(result['checksum'])):
+        raise ValueError('扫描长度测量缺少有效校验值')
+    return result['checksum']
 
 
 def measure(executable, payload, *args):
