@@ -47,6 +47,38 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
     };
     let process = offline("process", &[1, 6, 7]);
     let lab = offline("lab", &[2, 3, 4, 5, 8]);
+    // 把 1 分 30 秒的化验推迟至第 3 分钟发布，此前不能影响第 2 分钟的整分钟网格。
+    let at_minute = DecisionPlan {
+        start_ms: START,
+        step_ms: MIN,
+        history: 2,
+        features: &[Feature {
+            column: Column::new("lab", "value"),
+            transforms: vec![],
+        }],
+        stats: None,
+    };
+    let before = offline("lab", &[2, 4]);
+    let mut later = SnapshotBuilder::new("lab", &scan, csv.version(), &run).unwrap();
+    let mut delayed = row(3);
+    delayed.available_at += MIN;
+    for observation in [row(2), delayed, row(4)] {
+        later.push(observation).unwrap();
+    }
+    let later = later.finish().unwrap();
+    let anchor = START + 2 * MIN;
+    let expected = at_minute.replay(&[&before], anchor, &run).unwrap();
+    assert_eq!(
+        at_minute.replay(&[&later], anchor, &run).unwrap().history(),
+        expected.history()
+    );
+    assert_eq!(
+        at_minute
+            .replay(&[&later], anchor + MIN, &run)
+            .unwrap_err()
+            .field,
+        "step_ms"
+    );
     let make = |name, transforms| Feature {
         column: Column::new(name, "value"),
         transforms,
@@ -106,12 +138,12 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
         let p_ack = p.commit().unwrap();
         q.stage(offset, anchor, &assays).unwrap();
         assert!(
-            matches!(plan.freeze(&[&p, &q], anchor, &run), Err(e) if e.code == "not_ready" && e.origin == "lab")
+            matches!(plan.freeze(&mut [&mut p, &mut q], anchor, &run), Err(e) if e.code == "not_ready" && e.origin == "lab")
         );
         if minute == 3 {
             q.disconnect();
             assert!(
-                matches!(plan.freeze(&[&p, &q], anchor, &run), Err(e) if e.code == "disconnected")
+                matches!(plan.freeze(&mut [&mut p, &mut q], anchor, &run), Err(e) if e.code == "disconnected")
             );
             q = open_lab();
             assert_eq!(q.committed().unwrap().offset, 2);
@@ -119,7 +151,7 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
         }
         let q_ack = q.commit().unwrap();
         let expected = plan.replay(&[&process, &lab], anchor, &run).unwrap();
-        let actual = plan.freeze(&[&p, &q], anchor, &run).unwrap();
+        let actual = plan.freeze(&mut [&mut p, &mut q], anchor, &run).unwrap();
         assert_eq!(actual.anchor(), anchor);
         assert_eq!(actual.boundaries()[0].position, Some(p_ack));
         assert_eq!(actual.boundaries()[1].position, Some(q_ack));
@@ -161,7 +193,9 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
     q.commit().unwrap();
     let anchor = START + 4 * MIN;
     assert_eq!(
-        plan.freeze(&[&p, &q], anchor, &run).unwrap_err().code,
+        plan.freeze(&mut [&mut p, &mut q], anchor, &run)
+            .unwrap_err()
+            .code,
         "history_expired"
     );
     let truncated = DecisionPlan {
@@ -169,11 +203,24 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
         ..plan
     };
     assert_eq!(
-        truncated.freeze(&[&p, &q], anchor, &run).unwrap_err().field,
+        truncated
+            .freeze(&mut [&mut p, &mut q], anchor, &run)
+            .unwrap_err()
+            .field,
         "start_ms"
     );
     let rebuilt = plan.replay(&[&process, &lab], anchor, &run).unwrap();
     assert_eq!(rebuilt.history(), frozen[2].history());
+    let cancelled = RunContext::new(1 << 20, None);
+    cancelled.cancel();
+    assert_eq!(
+        plan.freeze(&mut [&mut p, &mut q], later, &cancelled)
+            .unwrap_err()
+            .code,
+        "cancelled"
+    );
+    assert_eq!(p.snapshot(later).unwrap_err().code, "disconnected");
+    assert_eq!(q.snapshot(later).unwrap_err().code, "disconnected");
     drop((p, q));
     std::fs::remove_dir_all(dir).unwrap();
 }

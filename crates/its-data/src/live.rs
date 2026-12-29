@@ -79,6 +79,18 @@ impl<'s> LiveSource<'s> {
         ctx: &'a RunContext,
     ) -> Result<Subscription<'a>, Error> {
         self.require(Capability::Subscribe, ctx)?;
+        // 位点可原子替换，锁却必须始终指向同一个文件，不能让另一分区把它当位点。
+        if path
+            .extension()
+            .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"lock"))
+        {
+            return Err(Error::new(
+                "invalid_checkpoint",
+                "checkpoint",
+                self.id,
+                "位点文件不能使用保留的 .lock 后缀",
+            ));
+        }
         if self.id.is_empty()
             || request.partition.is_empty()
             || request.start_ms == i64::MAX
@@ -328,8 +340,8 @@ impl Subscription<'_> {
     }
 
     /// 只借用已确认版本；调用方须按决策时刻读取可见修订。
-    pub fn snapshot(&self, anchor: i64) -> Result<&Snapshot, Error> {
-        self.check()?;
+    pub fn snapshot(&mut self, anchor: i64) -> Result<&Snapshot, Error> {
+        self.check().inspect_err(|_| self.disconnect())?;
         match &self.retained {
             Some(snap) if anchor < snap.samples().start => {
                 Err(self.error("history_expired", "anchor", "决策时刻早于保留范围"))

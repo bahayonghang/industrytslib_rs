@@ -72,13 +72,28 @@ impl Decision {
 impl DecisionPlan<'_> {
     pub fn freeze(
         &self,
-        streams: &[&Subscription<'_>],
+        streams: &mut [&mut Subscription<'_>],
+        anchor: i64,
+        ctx: &RunContext,
+    ) -> Result<Decision, Error> {
+        self.collect(streams, anchor, ctx).inspect_err(|error| {
+            if matches!(error.code, "cancelled" | "deadline_exceeded") {
+                for stream in streams {
+                    stream.disconnect();
+                }
+            }
+        })
+    }
+
+    fn collect(
+        &self,
+        streams: &mut [&mut Subscription<'_>],
         anchor: i64,
         ctx: &RunContext,
     ) -> Result<Decision, Error> {
         let _scratch = ctx.reserve(size_of_val(streams))?;
         let mut sources = allocated(streams.len())?;
-        for stream in streams {
+        for stream in streams.iter_mut() {
             if stream.start_ms() != self.start_ms {
                 return Err(invalid("start_ms", "决策与订阅必须使用相同的工况段起点"));
             }
@@ -142,7 +157,10 @@ impl DecisionPlan<'_> {
                 if row.sample_at > anchor {
                     break;
                 }
-                if row.sample_at >= self.start_ms && (row.sample_at - self.start_ms) % step != 0 {
+                if row.known_at() <= anchor
+                    && row.sample_at >= self.start_ms
+                    && (row.sample_at - self.start_ms) % step != 0
+                {
                     return Err(invalid("step_ms", "采样时刻不在指定网格上"));
                 }
             }

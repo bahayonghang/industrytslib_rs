@@ -65,6 +65,14 @@ fn restart_replays_only_unconfirmed_changes_including_old_sample_revisions() {
     let ctx = RunContext::new(1 << 20, None);
     let data = fixture(&ctx);
     let feed = LiveSource::new("feed", data.version());
+    for reserved in ["lab.lock", "lab.LOCK"] {
+        let collision = store.0.join(reserved);
+        assert!(matches!(
+            feed.subscribe(request(&data), &collision, &ctx),
+            Err(e) if e.code == "invalid_checkpoint"
+        ));
+        assert!(!collision.with_added_extension("lock").exists());
+    }
     let first = &data.rows()[..2];
     let revision = &data.rows()[2..3];
     // 另一个分区可以在同一目录使用带后缀的位点名。
@@ -146,11 +154,25 @@ fn quota_rejections_preserve_lab_delivery_and_cancel_releases_the_cursor() {
     run.cancel();
     assert_eq!(stream.commit().unwrap_err().code, "cancelled");
     assert_eq!(run.used_bytes(), 0);
-    let restart = feed.subscribe(limits, &path, &ctx).unwrap();
+    let mut restart = feed.subscribe(limits, &path, &ctx).unwrap();
     assert_eq!(restart.committed(), Some(confirmed));
     assert_eq!(
         restart.snapshot(START + 2 * MIN).unwrap_err().code,
         "not_ready"
+    );
+    drop(restart);
+    let read = RunContext::new(1 << 16, None);
+    let mut cursor = feed.subscribe(limits, &path, &read).unwrap();
+    cursor.stage(3, START + 2 * MIN, &[]).unwrap();
+    read.cancel();
+    assert_eq!(
+        cursor.snapshot(confirmed.watermark).unwrap_err().code,
+        "cancelled"
+    );
+    assert_eq!(read.used_bytes(), 0);
+    assert_eq!(
+        feed.subscribe(limits, &path, &ctx).unwrap().committed(),
+        Some(confirmed)
     );
 }
 
