@@ -5,6 +5,7 @@ use std::error::Error;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use its_core::RunContext;
 use its_models::ridge::{ID, RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
 use serde::{Deserialize, Serialize};
 
@@ -75,14 +76,15 @@ fn run(input: impl Read, package: Option<&Path>, output: impl Write) -> Result<(
         fit_intercept: ml.fit_intercept,
         solver: ml.solver,
     };
+    let ctx = RunContext::new(1 << 20, None);
     let matrices = |plan: &RidgePlan| -> Result<_> {
         Ok((
-            plan.design(&data.windows, Space::Standardized)?,
-            plan.labels(&data.targets, Space::Standardized)?,
+            plan.design(&data.windows, Space::Standardized, &ctx)?,
+            plan.labels(&data.targets, Space::Standardized, &ctx)?,
         ))
     };
     let (model, design, labels) = if let Some(path) = package {
-        let model = RidgeModel::load(path, columns, &structure)?;
+        let model = RidgeModel::load(path, columns, &structure, &ctx)?;
         let (x, y) = matrices(model.plan())?;
         (model, x, y)
     } else {
@@ -92,13 +94,15 @@ fn run(input: impl Read, package: Option<&Path>, output: impl Write) -> Result<(
             mean: vec![data.mean, 2. * data.mean],
             scale: vec![data.scale, data.scale],
         };
-        let plan = RidgePlan::new(columns, structure, transform)?;
+        let plan = RidgePlan::new(columns, structure, transform.into_fitted(&ctx)?, &ctx)?;
         let (x, y) = matrices(&plan)?;
-        (plan.fit(&x, &y)?, x, y)
+        (plan.fit(&x, &y, &ctx)?, x, y)
     };
-    let prediction = model.predict_standardized(&design)?;
-    let test = model.plan().design(&data.holdout, Space::Standardized)?;
-    let holdout = model.predict_original_units(&test)?;
+    let prediction = model.predict_standardized(&design, &ctx)?;
+    let test = model
+        .plan()
+        .design(&data.holdout, Space::Standardized, &ctx)?;
+    let holdout = model.predict_original_units(&test, &ctx)?;
     let outputs = model.intercept().len();
     let result = Outputs {
         design: design.chunks_exact(seq_len * 2).collect(),

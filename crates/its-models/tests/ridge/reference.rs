@@ -78,9 +78,10 @@ fn loading_uses_the_saved_regression_and_transform_not_the_replay_labels() {
         scale: vec![2., 2.],
     };
     // 独立训练的单样本模型只能给出常量预测。请求内的标签与缩放都不相同。
-    let model = RidgePlan::new(columns, structure, scale)
+    let ctx = its_core::RunContext::new(1 << 20, None);
+    let model = RidgePlan::new(columns, structure, scale.into_fitted(&ctx).unwrap(), &ctx)
         .unwrap()
-        .fit(&[0.; 6], &[0., 1., 2., 3.])
+        .fit(&[0.; 6], &[0., 1., 2., 3.], &ctx)
         .unwrap();
     let dir = std::env::temp_dir().join(format!("its-ridge-reference-{}", std::process::id()));
     model.save(&dir, "constant").unwrap();

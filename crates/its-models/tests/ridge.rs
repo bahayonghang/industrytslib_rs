@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use its_core::RunContext;
 use its_models::ridge::{RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,14 +27,46 @@ fn columns() -> Vec<String> {
 }
 
 #[test]
+fn rejects_a_single_window_too_large_for_a_contiguous_output() {
+    let mut config = structure();
+    config.pred_len = isize::MAX as usize / size_of::<f64>();
+    let ctx = RunContext::new(1 << 20, None);
+    let transform = Standardize::fit(&[vec![0., 0.]], [0, 1], &ctx).unwrap();
+    let error = RidgePlan::new(columns(), config, transform, &ctx).unwrap_err();
+    assert_eq!(error.field, "target_columns");
+}
+
+#[test]
+fn standardization_and_flattening_hold_permits_and_fit_honors_deadlines() {
+    let rows = [vec![1., 2.], vec![3., 4.]];
+    let ctx = RunContext::new(1024, None);
+    let scale = Standardize::fit(&rows, [0, 2], &ctx).unwrap();
+    assert_eq!(ctx.used_bytes(), 4 * size_of::<f64>());
+    let plan = RidgePlan::new(columns(), structure(), scale, &ctx).unwrap();
+    let samples = [rows.to_vec(), rows.to_vec()];
+    let small = RunContext::new(8 * size_of::<f64>(), None);
+    let x = plan.design(&samples, Space::Raw, &small).unwrap();
+    let err = plan.labels(&samples, Space::Raw, &small).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    drop(x);
+    let y = plan.labels(&samples, Space::Raw, &small).unwrap();
+    let expired = RunContext::new(1024, Some(std::time::Instant::now()));
+    let err = plan.fit(&y, &y, &expired).unwrap_err();
+    assert_eq!(err.code, "deadline_exceeded");
+    drop(y);
+    assert_eq!((ctx.used_bytes(), small.used_bytes()), (0, 0));
+}
+
+#[test]
 fn trained_on_only_the_requested_rows_and_the_last_steps_in_target_order() {
     let mut raw = [vec![0., 9.], vec![2., 12.], vec![4., 12.], vec![8., 0.]];
-    let scale = Standardize::fit(&raw, [1, 3]).unwrap();
+    let ctx = RunContext::new(1 << 20, None);
+    let scale = Standardize::fit(&raw, [1, 3], &ctx).unwrap();
     assert_eq!(scale.mean, [3., 12.]);
     assert_eq!(scale.scale, [1., 1.]);
     raw[3] = vec![1e10, -1e10];
-    assert_eq!(Standardize::fit(&raw, [1, 3]).unwrap(), scale);
-    let plan = RidgePlan::new(columns(), structure(), scale).unwrap();
+    assert_eq!(*Standardize::fit(&raw, [1, 3], &ctx).unwrap(), *scale);
+    let plan = RidgePlan::new(columns(), structure(), scale, &ctx).unwrap();
     let windows = [
         vec![vec![2., 12.], vec![3., 13.]],
         vec![vec![4., 12.], vec![3., 13.]],
@@ -42,12 +75,12 @@ fn trained_on_only_the_requested_rows_and_the_last_steps_in_target_order() {
         vec![vec![0., 0.], vec![10., 4.], vec![14., 9.]],
         vec![vec![1., 1.], vec![14., 8.], vec![18., 5.]],
     ];
-    let x = plan.design(&windows, Space::Raw).unwrap();
-    let y = plan.labels(&targets, Space::Raw).unwrap();
-    assert_eq!(x, [-1., 0., 0., 1., 1., 0., 0., 1.]);
-    assert_eq!(y, [-2., 1., 2., 6., 2., 5., 6., 2.]);
-    let model = plan.fit(&x, &y).unwrap();
-    let predicted = model.predict(&columns(), &windows).unwrap();
+    let x = plan.design(&windows, Space::Raw, &ctx).unwrap();
+    let y = plan.labels(&targets, Space::Raw, &ctx).unwrap();
+    assert_eq!(*x, [-1., 0., 0., 1., 1., 0., 0., 1.]);
+    assert_eq!(*y, [-2., 1., 2., 6., 2., 5., 6., 2.]);
+    let model = plan.fit(&x, &y, &ctx).unwrap();
+    let predicted = model.predict(&columns(), &windows, &ctx).unwrap();
     for (y, expected) in predicted.iter().zip([11., 5., 15., 8., 13., 7., 17., 6.]) {
         assert!((y - expected).abs() < 1e-12, "{predicted:?}");
     }
@@ -55,7 +88,7 @@ fn trained_on_only_the_requested_rows_and_the_last_steps_in_target_order() {
     let mut wrong = columns();
     wrong.reverse();
     assert_eq!(
-        model.predict(&wrong, &windows).unwrap_err().field,
+        model.predict(&wrong, &windows, &ctx).unwrap_err().field,
         "columns"
     );
 }
@@ -94,11 +127,14 @@ impl Package {
             mean: vec![10., 100.],
             scale: vec![2., 4.],
         };
-        let plan = RidgePlan::new(columns(), structure(), transform).unwrap();
+        let ctx = RunContext::new(1 << 20, None);
+        let scale = transform.into_fitted(&ctx).unwrap();
+        let plan = RidgePlan::new(columns(), structure(), scale, &ctx).unwrap();
         let model = plan
             .fit(
                 &[-1., 0., 0., 0., 1., 0., 0., 0.],
                 &[-2., 0., 1., 7., 2., 4., 5., 3.],
+                &ctx,
             )
             .unwrap();
         model.save(&path, "test-ridge").unwrap();
@@ -113,17 +149,41 @@ impl Drop for Package {
 }
 
 #[test]
+fn raw_prediction_reserves_input_and_output_before_transforming_samples() {
+    let package = Package::save();
+    let prep = RunContext::new(1 << 20, None);
+    let model = RidgeModel::load(&package.0, columns(), &structure(), &prep).unwrap();
+    let windows = [vec![vec![12., 100.], vec![10., 100.]]];
+    let bytes = 4 * size_of::<f64>();
+    let small = RunContext::new(2 * bytes - 1, None);
+    let err = model.predict(&columns(), &windows, &small).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    assert_eq!(small.peak_bytes(), 0);
+
+    let run = RunContext::new(2 * bytes, None);
+    let prediction = model.predict(&columns(), &windows, &run).unwrap();
+    assert_eq!(run.used_bytes(), bytes);
+    run.cancel();
+    let err = model.predict_standardized(&[0.; 4], &run).unwrap_err();
+    assert_eq!(err.code, "cancelled");
+    drop(prediction);
+    drop(model);
+    assert_eq!((run.used_bytes(), prep.used_bytes()), (0, 0));
+}
+
+#[test]
 fn inference_in_a_new_process_uses_only_package_state() {
     const KEY: &str = "ITS_TEST_RIDGE_PROCESS_PACKAGE";
     if let Some(path) = std::env::var_os(KEY) {
-        let model = RidgeModel::load(Path::new(&path), columns(), &structure()).unwrap();
+        let ctx = RunContext::new(1 << 20, None);
+        let model = RidgeModel::load(Path::new(&path), columns(), &structure(), &ctx).unwrap();
         let windows = [vec![vec![12., 100.], vec![10., 100.]]];
-        let prediction = model.predict(&columns(), &windows).unwrap();
+        let prediction = model.predict(&columns(), &windows, &ctx).unwrap();
         assert_eq!(prediction.len(), 4);
         for (a, b) in prediction.iter().zip([104., 16., 116., 18.]) {
             assert!((a - b).abs() < 1e-12, "{prediction:?}");
         }
-        println!("ridge: {prediction:?}");
+        println!("ridge: {:?}", &*prediction);
         return;
     }
     let package = Package::save();
@@ -147,16 +207,17 @@ fn inference_in_a_new_process_uses_only_package_state() {
 #[test]
 fn rejects_incompatible_or_corrupt_packages_even_with_recomputed_digests() {
     let package = Package::save();
+    let ctx = RunContext::new(1 << 20, None);
     let mut reordered = columns();
     reordered.reverse();
-    let err = RidgeModel::load(&package.0, reordered, &structure()).unwrap_err();
+    let err = RidgeModel::load(&package.0, reordered, &structure(), &ctx).unwrap_err();
     assert_eq!(err.field, "columns");
     let mut wrong = structure();
     wrong.target_columns.reverse();
-    let err = RidgeModel::load(&package.0, columns(), &wrong).unwrap_err();
+    let err = RidgeModel::load(&package.0, columns(), &wrong, &ctx).unwrap_err();
     assert_eq!(err.field, "structure");
     fs::write(package.0.join("weights.json"), "broken").unwrap();
-    let error = || RidgeModel::load(&package.0, columns(), &structure()).unwrap_err();
+    let error = || RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
     assert_eq!(error().field, "partitions[0].file.length");
     fs::remove_file(package.0.join("transform.json")).unwrap();
     assert_eq!(error().field, "transforms[0].file.path");
@@ -189,7 +250,7 @@ fn rejects_incompatible_or_corrupt_packages_even_with_recomputed_digests() {
     ] {
         let package = Package::save();
         package.replace(file, pointer, field, value);
-        let err = RidgeModel::load(&package.0, columns(), &structure()).unwrap_err();
+        let err = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
         assert_eq!(
             (err.code, err.origin.as_str(), err.field.as_str()),
             ("invalid_package", file, field)

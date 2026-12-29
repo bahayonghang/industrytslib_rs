@@ -3,13 +3,13 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::path::Path;
 
-use its_core::{Error, Object};
+use its_core::{Error, Object, RunContext};
 use its_ml::ridge::Ridge;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{ID, RidgeModel, RidgePlan, Structure};
+use super::{ID, RidgeModel, RidgePlan, Standardize, Structure};
 use crate::{Expected, MANIFEST, PackageKind, checked_manifest, invalid, open_file, parse_error};
 
 #[derive(Serialize, Deserialize)]
@@ -53,7 +53,7 @@ impl RidgeModel {
         }
         fs::create_dir(directory).map_err(|e| invalid("directory", e.to_string()))?;
         let structure = write(directory, "structure.json", &self.plan.structure)?;
-        let transform = write(directory, "transform.json", &self.plan.transform)?;
+        let transform = write(directory, "transform.json", &self.plan.transform.params)?;
         let weights = write(
             directory,
             "weights.json",
@@ -80,7 +80,9 @@ impl RidgeModel {
         directory: &Path,
         columns: Vec<String>,
         expected: &Structure,
+        ctx: &RunContext,
     ) -> Result<Self, Error> {
+        ctx.check()?;
         let manifest = checked_manifest(
             directory,
             &Expected {
@@ -105,19 +107,31 @@ impl RidgeModel {
                 "输入窗口、输出顺序或模型参数与配置不一致",
             ));
         }
-        let transform = read(directory, transform_path)?;
-        let plan = RidgePlan::new(columns, structure, transform).map_err(|e| {
+        ctx.check()?;
+        let transform: Standardize = read(directory, transform_path)?;
+        let package_error = |e: Error| {
+            if e.code != "invalid_ridge" {
+                return e;
+            }
             let path = match e.field.as_str() {
                 "fit_range" | "mean" | "scale" => transform_path,
                 _ => structure_path,
             };
             Error::new("invalid_package", e.field, path, e.reason)
-        })?;
+        };
+        let transform = transform.into_fitted(ctx).map_err(package_error)?;
+        let plan = RidgePlan::new(columns, structure, transform, ctx).map_err(package_error)?;
         let weights: Weights<Vec<Vec<f64>>, Vec<f64>> = read(directory, weights_path)?;
         let bad_weights =
             |field: &str, reason: &str| Error::new("invalid_package", field, weights_path, reason);
-        let regression = Ridge::from_parts(weights.coefficients, weights.intercept)
-            .map_err(|e| bad_weights(&e.field, &e.reason))?;
+        let regression =
+            Ridge::from_parts(weights.coefficients, weights.intercept, ctx).map_err(|e| {
+                if e.code == "invalid_ridge" {
+                    bad_weights(&e.field, &e.reason)
+                } else {
+                    e
+                }
+            })?;
         if regression.coefficients().len() != plan.output_size()
             || regression.coefficients()[0].len() != plan.input_size()
         {
@@ -129,6 +143,7 @@ impl RidgeModel {
         if !plan.structure.fit_intercept && regression.intercept().iter().any(|&v| v != 0.) {
             return Err(bad_weights("intercept", "禁用截距时偏置必须为零"));
         }
+        ctx.check()?;
         Ok(Self { plan, regression })
     }
 }

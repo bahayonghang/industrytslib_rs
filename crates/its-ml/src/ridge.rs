@@ -1,5 +1,15 @@
-use faer::{Mat, MatRef};
-use its_core::Error;
+use faer::MatRef;
+use its_core::{Error, MemoryPermit, RunContext};
+
+mod memory;
+pub use memory::Values;
+
+fn checkpoint(index: usize, ctx: &RunContext) -> Result<(), Error> {
+    if index.is_multiple_of(4096) {
+        ctx.check()?;
+    }
+    Ok(())
+}
 
 fn invalid(field: &str, reason: &str) -> Error {
     Error::new("invalid_ridge", field, "Ridge", reason)
@@ -13,12 +23,16 @@ pub struct Matrix<'a> {
 }
 
 impl<'a> Matrix<'a> {
-    pub fn new(data: &'a [f64], cols: usize) -> Result<Self, Error> {
+    pub fn new(data: &'a [f64], cols: usize, ctx: &RunContext) -> Result<Self, Error> {
+        ctx.check()?;
         if cols == 0 || data.is_empty() || !data.len().is_multiple_of(cols) {
             return Err(invalid("shape", "矩阵行列必须非空，且每行等长"));
         }
-        if !data.iter().all(|v| v.is_finite()) {
-            return Err(invalid("data", "矩阵中存在非有限值"));
+        for block in data.chunks(4096) {
+            ctx.check()?;
+            if !block.iter().all(|v| v.is_finite()) {
+                return Err(invalid("data", "矩阵中存在非有限值"));
+            }
         }
         Ok(Self { data, cols })
     }
@@ -27,20 +41,25 @@ impl<'a> Matrix<'a> {
         MatRef::from_row_major_slice(self.data, self.data.len() / self.cols, self.cols)
     }
 
-    fn centered(self) -> Result<(Mat<f64>, Vec<f64>), Error> {
+    fn centered(self, ctx: &RunContext) -> Result<(Vec<f64>, Vec<f64>), Error> {
+        ctx.check()?;
         let mut means = vec![0.; self.cols];
-        for row in self.data.chunks_exact(self.cols) {
-            for (sum, v) in means.iter_mut().zip(row) {
-                *sum += v;
+        for (i, &value) in self.data.iter().enumerate() {
+            checkpoint(i, ctx)?;
+            means[i % self.cols] += value;
+        }
+        let rows = self.view().nrows();
+        let mut centered = Vec::with_capacity(self.data.len());
+        for (j, mean) in means.iter_mut().enumerate() {
+            *mean /= rows as f64;
+            for row in self.data.chunks_exact(self.cols) {
+                checkpoint(centered.len(), ctx)?;
+                let value = row[j] - *mean;
+                if !value.is_finite() {
+                    return Err(invalid("data", "中心化结果超出有限数范围"));
+                }
+                centered.push(value);
             }
-        }
-        let input = self.view();
-        for mean in &mut means {
-            *mean /= input.nrows() as f64;
-        }
-        let centered = Mat::from_fn(input.nrows(), self.cols, |i, j| input[(i, j)] - means[j]);
-        if !centered.is_all_finite() {
-            return Err(invalid("data", "中心化结果超出有限数范围"));
         }
         Ok((centered, means))
     }
@@ -51,6 +70,7 @@ impl<'a> Matrix<'a> {
 pub struct Ridge {
     coefficients: Vec<Vec<f64>>,
     intercept: Vec<f64>,
+    _permit: MemoryPermit,
 }
 
 impl Ridge {
@@ -60,26 +80,38 @@ impl Ridge {
         labels: Matrix<'_>,
         alpha: f64,
         fit_intercept: bool,
+        ctx: &RunContext,
     ) -> Result<Self, Error> {
+        ctx.check()?;
         if !alpha.is_finite() || alpha < 0. {
             return Err(invalid("alpha", "正则系数必须是非负有限数"));
         }
         if design.view().nrows() != labels.view().nrows() {
             return Err(invalid("labels", "特征和标签的样本数不同"));
         }
+        let rows = design.view().nrows();
+        let (peak, kept) = memory::fit_bytes(rows, design.cols, labels.cols, fit_intercept)
+            .ok_or_else(memory::overflow)?;
+        let mut permit = ctx.reserve(peak)?;
         let (xc, yc);
         let (x, y, means) = if fit_intercept {
-            xc = design.centered()?;
-            yc = labels.centered()?;
-            (xc.0.as_ref(), yc.0.as_ref(), Some((xc.1, yc.1)))
+            xc = design.centered(ctx)?;
+            yc = labels.centered(ctx)?;
+            (
+                MatRef::from_column_major_slice(&xc.0, rows, design.cols),
+                MatRef::from_column_major_slice(&yc.0, rows, labels.cols),
+                Some((xc.1, yc.1)),
+            )
         } else {
             (design.view(), labels.view(), None)
         };
-        let svd = x
-            .thin_svd()
-            .map_err(|_| invalid("design", "奇异值分解未收敛"))?;
+        ctx.check()?;
+        let svd = x.thin_svd();
+        ctx.check()?;
+        let svd = svd.map_err(|_| invalid("design", "奇异值分解未收敛"))?;
         let mut projected = svd.U().transpose() * y;
         for k in 0..projected.nrows() {
+            ctx.check()?;
             let s = svd.S()[k];
             // 与 sklearn 的 svd 求解器使用相同的绝对截止值，包括 alpha = 0。
             let gain = if s <= 1e-15 {
@@ -91,41 +123,88 @@ impl Ridge {
                 s / (s * s + alpha)
             };
             for out in 0..projected.ncols() {
+                checkpoint(out, ctx)?;
                 projected[(k, out)] *= gain;
             }
         }
+        ctx.check()?;
         let weights = svd.V() * projected;
-        let coefficients = (0..labels.cols)
-            .map(|j| (0..design.cols).map(|i| weights[(i, j)]).collect())
-            .collect::<Vec<Vec<f64>>>();
-        let intercept = if let Some((x_mean, y_mean)) = means {
-            y_mean
-                .iter()
-                .zip(&coefficients)
-                .map(|(mean, w)| mean - dot(&x_mean, w))
-                .collect()
-        } else {
-            vec![0.; labels.cols]
-        };
-        Self::from_parts(coefficients, intercept)
-    }
-
-    /// 直接接收已转换的数值，不解释外部模型文件。
-    pub fn from_parts(coefficients: Vec<Vec<f64>>, intercept: Vec<f64>) -> Result<Self, Error> {
-        let features = coefficients.first().map_or(0, Vec::len);
-        if features == 0
-            || coefficients
-                .iter()
-                .any(|row| row.len() != features || !row.iter().all(|v| v.is_finite()))
-        {
-            return Err(invalid("coefficients", "系数必须是非空等宽的有限数矩阵"));
+        ctx.check()?;
+        drop(svd);
+        let mut coefficients = Vec::with_capacity(labels.cols);
+        let mut intercept = Vec::with_capacity(labels.cols);
+        for j in 0..labels.cols {
+            ctx.check()?;
+            let mut row = Vec::with_capacity(design.cols);
+            for i in 0..design.cols {
+                checkpoint(i, ctx)?;
+                let weight = weights[(i, j)];
+                if !weight.is_finite() {
+                    return Err(invalid("coefficients", "系数超出有限数范围"));
+                }
+                row.push(weight);
+            }
+            let bias = match &means {
+                Some((x, y)) => y[j] - dot(x, &row, ctx)?,
+                None => 0.,
+            };
+            if !bias.is_finite() {
+                return Err(invalid("intercept", "截距超出有限数范围"));
+            }
+            coefficients.push(row);
+            intercept.push(bias);
         }
-        if intercept.len() != coefficients.len() || !intercept.iter().all(|v| v.is_finite()) {
-            return Err(invalid("intercept", "每个输出需要一个有限截距"));
-        }
+        ctx.check()?;
         Ok(Self {
             coefficients,
             intercept,
+            _permit: permit.split_off(kept)?,
+        })
+    }
+
+    /// 直接接收已转换的数值，不解释外部模型文件。
+    pub fn from_parts(
+        coefficients: Vec<Vec<f64>>,
+        intercept: Vec<f64>,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        ctx.check()?;
+        let features = coefficients.first().map_or(0, Vec::len);
+        if features == 0 {
+            return Err(invalid("coefficients", "系数矩阵不能为空"));
+        }
+        if intercept.len() != coefficients.len() {
+            return Err(invalid("intercept", "每个输出需要一个有限截距"));
+        }
+        let mut bytes = (coefficients.capacity() * size_of::<Vec<f64>>())
+            .checked_add(intercept.capacity() * size_of::<f64>())
+            .ok_or_else(memory::overflow)?;
+        for (i, row) in coefficients.iter().enumerate() {
+            checkpoint(i, ctx)?;
+            bytes = bytes
+                .checked_add(row.capacity() * size_of::<f64>())
+                .ok_or_else(memory::overflow)?;
+        }
+        let permit = ctx.reserve(bytes)?;
+        for (row, bias) in coefficients.iter().zip(&intercept) {
+            if !bias.is_finite() {
+                return Err(invalid("intercept", "每个输出需要一个有限截距"));
+            }
+            if row.len() != features {
+                return Err(invalid("coefficients", "系数矩阵每行必须等宽"));
+            }
+            for block in row.chunks(4096) {
+                ctx.check()?;
+                if !block.iter().all(|v| v.is_finite()) {
+                    return Err(invalid("coefficients", "系数必须为有限数"));
+                }
+            }
+        }
+        ctx.check()?;
+        Ok(Self {
+            coefficients,
+            intercept,
+            _permit: permit,
         })
     }
 
@@ -138,24 +217,69 @@ impl Ridge {
     }
 
     /// 依次返回每个样本的全部输出。
-    pub fn predict(&self, design: Matrix<'_>) -> Result<Vec<f64>, Error> {
+    pub fn predict(&self, design: Matrix<'_>, ctx: &RunContext) -> Result<Values, Error> {
+        ctx.check()?;
         if design.cols != self.coefficients[0].len() {
             return Err(invalid("design", "预测特征数与系数不匹配"));
         }
-        let mut result = Vec::with_capacity(design.view().nrows() * self.intercept.len());
-        for row in design.data.chunks_exact(design.cols) {
-            for (weights, bias) in self.coefficients.iter().zip(&self.intercept) {
-                let prediction = dot(row, weights) + bias;
-                if !prediction.is_finite() {
-                    return Err(invalid("prediction", "预测值超出有限数范围"));
-                }
-                result.push(prediction);
+        let outputs = self.intercept.len();
+        let mut result = Values::zeros(design.view().nrows(), outputs, ctx)?;
+        for (row, predictions) in design
+            .data
+            .chunks_exact(design.cols)
+            .zip(result.chunks_mut(outputs))
+        {
+            self.predict_row(row, predictions, ctx)?;
+        }
+        ctx.check()?;
+        Ok(result)
+    }
+
+    /// 按样本构造输入，所有输出与一行可复用的特征缓冲区共同预留。
+    pub fn predict_with(
+        &self,
+        rows: usize,
+        ctx: &RunContext,
+        mut fill: impl FnMut(usize, &mut [f64]) -> Result<(), Error>,
+    ) -> Result<Values, Error> {
+        ctx.check()?;
+        if rows == 0 {
+            return Err(invalid("windows", "缺少样本"));
+        }
+        let features = self.coefficients[0].len();
+        let outputs = self.intercept.len();
+        let (mut result, _scratch) = Values::prediction(rows, outputs, features, ctx)?;
+        let mut row = vec![0.; features];
+        for (i, predictions) in result.chunks_mut(outputs).enumerate() {
+            ctx.check()?;
+            fill(i, &mut row)?;
+            self.predict_row(&row, predictions, ctx)?;
+        }
+        ctx.check()?;
+        Ok(result)
+    }
+
+    fn predict_row(
+        &self,
+        row: &[f64],
+        predictions: &mut [f64],
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        for (j, prediction) in predictions.iter_mut().enumerate() {
+            *prediction = dot(row, &self.coefficients[j], ctx)? + self.intercept[j];
+            if !prediction.is_finite() {
+                return Err(invalid("prediction", "预测值超出有限数范围"));
             }
         }
-        Ok(result)
+        Ok(())
     }
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+fn dot(a: &[f64], b: &[f64], ctx: &RunContext) -> Result<f64, Error> {
+    let mut sum = 0.;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        checkpoint(i, ctx)?;
+        sum += x * y;
+    }
+    Ok(sum)
 }
