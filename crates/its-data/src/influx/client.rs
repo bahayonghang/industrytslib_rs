@@ -18,6 +18,7 @@ pub enum Deployment<'a> {
 pub struct Influx<'a> {
     id: &'a str,
     url: Url,
+    authorization_bytes: usize,
     deployment: Deployment<'a>,
     client: Client,
     runtime: Option<Runtime>,
@@ -27,6 +28,12 @@ pub struct Influx<'a> {
 pub struct History<'a> {
     db: &'a Influx<'a>,
     expected_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Query,
+    Write,
 }
 
 // Flux 字符串和 LP 标签使用相同白名单，禁止插值、转义和换行。
@@ -237,6 +244,7 @@ impl<'a> Influx<'a> {
         let mut auth =
             header::HeaderValue::from_str(&format!("{scheme} {token}")).map_err(|_| invalid())?;
         auth.set_sensitive(true);
+        let authorization_bytes = auth.len();
         let mut headers = header::HeaderMap::new();
         headers.insert(header::AUTHORIZATION, auth);
         let client = Client::builder()
@@ -260,6 +268,7 @@ impl<'a> Influx<'a> {
         Ok(Self {
             id,
             url,
+            authorization_bytes,
             deployment,
             client,
             runtime,
@@ -293,50 +302,84 @@ impl<'a> Influx<'a> {
         }
     }
 
-    fn query(
+    fn post(
         &self,
-        req: &Scan<'_>,
+        operation: Operation,
         ctx: &RunContext,
     ) -> Result<(RequestBuilder, MemoryPermit), Error> {
-        let mut url = self.url.clone();
+        let build = |path: &str, parameters: &[(&str, &str)]| {
+            // 配置只允许字母数字和 _.-，其中仅非 ASCII 字节需要展开为 %XX。
+            let mut len = (self.url.as_str().len() - 1).saturating_add(path.len());
+            for &(key, value) in parameters {
+                let escaped = value.bytes().filter(|b| !b.is_ascii()).count();
+                len = len
+                    .saturating_add(key.len() + 2)
+                    .saturating_add(value.len())
+                    .saturating_add(escaped.saturating_mul(2));
+            }
+            // URL 增长时按两倍容量预留，另计 HTTP URI、发送行和 Host。
+            // 查询还保留一份可重试的 URL；不可变正文与认证头在重试间共享。
+            let retry = usize::from(matches!(operation, Operation::Query));
+            let bytes = len
+                .saturating_mul(2 + 1 + 1 + retry)
+                .saturating_add(self.authorization_bytes);
+            let permit = ctx.reserve(bytes)?;
+            let mut url = self.url.clone();
+            url.set_path(path);
+            if !parameters.is_empty() {
+                url.query_pairs_mut()
+                    .extend_pairs(parameters.iter().copied());
+            }
+            Ok((self.client.post(url), permit))
+        };
+        match (operation, self.deployment) {
+            (Operation::Query, Deployment::V2 { org, .. }) => {
+                build("/api/v2/query", &[("org", org)])
+            }
+            (Operation::Query, Deployment::V3 { .. }) => build("/api/v3/query_sql", &[]),
+            (Operation::Write, Deployment::V2 { org, bucket }) => build(
+                "/api/v2/write",
+                &[("org", org), ("bucket", bucket), ("precision", "ms")],
+            ),
+            (Operation::Write, Deployment::V3 { database }) => build(
+                "/api/v3/write_lp",
+                &[
+                    ("db", database),
+                    ("precision", "millisecond"),
+                    ("accept_partial", "true"),
+                ],
+            ),
+        }
+    }
+
+    fn query(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<(Vec<u8>, MemoryPermit), Error> {
         let signal = &req.projection[0];
-        let (request, body, permit) = match self.deployment {
-            Deployment::V2 { org, bucket } => {
-                let (body, permit) = Query::Flux {
-                    query: FluxText(format_args!(
-                        r#"from(bucket: "{bucket}")
+        match self.deployment {
+            Deployment::V2 { bucket, .. } => Query::Flux {
+                query: FluxText(format_args!(
+                    r#"from(bucket: "{bucket}")
                     |> range(start: time(v: {}), stop: time(v: {}))
                     |> filter(fn: (r) => r._measurement == "its_history" and
                         r.entity == "{}" and r.segment == "{}" and
                         r.signal == "{}" and r.unit == "{}")
                     |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")"#,
-                        req.samples.start * 1_000_000,
-                        req.samples.end * 1_000_000,
-                        req.entity,
-                        req.segment,
-                        signal.name,
-                        signal.unit
-                    )),
-                    r#type: "flux",
-                    dialect: Dialect {
-                        header: true,
-                        annotations: ["group", "datatype", "default"],
-                    },
-                }
-                .encode(self.id, ctx)?;
-                url.set_path("/api/v2/query");
-                url.query_pairs_mut().append_pair("org", org);
-                (
-                    self.client
-                        .post(url)
-                        .header(header::ACCEPT, "application/csv"),
-                    body,
-                    permit,
-                )
+                    req.samples.start * 1_000_000,
+                    req.samples.end * 1_000_000,
+                    req.entity,
+                    req.segment,
+                    signal.name,
+                    signal.unit
+                )),
+                r#type: "flux",
+                dialect: Dialect {
+                    header: true,
+                    annotations: ["group", "datatype", "default"],
+                },
             }
+            .encode(self.id, ctx),
             Deployment::V3 { database } => {
                 // Core 3.5.0 对无类型占位符会在响应头送出后中断 JSONL；明确按毫秒整数绑定。
-                let (body, permit) = Query::Sql {
+                Query::Sql {
                     db: database,
                     format: "jsonl",
                     q: "SELECT * FROM its_history WHERE entity = $entity AND segment = $segment \
@@ -353,30 +396,31 @@ impl<'a> Influx<'a> {
                         hi: req.samples.end,
                     },
                 }
-                .encode(self.id, ctx)?;
-                url.set_path("/api/v3/query_sql");
-                (self.client.post(url), body, permit)
+                .encode(self.id, ctx)
             }
-        };
-        Ok((
-            request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body),
-            permit,
-        ))
+        }
     }
 
     async fn read_page(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Vec<u8>, Error> {
-        let (query, _body) = self.query(req, ctx)?;
+        let (mut query, _target) = self.post(Operation::Query, ctx)?;
+        let (body, _body) = self.query(req, ctx)?;
+        if self.deployment.protocol() == Protocol::Flux {
+            query = query.header(header::ACCEPT, "application/csv");
+        }
+        let query = query
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
         // 只在尚未接收成功响应头时重试一次。两次发送共享不可变请求体和同一份许可。
         for attempt in 1..=2 {
             ctx.check()?;
             let request = query
                 .try_clone()
                 .ok_or_else(|| Error::new("transport", "query", self.id, "无法构建查询请求"))?;
-            match request.send().await {
+            ctx.check()?;
+            let result = request.send().await;
+            ctx.check()?;
+            match result {
                 Ok(response) if response.status().is_success() => {
-                    ctx.check()?;
                     return self.page(response, req.page_bytes, ctx).await;
                 }
                 Ok(response) => {
@@ -427,8 +471,12 @@ impl<'a> Influx<'a> {
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(cap).map_err(|_| limit())?;
-        while let Some(chunk) = res.chunk().await.map_err(|_| truncated(self.id))? {
+        loop {
+            let next = res.chunk().await;
             ctx.check()?;
+            let Some(chunk) = next.map_err(|_| truncated(self.id))? else {
+                break;
+            };
             if chunk.len() > cap - bytes.len() {
                 return Err(limit());
             }
@@ -521,31 +569,12 @@ impl<'a> Influx<'a> {
                 "空写入批次",
             ));
         }
-        let mut url = self.url.clone();
-        match self.deployment {
-            Deployment::V2 { org, bucket } => {
-                url.set_path("/api/v2/write");
-                url.query_pairs_mut().extend_pairs([
-                    ("org", org),
-                    ("bucket", bucket),
-                    ("precision", "ms"),
-                ]);
-            }
-            Deployment::V3 { database } => {
-                url.set_path("/api/v3/write_lp");
-                url.query_pairs_mut().extend_pairs([
-                    ("db", database),
-                    ("precision", "millisecond"),
-                    ("accept_partial", "true"),
-                ]);
-            }
-        }
+        let (request, _target) = self.post(Operation::Write, ctx)?;
         self.run(async {
+            ctx.check()?;
             let unknown =
                 || Error::new("write_unknown", "write", self.id, "写入未确认，attempts=1");
-            let response = self
-                .client
-                .post(url)
+            let response = request
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(lp)
                 .send()

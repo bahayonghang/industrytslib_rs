@@ -132,7 +132,7 @@ fn writes_check_conflicts_and_page_size_before_transport() {
 fn raw_write_accounts_for_the_whole_allocation() {
     let mut lp = String::with_capacity(4096);
     lp.push_str("its_history value=1 1");
-    let ctx = RunContext::new(lp.len(), None);
+    let ctx = RunContext::new(2048, None);
     let deployment = Deployment::V3 {
         database: "history",
     };
@@ -146,12 +146,10 @@ fn raw_write_accounts_for_the_whole_allocation() {
         "resource_exhausted"
     );
     let lp = String::from("its_history value=1 1");
-    let exact = RunContext::new(lp.capacity(), None);
     assert_eq!(
-        db.write_lp(lp, &exact).unwrap_err().code,
+        db.write_lp(lp, &ctx).unwrap_err().code,
         "unsupported_capability"
     );
-    assert_eq!(exact.used_bytes(), 0);
     assert_eq!(ctx.used_bytes(), 0);
 }
 
@@ -228,16 +226,102 @@ fn query_rejects_oversized_labels_before_sending_either_protocol() {
 }
 
 #[test]
+fn reads_budget_the_encoded_organization_and_authorization_header() {
+    let org = "窑".repeat(400);
+    let token = "x".repeat(10_000);
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.page_bytes = 64;
+    let ctx = RunContext::new(2048, None);
+    for (service, protocol, credential) in [
+        (
+            Deployment::V2 {
+                org: &org,
+                bucket: "history",
+            },
+            Protocol::Flux,
+            "test",
+        ),
+        (SERVICES[0].0, Protocol::Flux, token.as_str()),
+        (SERVICES[1].0, Protocol::Sql, token.as_str()),
+    ] {
+        let db = Influx::new("plant", "http://127.0.0.1:0", service, credential).unwrap();
+        let error = db
+            .history(protocol, 0)
+            .unwrap()
+            .scan(&req, &ctx)
+            .unwrap_err();
+        assert_eq!(error.code, "resource_exhausted", "{error}");
+        assert_eq!(error.field, "memory_bytes");
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn both_write_paths_reject_oversized_targets_and_credentials() {
+    let label = "窑".repeat(400);
+    let token = "x".repeat(10_000);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
+    let ctx = RunContext::new(2048, None);
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    for (service, credential) in [
+        (
+            Deployment::V2 {
+                org: &label,
+                bucket: "history",
+            },
+            "test",
+        ),
+        (
+            Deployment::V2 {
+                org: "its",
+                bucket: &label,
+            },
+            "test",
+        ),
+        (Deployment::V3 { database: &label }, "test"),
+        (SERVICES[0].0, token.as_str()),
+        (SERVICES[1].0, token.as_str()),
+    ] {
+        let db = Influx::new("plant", "http://127.0.0.1", service, credential).unwrap();
+        for error in [
+            db.write_lp("its_history value=1 1".into(), &ctx)
+                .unwrap_err(),
+            db.write(&req, &[observation(Some(10.))], &ctx).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "resource_exhausted", "{error}");
+            assert_eq!(error.field, "memory_bytes");
+        }
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
 fn query_keeps_the_encoded_body_charged_during_retry_and_honors_cancellation() {
     let entity = "窑".repeat(3500);
     let signals = [Signal::new("value", "kg")];
     let mut req = request(&signals);
     req.entity = &entity;
     req.page_bytes = 64;
-    for (service, protocol) in SERVICES {
+    let org = "z".repeat(512);
+    let token = "x".repeat(1024);
+    for (service, protocol) in [
+        (
+            Deployment::V2 {
+                org: &org,
+                bucket: "history",
+            },
+            Protocol::Flux,
+        ),
+        SERVICES[1],
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let db = Influx::new("plant", &url, service, "test").unwrap();
+        let db = Influx::new("plant", &url, service, &token).unwrap();
         let history = db.history(protocol, 0).unwrap();
         let ctx = RunContext::new(16 * 1024, None);
         std::thread::scope(|scope| {
@@ -259,11 +343,14 @@ fn query_keeps_the_encoded_body_charged_during_retry_and_honors_cancellation() {
                 Protocol::Flux => assert!(json["query"].as_str().unwrap().contains(&entity)),
                 Protocol::Sql => assert_eq!(json["params"]["entity"], entity),
             }
-            assert!(
-                pending >= body.len() + req.page_bytes,
-                "{protocol:?}: {pending}"
-            );
-            assert!(retry_pending >= body.len() + req.page_bytes);
+            let targets = if protocol == Protocol::Flux {
+                2 * org.len()
+            } else {
+                0
+            };
+            let minimum = body.len() + req.page_bytes + token.len() + targets;
+            assert!(pending >= minimum, "{protocol:?}: {pending}");
+            assert!(retry_pending >= minimum);
         });
         assert_eq!(ctx.used_bytes(), 0);
         std::thread::scope(|scope| {
@@ -276,6 +363,92 @@ fn query_keeps_the_encoded_body_charged_during_retry_and_honors_cancellation() {
         });
         assert_eq!(ctx.used_bytes(), 0);
     }
+}
+
+#[test]
+fn cancelled_query_discards_late_authentication_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[0].0, "test").unwrap();
+    let history = db.history(Protocol::Flux, 0).unwrap();
+    let ctx = RunContext::new(16384, None);
+    let signals = [Signal::new("value", "kg")];
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| history.scan(&request(&signals), &ctx));
+        let (mut socket, _) = receive(&listener);
+        ctx.cancel();
+        socket
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        assert_eq!(client.join().unwrap().unwrap_err().code, "cancelled");
+    });
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn cancelled_retry_discards_late_transport_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[1].0, "test").unwrap();
+    let history = db.history(Protocol::Sql, 0).unwrap();
+    let ctx = RunContext::new(16384, None);
+    let signals = [Signal::new("value", "kg")];
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| history.scan(&request(&signals), &ctx));
+        let (mut first, _) = receive(&listener);
+        first.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let (retry, _) = receive(&listener);
+        ctx.cancel();
+        drop(retry);
+        assert_eq!(client.join().unwrap().unwrap_err().code, "cancelled");
+    });
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn incomplete_body_reports_truncation_unless_the_read_was_cancelled() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[1].0, "test").unwrap();
+    let history = db.history(Protocol::Sql, 1).unwrap();
+    let signals = [Signal::new("value", "kg")];
+    for (cancel, expected) in [(false, "truncated"), (true, "cancelled")] {
+        let ctx = RunContext::new(16384, None);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| history.scan(&request(&signals), &ctx));
+            let (mut socket, _) = receive(&listener);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")
+                .unwrap();
+            if cancel {
+                ctx.cancel();
+            }
+            drop(socket);
+            assert_eq!(client.join().unwrap().unwrap_err().code, expected);
+        });
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn cancelling_a_sent_write_does_not_hide_an_unknown_outcome() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[1].0, "test").unwrap();
+    let ctx = RunContext::new(2048, None);
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| db.write_lp("its_history value=1 1".into(), &ctx));
+        let (socket, _) = receive(&listener);
+        ctx.cancel();
+        drop(listener);
+        drop(socket);
+        let error = client.join().unwrap().unwrap_err();
+        assert_eq!(error.code, "write_unknown");
+        assert!(error.reason.contains("attempts=1"));
+    });
+    assert_eq!(ctx.used_bytes(), 0);
 }
 
 fn capture(rows: &[Observation], ctx: &RunContext) -> String {
@@ -304,10 +477,8 @@ fn replays_send_one_point() {
     let first = observation(Some(10.));
     let replay = capture(&[first.clone(), first.clone()], &ctx);
     assert_eq!(replay.lines().count(), 1);
-    let exact = RunContext::new(replay.len(), None);
-    let original = capture(&[first], &exact);
+    let original = capture(&[first], &ctx);
     assert_eq!(replay, original);
-    assert_eq!(exact.used_bytes(), 0);
     assert_eq!(ctx.used_bytes(), 0);
 }
 
