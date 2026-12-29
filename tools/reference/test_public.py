@@ -27,6 +27,35 @@ class ReleasedPackageTests(unittest.TestCase):
                     if row['status'].endswith('_failed') or row['status'] == 'unregistered':
                         self.assertTrue(row['differences'], row['id'])
 
+    def test_publication_requires_the_archived_release_pair_and_three_complete_runs(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        self.assertEqual(verify(root / 'issues/12.json', ids), (1, 0))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+            runs = Path(folder) / 'runs/12.json'
+            for field, change in [
+                ('approval', lambda r: r.update(approval='self')),
+                ('consumer', lambda r: r['performance']['build'].update(consumer='tests/selection.rs')),
+                ('profile', lambda r: r['performance']['build'].update(profile='debug')),
+                ('verifier', lambda r: r['performance']['build'].update(verifier_sha256='0' * 64)),
+                ('scope', lambda r: r['performance'].update(memory_scope='process_tree')),
+                ('trials', lambda r: r['performance']['peak_bytes'].pop()),
+                ('source', lambda r: r['performance']['build'].update(source_sha256='0' * 64)),
+            ]:
+                index = load(root / 'issues/12.json')
+                row, = index['records']
+                change(row)
+                # 即使重算外层摘要，也不能改写实际构建或替维护者签字。
+                pack = load(root / 'runs/12.json')
+                outputs = pack['items']['model-publication']['publication']['outputs']
+                outputs['performance_sha256'] = digest(row['performance'])
+                row['result_sha256'] = digest(outputs)
+                save(runs, pack)
+                save(path, index)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    verify(path, ids, frozen=root)
+
     def test_public_example_with_no_python_upstream(self):
         pack = load(ROOT / 'evidence/references/synthetic.json')['items']
         forward = pack['direct:preprocess:impute_forward_fill']['limited']
