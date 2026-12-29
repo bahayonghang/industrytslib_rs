@@ -1,0 +1,196 @@
+use candle_core::{CpuStorage, Device, Storage, Tensor};
+use its_core::{Error, RunContext};
+use its_models::dlinear::{Config, DLinear, Named, check_finite};
+use rand::{RngCore, SeedableRng, seq::SliceRandom};
+use rand_chacha::ChaCha8Rng;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::{Sgd, backend, invalid};
+
+mod checkpoint;
+
+pub struct Batch {
+    pub input: Tensor,
+    pub target: Tensor,
+}
+
+pub struct Data {
+    pub train: Batch,
+    pub validation: Batch,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Settings {
+    pub seed: u64,
+    pub batch_size: usize,
+    pub lr: f32,
+    pub momentum: f32,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Epoch {
+    pub number: u64,
+    pub order: Vec<u32>,
+    pub losses: Vec<f32>,
+    pub lr: f32,
+    pub validation_mse: f32,
+    pub best_epoch: u64,
+    pub best_mse: f32,
+}
+
+struct Best {
+    model: DLinear,
+    epoch: u64,
+    mse: f32,
+}
+
+pub struct Trainer {
+    model: DLinear,
+    optimizer: Sgd,
+    settings: Settings,
+    data: Data,
+    snapshot: [u8; 32],
+    rng: ChaCha8Rng,
+    completed: u64,
+    best: Option<Best>,
+}
+
+impl Batch {
+    fn prepare(&mut self, config: &Config, hash: &mut Sha256) -> Result<(), Error> {
+        let count = self.input.dim(0).map_err(backend)?;
+        if count == 0 || count > u32::MAX as usize {
+            return Err(invalid("samples", "训练和验证分区都需要非空且可索引的样本"));
+        }
+        for (tensor, len) in [
+            (&mut self.input, config.seq_len),
+            (&mut self.target, config.pred_len),
+        ] {
+            if tensor.dims() != [count, len, config.channels.len()] {
+                return Err(invalid("data", "输入或监督的批次、时间、通道与配置不符"));
+            }
+            // 切片只在进入训练器时连续化一次，快照按实际视图而非原始存储计算。
+            *tensor = tensor.detach().contiguous().map_err(backend)?;
+            check_finite(tensor).map_err(backend)?;
+            for dim in tensor.dims() {
+                hash.update((*dim as u64).to_le_bytes());
+            }
+            let (storage, layout) = tensor.storage_and_layout();
+            let Storage::Cpu(CpuStorage::F32(values)) = &*storage else {
+                return Err(invalid("data", "仅接受 CPU float32 数据"));
+            };
+            let start = layout.start_offset();
+            for x in &values[start..start + tensor.elem_count()] {
+                hash.update(x.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    fn select(&self, ids: &[u32]) -> candle_core::Result<Self> {
+        let indices = Tensor::from_slice(ids, ids.len(), &Device::Cpu)?;
+        Ok(Self {
+            input: self.input.index_select(&indices, 0)?,
+            target: self.target.index_select(&indices, 0)?,
+        })
+    }
+}
+
+fn score(model: &DLinear, validation: &Batch) -> candle_core::Result<f32> {
+    let prediction = model.forward(&validation.input)?.prediction;
+    let loss = candle_nn::loss::mse(&prediction, &validation.target)?;
+    check_finite(&loss)?;
+    loss.to_scalar()
+}
+
+impl Trainer {
+    pub fn new(model: DLinear, mut data: Data, settings: Settings) -> Result<Self, Error> {
+        if settings.batch_size == 0 {
+            return Err(invalid("batch_size", "批次大小必须为正"));
+        }
+        let optimizer = Sgd::new(settings.lr, settings.momentum)?;
+        let mut hash = Sha256::new();
+        data.train.prepare(model.config(), &mut hash)?;
+        data.validation.prepare(model.config(), &mut hash)?;
+        Ok(Self {
+            model,
+            optimizer,
+            settings,
+            data,
+            snapshot: hash.finalize().into(),
+            rng: ChaCha8Rng::seed_from_u64(settings.seed),
+            completed: 0,
+            best: None,
+        })
+    }
+
+    pub fn model(&self) -> &DLinear {
+        &self.model
+    }
+
+    pub fn best(&self) -> Option<&DLinear> {
+        self.best.as_ref().map(|best| &best.model)
+    }
+
+    pub fn velocity(&self) -> &Named {
+        &self.optimizer.velocity
+    }
+
+    fn samples(&self) -> usize {
+        self.data.train.input.dims()[0]
+    }
+
+    fn batches(&self) -> usize {
+        self.samples().div_ceil(self.settings.batch_size)
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.completed * self.batches() as u64
+    }
+
+    /// 只提交完整轮次。模型和优化器共享只读旧张量，途中取消不会推进随机流或覆盖最佳结果。
+    pub fn epoch(&mut self, run: &RunContext) -> Result<Epoch, Error> {
+        let _permit = run.reserve((self.samples() + self.batches()) * size_of::<u32>())?;
+        let number = self.completed + 1;
+        let mut rng = self.rng.clone();
+        let mut order: Vec<_> = (0..self.samples() as u32).collect();
+        // 每轮恰好从主流取一个种子，洗牌所需随机字数不影响后续轮次。
+        order.shuffle(&mut ChaCha8Rng::seed_from_u64(rng.next_u64()));
+        let mut model = self.model.clone();
+        let mut optimizer = self.optimizer.clone();
+        let mut losses = Vec::with_capacity(self.batches());
+        for ids in order.chunks(self.settings.batch_size) {
+            run.check()?;
+            let batch = self.data.train.select(ids).map_err(backend)?;
+            let step = optimizer.step(run, &mut model, &batch.input, &batch.target)?;
+            losses.push(step.loss);
+        }
+        let validation_mse = score(&model, &self.data.validation).map_err(backend)?;
+        run.check()?;
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|best| validation_mse < best.mse)
+        {
+            self.best = Some(Best {
+                model: model.clone(),
+                epoch: number,
+                mse: validation_mse,
+            });
+        }
+        self.completed = number;
+        self.rng = rng;
+        self.model = model;
+        self.optimizer = optimizer;
+        let best = self.best.as_ref().unwrap();
+        Ok(Epoch {
+            number,
+            order,
+            losses,
+            lr: self.optimizer.lr,
+            validation_mse,
+            best_epoch: best.epoch,
+            best_mse: best.mse,
+        })
+    }
+}

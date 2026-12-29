@@ -10,6 +10,11 @@ default = []
 ridge = ["dep:its-ml", "its-ml/ridge", "serde_json/float_roundtrip"]
 
 [dependencies]
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
+safetensors = { workspace = true, optional = true }
+its-nn = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 its-core.workspace = true
 its-ml = { workspace = true, optional = true }
 serde.workspace = true

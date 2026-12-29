@@ -1,0 +1,176 @@
+//! 按分支读取单个请求，输出本次原生训练步骤的全部数值。
+
+#[cfg(test)]
+#[path = "../tests/reference/synthetic.rs"]
+mod synthetic;
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::io::{self, Read, Write};
+
+use candle_core::{Device, Tensor};
+use its_core::RunContext;
+use its_models::dlinear::{Config, DLinear, ID, Named};
+use its_train::dlinear::Sgd;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    id: String,
+    branch: String,
+    inputs: Inputs,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inputs {
+    device: String,
+    dtype: String,
+    seed: u64,
+    channels: [String; 2],
+    x: [Vec<[f32; 2]>; 1],
+    target: [Vec<[f32; 2]>; 1],
+    valid: [Vec<[bool; 2]>; 1],
+    target_valid: [Vec<[bool; 2]>; 1],
+    individual: bool,
+    config: Forecast,
+    weights: BTreeMap<String, Parameter>,
+    optimizer: Optimizer,
+    loss: String,
+    x_mark_enc: (),
+    x_dec: (),
+    x_mark_dec: (),
+    mask: (),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forecast {
+    task_name: String,
+    seq_len: usize,
+    pred_len: usize,
+    moving_avg: usize,
+    enc_in: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Optimizer {
+    name: String,
+    lr: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Parameter {
+    Weight([Vec<f32>; 2]),
+    Bias([f32; 2]),
+}
+
+fn named(values: &Named) -> candle_core::Result<Value> {
+    let mut out = serde_json::Map::new();
+    for (name, tensor) in values {
+        let value = match tensor.rank() {
+            1 => json!(tensor.to_vec1::<f32>()?),
+            2 => json!(tensor.to_vec2::<f32>()?),
+            _ => candle_core::bail!("投影参数必须为向量或矩阵"),
+        };
+        out.insert(name.clone(), value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn run(reader: impl Read, writer: impl Write) -> Result<(), Box<dyn Error>> {
+    let Request { id, branch, inputs } = serde_json::from_reader(reader)?;
+    let cfg = inputs.config;
+    let projection = if inputs.individual {
+        "individual"
+    } else {
+        "shared"
+    };
+    let ((), (), (), ()) = (
+        inputs.x_mark_enc,
+        inputs.x_dec,
+        inputs.x_mark_dec,
+        inputs.mask,
+    );
+    if id != ID
+        || branch != format!("{projection}_{}", cfg.seq_len)
+        || inputs.device != "cpu"
+        || inputs.dtype != "float32"
+        || inputs.seed != 401
+        || inputs.loss != "mse_mean"
+        || inputs.optimizer.name != "SGD"
+        || inputs.channels != ["lag_1", "current"]
+        || cfg.task_name != "short_term_forecast"
+        || !matches!(cfg.seq_len, 7 | 8)
+        || (cfg.pred_len, cfg.enc_in, cfg.moving_avg) != (2, 2, 3)
+    {
+        return Err("请求与 DLinear 冻结分支不符".into());
+    }
+    let sequence = |[data]: [Vec<[f32; 2]>; 1], [mask]: [Vec<[bool; 2]>; 1], len| {
+        if data.len() != len || mask.len() != len || mask.iter().any(|m| *m != [true, true]) {
+            candle_core::bail!("输入长度或有效掩码不符")
+        }
+        Tensor::from_vec(data.into_flattened(), (1, len, 2), &Device::Cpu)
+    };
+    let x = sequence(inputs.x, inputs.valid, cfg.seq_len)?;
+    let target = sequence(inputs.target, inputs.target_valid, cfg.pred_len)?;
+    let config = Config {
+        seq_len: cfg.seq_len,
+        pred_len: cfg.pred_len,
+        moving_avg: cfg.moving_avg,
+        individual: inputs.individual,
+        channels: inputs.channels.into(),
+    };
+    let mut parameters = Named::new();
+    for (name, parameter) in inputs.weights {
+        let tensor = match parameter {
+            Parameter::Weight([a, b]) => Tensor::stack(
+                &[
+                    Tensor::new(a.as_slice(), &Device::Cpu)?,
+                    Tensor::new(b.as_slice(), &Device::Cpu)?,
+                ],
+                0,
+            )?,
+            Parameter::Bias(bias) => Tensor::new(&bias, &Device::Cpu)?,
+        };
+        parameters.insert(name, tensor);
+    }
+    let mut model = DLinear::from_named(config.clone(), parameters)?;
+    let step = Sgd::new(inputs.optimizer.lr, 0.)?.step(
+        &RunContext::new(1 << 20, None),
+        &mut model,
+        &x,
+        &target,
+    )?;
+    let updated = model.forward(&x)?.prediction;
+    let temporary = tempfile::tempdir()?;
+    let package = temporary.path().join("updated");
+    model.save_inference(&package)?;
+    let restored = DLinear::load_inference(&package, &config)?;
+    let reloaded = restored.forward(&x)?.prediction;
+    let trace = step.forward;
+    let output = json!({
+        "padded": trace.parts.padded.to_vec3::<f32>()?,
+        "residual": trace.parts.residual.to_vec3::<f32>()?,
+        "trend": trace.parts.trend.to_vec3::<f32>()?,
+        "seasonal_projection": trace.seasonal_projection.to_vec3::<f32>()?,
+        "trend_projection": trace.trend_projection.to_vec3::<f32>()?,
+        "prediction": trace.prediction.to_vec3::<f32>()?,
+        "loss": step.loss,
+        "input_gradient": step.input_gradient.to_vec3::<f32>()?,
+        "gradients": named(&step.gradients)?,
+        "updated_weights": named(model.parameters())?,
+        "updated_prediction": updated.to_vec3::<f32>()?,
+        "reloaded_prediction": reloaded.to_vec3::<f32>()?,
+    });
+    serde_json::to_writer(writer, &output)?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    run(io::stdin().lock(), io::stdout().lock())
+}

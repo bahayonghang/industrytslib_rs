@@ -1,0 +1,29 @@
+[package]
+name = "its-train"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+dlinear = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/dlinear",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2", "dep:rand", "dep:rand_chacha",
+]
+
+[dependencies]
+its-core.workspace = true
+its-models = { workspace = true, optional = true }
+candle-core = { workspace = true, optional = true }
+candle-nn = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+rand_chacha = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
+
+[[example]]
+name = "dlinear_reference"
+required-features = ["dlinear"]
