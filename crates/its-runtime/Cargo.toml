@@ -1,0 +1,13 @@
+[package]
+name = "its-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+its-core.workspace = true
+its-models.workspace = true
+serde.workspace = true
+serde_path_to_error.workspace = true
+toml.workspace = true
