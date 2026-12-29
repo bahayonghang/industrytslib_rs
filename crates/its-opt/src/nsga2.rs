@@ -1,11 +1,20 @@
 use crate::*;
 use std::sync::Arc;
 
+/// 由 [`Nsga2::fix_initial`] 按问题规格和算子冻结的初代提议。
+pub struct FixedInitial {
+    spec: ProblemSpec,
+    proposals: Proposals,
+}
+
 #[derive(Clone)]
 pub struct Nsga2 {
     pub population: usize,
     pub offspring: Option<usize>,
+    /// 热启动点。修复、去重后不足种群数时随机补齐。
     pub initial: Arc<[Point]>,
+    /// 与热启动互斥；固定初代只发出已保留的提议。
+    pub fixed: Option<Arc<FixedInitial>>,
     pub operators: Operators,
     /// 作用于亲本对；内置 SBX 再按每个基因 1/2 抽样。
     pub crossover_probability: f64,
@@ -28,6 +37,7 @@ impl Nsga2 {
             population,
             offspring: None,
             initial: Arc::from([]),
+            fixed: None,
             operators: Operators::default(),
             crossover_probability: 0.9,
             crossover_eta: 15.,
@@ -37,33 +47,57 @@ impl Nsga2 {
             proposal_rounds: 100,
         }
     }
+    /// 使用当前修复和去重算子冻结初代，不随机补齐。返回按初代事件行号索引的原行号。
+    /// 在编排预算前处理一次，保证日程和实际发出的候选完全一致。
+    pub fn fix_initial(&mut self, spec: &ProblemSpec, points: Vec<Point>) -> Result<Vec<usize>> {
+        spec.validate()?;
+        self.operators.repair.validate(spec)?;
+        self.operators.duplicate.validate(spec)?;
+        if !self.initial.is_empty() || points.is_empty() || points.len() > self.population {
+            return Err(error("config", "initial", "固定初代规模非法或与热启动冲突"));
+        }
+        let mut proposals = Proposals {
+            rows: Vec::with_capacity(points.len()),
+            discarded: 0,
+        };
+        let mut sources = Vec::with_capacity(points.len());
+        for (row, point) in points.into_iter().enumerate() {
+            if self.insert(spec, &[], &mut proposals, point.into())? {
+                sources.push(row);
+            }
+        }
+        self.fixed = Some(Arc::new(FixedInitial {
+            spec: spec.clone(),
+            proposals,
+        }));
+        Ok(sources)
+    }
     fn insert(
         &self,
-        state: &Search<'_>,
+        spec: &ProblemSpec,
+        population: &[Individual],
         result: &mut Proposals,
         mut proposal: Proposal,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let ops = &self.operators;
-        if let Some(fixed) = (ops.repair.apply)(state.spec, &proposal.x)? {
+        if let Some(fixed) = (ops.repair.apply)(spec, &proposal.x)? {
             proposal.original = Some(std::mem::replace(&mut proposal.x, fixed));
         }
-        state.spec.validate_point(&proposal.x)?;
+        spec.validate_point(&proposal.x)?;
         if self.eliminate_duplicates
             && (result
                 .rows
                 .iter()
                 .any(|p| (ops.duplicate.apply)(&p.x, &proposal.x))
-                || state
-                    .report
-                    .population
+                || population
                     .iter()
                     .any(|p| (ops.duplicate.apply)(p.candidate.x(), &proposal.x)))
         {
             result.discarded += 1;
-        } else {
-            result.rows.push(proposal);
+            return Ok(false);
         }
-        Ok(())
+        result.rows.push(proposal);
+        Ok(true)
     }
 }
 impl Solver for Nsga2 {
@@ -88,7 +122,8 @@ impl Solver for Nsga2 {
             self.eliminate_duplicates,
             self.proposal_rounds,
         );
-        Some(format!("NSGA2:1/{versions:?}/{params:?}"))
+        let mode = if self.fixed.is_some() { "fixed/" } else { "" };
+        Some(format!("NSGA2:1/{mode}{versions:?}/{params:?}"))
     }
     fn setup(&self, spec: &ProblemSpec) -> Result<Schedule> {
         let op = &self.operators;
@@ -114,21 +149,39 @@ impl Solver for Nsga2 {
                 "初代、提议轮数、概率或分布参数非法",
             ));
         }
+        let initial = if let Some(fixed) = &self.fixed {
+            if &fixed.spec != spec
+                || !self.initial.is_empty()
+                || fixed.proposals.rows.len() > self.population
+            {
+                return Err(error("config", "initial", "固定初代与问题或种群设置冲突"));
+            }
+            fixed.proposals.rows.len()
+        } else {
+            self.population
+        };
         Ok(Schedule {
-            initial: self.population,
+            initial,
             offspring: self.offspring.unwrap_or(self.population),
             population: self.population,
         })
     }
     fn propose(&mut self, state: Search<'_>, rng: &mut Random) -> Result<Proposals> {
         let first = state.report.snapshots.is_empty();
+        if first && let Some(fixed) = &self.fixed {
+            return Ok(Proposals {
+                rows: fixed.proposals.rows.clone(),
+                discarded: fixed.proposals.discarded,
+            });
+        }
+        let population = &state.report.population;
         let mut batch = Proposals {
             rows: Vec::with_capacity(state.count),
             discarded: 0,
         };
         if first {
             for x in self.initial.iter() {
-                self.insert(&state, &mut batch, x.clone().into())?;
+                self.insert(state.spec, population, &mut batch, x.clone().into())?;
             }
         }
         let ops = &self.operators;
@@ -144,13 +197,12 @@ impl Solver for Nsga2 {
                     return Err(error("shape", ops.sampling.id, "采样行数不符"));
                 }
                 for point in samples {
-                    self.insert(&state, &mut batch, point.into())?;
+                    self.insert(state.spec, population, &mut batch, point.into())?;
                 }
             } else {
-                let pop = &state.report.population;
                 for _ in 0..need.div_ceil(2) {
-                    let [a, b] = (ops.parents.apply)(state.spec, pop, rng)?;
-                    let (Some(left), Some(right)) = (pop.get(a), pop.get(b)) else {
+                    let [a, b] = (ops.parents.apply)(state.spec, population, rng)?;
+                    let (Some(left), Some(right)) = (population.get(a), population.get(b)) else {
                         return Err(error("parent", ops.parents.id, "亲本行号越界"));
                     };
                     let parents = Some([left.candidate.id, right.candidate.id]);
@@ -166,7 +218,8 @@ impl Solver for Nsga2 {
                             (ops.mutation.apply)(state.spec, &mut x, self.mutation_eta, rng)?;
                         }
                         self.insert(
-                            &state,
+                            state.spec,
+                            population,
                             &mut batch,
                             Proposal {
                                 x,

@@ -78,22 +78,60 @@ fn fixed(input: Fixed) -> Checked<Value> {
     let mut spec = problem("fixed_population", bounds, &input.directions)?;
     spec.g.push(Constraint::new("G", "", input.tol_g, 1.));
     spec.h.push(Constraint::new("H", "", input.tol_h, 1.));
-    let values = (0..n)
-        .map(|i| Values::new(input.f[i].into(), input.g[i].into(), input.h[i].into()))
-        .collect::<Vec<_>>();
-    let order = spec.rank_continuous(input.x.as_flattened(), &values)?;
-    if input.survivor_count == 0 || input.survivor_count > order.len() {
+    let mut solver = Nsga2::new(n);
+    let points = input.x.iter().map(|x| x.map(Gene::Real).into()).collect();
+    let sources = solver.fix_initial(&spec, points)?;
+    if input.survivor_count == 0 || input.survivor_count > sources.len() {
         return Err("生存数量不符合初代规模".into());
     }
-    let sorted = order.iter().map(|r| r.row).collect::<Vec<_>>();
-    let mut evaluated = sorted.clone();
-    evaluated.sort_unstable();
-    let front = order
+    let mut config = Config::new(sources.len(), input.config.seed);
+    config.exact = true;
+    let mut session = solver
+        .clone()
+        .start(spec, config, RunContext::new(256 << 20, None))?;
+    let batch = session.ask()?.ok_or("未发出固定初代")?;
+    let source = |c: &Candidate| sources[c.id.row];
+    let mut replies = Vec::with_capacity(batch.len());
+    for candidate in &batch {
+        let row = source(candidate);
+        if coordinates(candidate) != input.x[row] {
+            return Err("冻结评价与实际候选不匹配".into());
+        }
+        replies.push(candidate.reply(Values::new(
+            input.f[row].into(),
+            input.g[row].into(),
+            input.h[row].into(),
+        )));
+    }
+    if !session.tell(replies)? || session.ask()?.is_some() {
+        return Err("固定初代未完整提交或发出了后代".into());
+    }
+    let report = session.report();
+    let spec = session.spec();
+    if report.stop != Some(Stop::Budget)
+        || report.stats.committed != sources.len()
+        || report.stats.actual_rows != sources.len()
+        || report.stats.discarded != n - sources.len()
+    {
+        return Err("固定初代评价计数不符".into());
+    }
+    let evaluated = report
+        .events
         .iter()
-        .filter(|r| r.rank == Some(0))
-        .map(|r| r.row)
+        .map(|e| source(&e.candidate))
         .collect::<Vec<_>>();
-    let qualified = front.iter().map(|&i| &values[i]).collect::<Vec<_>>();
+    let pop = &report.population;
+    let sorted = pop.iter().map(|p| source(&p.candidate)).collect::<Vec<_>>();
+    // 一代、无档案容量限制且输入已去重，末代前沿应与档案逐事件对应。
+    if !report
+        .final_front()
+        .map(|p| p.candidate.id)
+        .eq(report.archive.iter().map(|p| p.candidate.id))
+    {
+        return Err("固定初代的末代前沿与档案不一致".into());
+    }
+    let front = &report.archive;
+    let qualified = front.iter().map(|p| p.values.as_ref()).collect::<Vec<_>>();
     let mut selected = serde_json::Map::new();
     for name in input.selection_types {
         let mode = match name.as_str() {
@@ -102,24 +140,43 @@ fn fixed(input: Fixed) -> Checked<Value> {
             _ => return Err("未知选解类型".into()),
         };
         let index = spec.select(&qualified, mode)?;
-        let row = front[index];
+        let choice = &front[index];
         selected.insert(
             name,
-            json!({"selected_index":index,"row":row,"X":input.x[row],"F":input.f[row]}),
+            json!({"selected_index":index,"row":source(&choice.candidate),
+                "X":coordinates(&choice.candidate),"F":choice.values.f}),
         );
     }
+    // 在完整幸存种群上另做一次截断，不改写会话中的初代和前沿。
+    let order = pop
+        .iter()
+        .enumerate()
+        .map(|(row, p)| Ranked {
+            row,
+            cv: p.cv,
+            rank: p.rank,
+            crowding: p.crowding,
+        })
+        .collect::<Vec<_>>();
+    let kept = solver.survive(
+        spec,
+        pop,
+        &order,
+        input.survivor_count,
+        &mut Random::new(input.config.seed),
+    )?;
     Ok(json!({
         "evaluated_rows":evaluated,"sorted_rows":sorted,
-        "feasible":order.iter().map(|r|r.cv==0.).collect::<Vec<_>>(),
-        "CV":order.iter().map(|r|r.cv).collect::<Vec<_>>(),
-        "rank":order.iter().map(|r|r.rank).collect::<Vec<_>>(),
-        "crowding":order.iter().map(|r|r.crowding.filter(|v|v.is_finite())).collect::<Vec<_>>(),
-        "crowding_infinite":order.iter().map(|r|r.crowding==Some(f64::INFINITY)).collect::<Vec<_>>(),
-        "pareto_rows":front,
-        "X":front.iter().map(|&i|input.x[i]).collect::<Vec<_>>(),
-        "F":front.iter().map(|&i|input.f[i]).collect::<Vec<_>>(),
+        "feasible":pop.iter().map(|p|p.cv==0.).collect::<Vec<_>>(),
+        "CV":pop.iter().map(|p|p.cv).collect::<Vec<_>>(),
+        "rank":pop.iter().map(|p|p.rank).collect::<Vec<_>>(),
+        "crowding":pop.iter().map(|p|p.crowding.filter(|v|v.is_finite())).collect::<Vec<_>>(),
+        "crowding_infinite":pop.iter().map(|p|p.crowding==Some(f64::INFINITY)).collect::<Vec<_>>(),
+        "pareto_rows":front.iter().map(|p|source(&p.candidate)).collect::<Vec<_>>(),
+        "X":front.iter().map(|p|coordinates(&p.candidate)).collect::<Vec<_>>(),
+        "F":front.iter().map(|p|&p.values.f).collect::<Vec<_>>(),
         "selected":selected,
-        "survivor_rows":survivors(&order,input.survivor_count).iter().map(|r|r.row).collect::<Vec<_>>()
+        "survivor_rows":kept.iter().map(|&i|sorted[i]).collect::<Vec<_>>()
     }))
 }
 
@@ -209,5 +266,29 @@ fn main() -> Checked<()> {
         _ => return Err("未知对照分支".into()),
     };
     serde_json::to_writer(io::stdout().lock(), &outputs)?;
+    Ok(())
+}
+
+#[test]
+fn fixed_matches_public_reference_and_tracks_moved_duplicate() -> Checked<()> {
+    const REFERENCE: &str = include_str!("../../../evidence/references/synthetic.json");
+    let reference: Value = serde_json::from_str(REFERENCE)?;
+    let case = &reference["items"][ID]["fixed_population"];
+    let input: Fixed = serde_json::from_value(case["inputs"].clone())?;
+    assert_eq!(fixed(input)?, case["outputs"]);
+
+    // 把重复行移到首行，只应评价其首次出现的位置，不能按去重后的连续下标取 F/G/H。
+    let mut moved: Fixed = serde_json::from_value(case["inputs"].clone())?;
+    moved.x.swap(0, 4);
+    moved.f.swap(0, 4);
+    moved.g.swap(0, 4);
+    moved.h.swap(0, 4);
+    moved.f[2] = [-1., -1.];
+    let output = fixed(moved)?;
+    assert_eq!(output["evaluated_rows"], json!([0, 1, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(output["sorted_rows"], json!([0, 1, 5, 6, 7, 3, 8, 4]));
+    assert_eq!(output["pareto_rows"], json!([0, 1, 5, 6, 7]));
+    assert_eq!(output["F"][0], case["inputs"]["F"][4]);
+    assert_eq!(output["selected"], case["outputs"]["selected"]);
     Ok(())
 }

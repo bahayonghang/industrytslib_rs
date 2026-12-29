@@ -1,6 +1,100 @@
 use its_opt::*;
 
 #[test]
+fn fixed_initial_charges_only_distinct_repaired_rows() -> Result<()> {
+    let spec = ProblemSpec::new(
+        "固定初代",
+        "1",
+        vec![Variable::new("x", "", Domain::Real { min: 0., max: 1. })],
+        vec![Objective::new("成本", "", Direction::Min)],
+    );
+    let mut solver = Nsga2::new(6);
+    let points = [2., 1., -1., 0.5, 0.5, 0.].map(|v| vec![Gene::Real(v)]);
+    assert_eq!(solver.fix_initial(&spec, points.into())?, [0, 2, 3]);
+    let start = |budget, exact| {
+        let mut config = Config::new(budget, 7);
+        config.exact = exact;
+        solver
+            .clone()
+            .start(spec.clone(), config, RunContext::new(1 << 20, None))
+    };
+    let mut session = start(3, true)?;
+    let batch = session.ask()?.unwrap();
+    assert_eq!(batch.len(), 3);
+    for (c, (raw, x)) in batch.iter().zip([(2., 1.), (-1., 0.), (0.5, 0.5)]) {
+        assert_eq!(c.original(), [Gene::Real(raw)]);
+        assert_eq!(c.x(), [Gene::Real(x)]);
+    }
+    assert_eq!(session.report().stats.discarded, 3);
+    assert_eq!(session.report().stats.issued, 3);
+    assert_eq!(session.report().remaining(), 0);
+    assert!(session.tell(
+        batch
+            .iter()
+            .rev()
+            .map(|c| c.reply(Values::objectives(vec![c.id.row as f64])))
+            .collect(),
+    )?);
+    assert!(session.ask()?.is_none());
+    let report = session.report();
+    assert_eq!(report.stop, Some(Stop::Budget));
+    assert_eq!(report.stats.actual_rows, 3);
+    assert_eq!(report.stats.committed, 3);
+    assert_eq!(report.archive[0].candidate.original(), [Gene::Real(2.)]);
+    assert_eq!(start(2, true).err().unwrap().code, "budget");
+    let mut short = start(2, false)?;
+    assert!(short.ask()?.is_none());
+    assert_eq!(short.report().stop, Some(Stop::Remainder));
+    assert_eq!(short.report().stats.issued, 0);
+    Ok(())
+}
+
+#[test]
+fn fixed_initial_uses_configured_duplicate_rule_before_scheduling() -> Result<()> {
+    let spec = ProblemSpec::new(
+        "自定义去重",
+        "1",
+        vec![
+            Variable::new("主开关", "", Domain::Binary),
+            Variable::new("旁路", "", Domain::Binary),
+        ],
+        vec![Objective::new("成本", "", Direction::Min)],
+    );
+    let mut solver = Nsga2 {
+        operators: Operators {
+            duplicate: Operator::mixed("只比较主开关", "1", |a, b| a[0] == b[0]),
+            ..Operators::default()
+        },
+        ..Nsga2::new(4)
+    };
+    let points = [[true, false], [true, true], [false, true]].map(|x| x.map(Gene::Binary).into());
+    assert_eq!(solver.fix_initial(&spec, points.into())?, [0, 2]);
+    let mut session = solver.start(spec, Config::new(4, 7), RunContext::new(1 << 20, None))?;
+    let batch = session.ask()?.unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].x(), [Gene::Binary(true), Gene::Binary(false)]);
+    assert_eq!(session.report().stats.discarded, 1);
+    assert_eq!(session.report().remaining(), 2);
+    Ok(())
+}
+
+#[test]
+fn energy_prefers_larger_first_objective_when_maximizing() -> Result<()> {
+    let spec = ProblemSpec::new(
+        "选解",
+        "1",
+        vec![Variable::new("x", "", Domain::Binary)],
+        vec![
+            Objective::new("发电量", "", Direction::Max),
+            Objective::new("成本", "", Direction::Min),
+        ],
+    );
+    let front = [[2., 1.], [5., 3.]].map(|f| Values::objectives(f.into()));
+    assert_eq!(spec.select(&front.each_ref(), Selection::Energy)?, 1);
+    Ok(())
+}
+
+#[test]
 fn feasible_layers_crowding_and_offline_choice_keep_source_rows() -> Result<()> {
     let mut spec = ProblemSpec::new(
         "前沿",

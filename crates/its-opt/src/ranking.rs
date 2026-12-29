@@ -188,8 +188,9 @@ impl ProblemSpec {
         }
         let weights: &[f64] = match (mode, self.objectives.len()) {
             (Selection::Energy, _) => {
+                let loss = |i: usize| self.objectives[0].direction.loss(front[i].f[0]);
                 return Ok((0..front.len())
-                    .min_by(|&i, &j| front[i].f[0].partial_cmp(&front[j].f[0]).unwrap())
+                    .min_by(|&i, &j| loss(i).partial_cmp(&loss(j)).unwrap())
                     .unwrap());
             }
             (Selection::Balanced, 2) => &[0.5, 0.5],
