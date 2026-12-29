@@ -651,6 +651,147 @@ fn assert_decode_over_budget(protocol: Protocol, page: &str, limit: usize, page_
     assert_eq!(ctx.used_bytes(), 0);
 }
 
+const EMPTY_DEFAULTS: &str = "#default,_result,,,,,,,,,,,,,\r\n";
+
+#[test]
+fn flux_default_revision_is_not_visible_before_publication() {
+    let header = FLUX_HEADER.replace(
+        EMPTY_DEFAULTS,
+        "#default,_result,,,,,,,,,,1735689720000,,,\r\n",
+    );
+    let page = format!("{header}{FLUX_ROW}");
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    let ctx = RunContext::new(4096, None);
+    let freeze = |req: &Scan<'_>| {
+        Protocol::Flux
+            .decode("plant", req, 1, page.as_bytes(), &ctx)
+            .unwrap()
+    };
+    req.visible_at = START;
+    assert!(freeze(&req).rows().is_empty());
+    req.visible_at = START + 120_000;
+    let published = freeze(&req);
+    assert_eq!(published.rows()[0].revised_at, Some(START + 120_000));
+    assert_eq!(published.rows()[0].reading(0), Reading::Valid(10.));
+}
+
+#[test]
+fn flux_resolves_defaults_per_column_and_resets_them_at_the_next_header() {
+    let header = FLUX_HEADER.replace(
+        EMPTY_DEFAULTS,
+        "#default,_result,,2025-01-01T08:01:00+08:00,kiln,run,value,kg,7,1,1735689660000,1735689720000,false,12.5,9\r\n",
+    );
+    let inherited = ",,0,,,,,,,,,,,,\r\n";
+    let explicit = FLUX_ROW.replace(",,true", ",1735689600000,true");
+    let missing = ",,2,2025-01-01T00:02:00Z,kiln,run,value,kg,8,0,1735689720000,,true,,10\r\n";
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let ctx = RunContext::new(4096, None);
+    for next in [
+        FLUX_HEADER.to_owned(),
+        FLUX_HEADER.replace(EMPTY_DEFAULTS, ""),
+    ] {
+        let page = format!("{header}{inherited}{explicit}\r\n{next}{missing}");
+        let snapshot = Protocol::Flux
+            .decode("plant", &req, 3, page.as_bytes(), &ctx)
+            .unwrap();
+        let [first, second, third] = snapshot.rows() else {
+            panic!("应有三条不同的修订")
+        };
+        assert_eq!(
+            (first.sample_at, first.available_at, first.revised_at),
+            (START, START, Some(START))
+        );
+        assert_eq!(
+            (first.sample_id, first.revision_id, first.source_row),
+            (1, 0, 1)
+        );
+        assert_eq!(first.reading(0), Reading::Valid(10.));
+        assert_eq!(
+            (second.sample_at, second.available_at),
+            (START + 60_000, START + 60_000)
+        );
+        assert_eq!(second.revised_at, Some(START + 120_000));
+        assert_eq!(
+            (second.sample_id, second.revision_id, second.source_row),
+            (7, 1, 9)
+        );
+        assert_eq!(second.reading(0), Reading::BadQuality);
+        assert_eq!(second.values[0], Some(12.5));
+        assert_eq!(third.revised_at, None);
+        assert_eq!(third.reading(0), Reading::Missing);
+    }
+}
+
+#[test]
+fn flux_defaults_follow_pivoted_columns_even_when_optional_fields_are_absent() {
+    let page = concat!(
+        "#group,false,false,true,true,true,true,true,true,true,false,false,false,false\r\n",
+        "#datatype,string,long,string,string,string,string,string,string,string,dateTime:RFC3339,long,long,boolean\r\n",
+        "#default,_result,,its_history,kg,value,run,kiln,0,1,2025-01-01T00:00:00Z,1,1735689600000,true\r\n",
+        ",result,table,_measurement,unit,signal,segment,entity,revision_id,sample_id,_time,source_row,available_at,quality\r\n",
+        ",,0,,,,,,,,,,,\r\n",
+    );
+    let signals = [Signal::new("value", "kg")];
+    let ctx = RunContext::new(4096, None);
+    let snapshot = Protocol::Flux
+        .decode("plant", &request(&signals), 1, page.as_bytes(), &ctx)
+        .unwrap();
+    let row = &snapshot.rows()[0];
+    assert_eq!((row.sample_id, row.revision_id, row.source_row), (1, 0, 1));
+    assert_eq!(row.sample_at, START);
+    assert_eq!(row.revised_at, None);
+    assert_eq!(row.reading(0), Reading::Missing);
+}
+
+#[test]
+fn flux_rejects_invalid_defaults_and_never_replaces_nonempty_errors() {
+    let defaults = "#default,_result,,2025-01-01T00:00:00Z,kiln,run,value,kg,1,0,1735689600000,1735689720000,true,10,1\r\n";
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let ctx = RunContext::new(4096, None);
+    let reject = |header: &str, row: &str| {
+        let page = format!("{header}{row}");
+        let err = Protocol::Flux
+            .decode("plant", &req, 1, page.as_bytes(), &ctx)
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_response");
+        assert_eq!(ctx.used_bytes(), 0);
+    };
+    for (valid, invalid) in [
+        ("00:00:00Z", "00:00:00"),
+        ("kiln", "other"),
+        ("kg,1", "kg,bad"),
+        ("1735689600000", "bad"),
+        ("1735689720000", "bad"),
+        ("true", "bad"),
+        (",10,", ",NaN,"),
+        (",1\r\n", ",-1\r\n"),
+    ] {
+        let header = FLUX_HEADER.replace(EMPTY_DEFAULTS, &defaults.replace(valid, invalid));
+        reject(&header, ",,0,,,,,,,,,,,,\r\n");
+    }
+    let header = FLUX_HEADER.replace(EMPTY_DEFAULTS, defaults);
+    reject(&header, &FLUX_ROW.replace("true", "bad"));
+    reject(&header, &FLUX_ROW.replace("kiln", "other"));
+    reject(&header.replace(",10,1\r\n", ",10\r\n"), FLUX_ROW);
+    reject(&header.replace(defaults, &defaults.repeat(2)), FLUX_ROW);
+}
+
+#[test]
+fn flux_distinguishes_empty_results_from_unfinished_annotations() {
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let ctx = RunContext::new(4096, None);
+    let decode = |page: &[u8]| Protocol::Flux.decode("plant", &req, 0, page, &ctx);
+    assert!(decode(b"\r\n").unwrap().rows().is_empty());
+    assert_eq!(
+        decode(EMPTY_DEFAULTS.as_bytes()).unwrap_err().code,
+        "truncated"
+    );
+}
+
 #[test]
 fn flux_default_field_cannot_exceed_a_small_request_budget() {
     let header = FLUX_HEADER.replace("_result", &"x".repeat(32 * 1024));
@@ -685,8 +826,10 @@ fn flux_charges_indexes_even_for_empty_annotation_fields() {
 }
 
 #[test]
-fn flux_charges_unknown_multiline_columns_and_the_retained_header() {
+fn flux_charges_unknown_multiline_columns_and_retained_annotations() {
     let header = FLUX_HEADER
+        .replace("false\r\n", "false,false\r\n")
+        .replace(",\r\n", ",,\r\n")
         .replace("double,long\r\n", "double,long,string\r\n")
         .replace("source_row\r\n", "source_row,unknown\r\n");
     let page = format!(
