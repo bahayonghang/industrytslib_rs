@@ -168,6 +168,25 @@ impl Ridge {
         intercept: Vec<f64>,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        Self::checked_parts(coefficients, intercept, ctx, |n| ctx.reserve(n))
+    }
+
+    /// 将解码前已取得的工作区许可按实际容量转给模型，不释放再抢占。
+    pub fn from_reserved_parts(
+        coefficients: Vec<Vec<f64>>,
+        intercept: Vec<f64>,
+        ctx: &RunContext,
+        permit: &mut MemoryPermit,
+    ) -> Result<Self, Error> {
+        Self::checked_parts(coefficients, intercept, ctx, |n| permit.split_off(n))
+    }
+
+    fn checked_parts(
+        coefficients: Vec<Vec<f64>>,
+        intercept: Vec<f64>,
+        ctx: &RunContext,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         let features = coefficients.first().map_or(0, Vec::len);
         if features == 0 {
@@ -185,7 +204,7 @@ impl Ridge {
                 .checked_add(row.capacity() * size_of::<f64>())
                 .ok_or_else(memory::overflow)?;
         }
-        let permit = ctx.reserve(bytes)?;
+        let permit = reserve(bytes)?;
         for (row, bias) in coefficients.iter().zip(&intercept) {
             if !bias.is_finite() {
                 return Err(invalid("intercept", "每个输出需要一个有限截距"));

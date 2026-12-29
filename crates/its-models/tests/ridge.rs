@@ -149,6 +149,116 @@ impl Drop for Package {
 }
 
 #[test]
+fn load_checks_dimensions_and_payload_budget_before_decoding_weights() {
+    let ctx = RunContext::new(64 << 10, None);
+    let package = Package::save();
+    let small = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap();
+    assert!(ctx.used_bytes() >= 20 * size_of::<f64>());
+    drop(small);
+    assert_eq!(ctx.used_bytes(), 0);
+    let mut expected = structure();
+    expected.seq_len = 8192;
+    package.replace(
+        "structure.json",
+        "/structure",
+        "seq_len",
+        json!(expected.seq_len),
+    );
+    // 即使载荷很短，声明维度也需要超过 512 KiB；不得先解码才发现形状不匹配。
+    let error = RidgeModel::load(&package.0, columns(), &expected, &ctx).unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(ctx.used_bytes(), 0);
+
+    // 真实、等宽的权重也必须先按解码后容量计费，放宽上限后可以无损加载。
+    let value = f64::from_bits(1.0f64.to_bits() + 1);
+    let mut matrix = vec![vec![0; 2 * expected.seq_len]; 4];
+    matrix[3][2 * expected.seq_len - 1] = 7;
+    package.replace(
+        "weights.json",
+        "/partitions/0/file",
+        "coefficients",
+        json!(matrix),
+    );
+    package.replace(
+        "weights.json",
+        "/partitions/0/file",
+        "intercept",
+        json!([value, 0., 0., 0.]),
+    );
+    let error = RidgeModel::load(&package.0, columns(), &expected, &ctx).unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(ctx.used_bytes(), 0);
+    let enough = RunContext::new(2 << 20, None);
+    let loaded = RidgeModel::load(&package.0, columns(), &expected, &enough).unwrap();
+    assert_eq!(loaded.coefficients()[3].last(), Some(&7.));
+    assert_eq!(loaded.intercept()[0].to_bits(), value.to_bits());
+    assert!(enough.used_bytes() >= 512 << 10);
+    drop(loaded);
+    assert_eq!(enough.used_bytes(), 0);
+
+    let package = Package::save();
+    package.replace(
+        "weights.json",
+        "/partitions/0/file",
+        "coefficients",
+        json!([vec![0; 40_000]]),
+    );
+    let error = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn oversized_metadata_and_stopped_loads_do_not_publish_a_model() {
+    let package = Package::save();
+    let ctx = RunContext::new(64 << 10, None);
+    package.replace(
+        "structure.json",
+        "/structure",
+        "target_columns",
+        json!(vec!["x"; 4096]),
+    );
+    let error = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(ctx.used_bytes(), 0);
+    ctx.cancel();
+    let error = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
+    assert_eq!(error.code, "cancelled");
+    let due = RunContext::new(1 << 20, Some(std::time::Instant::now()));
+    let error = RidgeModel::load(&package.0, columns(), &structure(), &due).unwrap_err();
+    assert_eq!(error.code, "deadline_exceeded");
+    assert_eq!(due.peak_bytes(), 0);
+}
+
+#[test]
+fn loading_rejects_surplus_matrix_elements_without_reading_their_contents() {
+    let package = Package::save();
+    let ctx = RunContext::new(1 << 20, None);
+    for value in [
+        json!([
+            [1, 2, 3, 4, "private-value"],
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            [1, 2, 3, 4]
+        ]),
+        json!([
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            "private-value"
+        ]),
+    ] {
+        package.replace("weights.json", "/partitions/0/file", "coefficients", value);
+        let err = RidgeModel::load(&package.0, columns(), &structure(), &ctx).unwrap_err();
+        assert_eq!(err.field, "coefficients");
+        assert_eq!(err.origin, "weights.json");
+        assert!(!err.to_string().contains("private-value"));
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
 fn raw_prediction_reserves_input_and_output_before_transforming_samples() {
     let package = Package::save();
     let prep = RunContext::new(1 << 20, None);

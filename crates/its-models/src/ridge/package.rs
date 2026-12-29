@@ -1,48 +1,68 @@
-use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufReader, Write};
 use std::path::Path;
 
-use its_core::{Error, Object, RunContext};
-use its_ml::ridge::Ridge;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use its_core::{Error, MemoryPermit, Object, RunContext};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
 
 use super::{ID, RidgeModel, RidgePlan, Standardize, Structure};
-use crate::{Expected, MANIFEST, PackageKind, checked_manifest, invalid, open_file, parse_error};
+use crate::{
+    Expected, FileSpec, MANIFEST, PackageKind, checked_manifest, invalid, parse_error,
+    payload::{encode, payload, write},
+};
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+mod weights;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Serialize)]
 struct Weights<C, I> {
     coefficients: C,
     intercept: I,
 }
 
-fn read<T: DeserializeOwned>(dir: &Path, path: &str) -> Result<T, Error> {
-    let file = open_file(&dir.join(path), path)?;
-    let mut input = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let Object(value) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
-        let mut error = parse_error(e);
-        error.origin = path.to_owned();
-        error
-    })?;
-    input
-        .end()
-        .map_err(|_| Error::new("invalid_package", path, path, "文件末尾存在多余内容"))?;
-    Ok(value)
+// 载荷、JSON 字符串/浮点解析暂存和解码后的数组必须同时容纳，先取得整份许可。
+fn reserve(
+    file: &FileSpec,
+    per_byte: usize,
+    extra: usize,
+    ctx: &RunContext,
+) -> Result<MemoryPermit, Error> {
+    let bytes = usize::try_from(file.length)
+        .ok()
+        .and_then(|n| n.checked_mul(per_byte))
+        .and_then(|n| n.checked_add(extra))
+        .ok_or_else(|| Error::new("invalid_package", "length", &file.path, "解码大小溢出"))?;
+    ctx.reserve(bytes)
 }
 
-fn write(dir: &Path, path: &str, value: &impl Serialize) -> Result<Value, Error> {
-    let data = serde_json::to_vec(value).map_err(|_| invalid(path, "无法编码 Ridge 文件"))?;
-    fs::File::create_new(dir.join(path))
-        .and_then(|mut file| file.write_all(&data))
-        .map_err(|e| invalid(path, e.to_string()))?;
-    let mut sha256 = String::with_capacity(64);
-    for byte in Sha256::digest(&data) {
-        write!(sha256, "{byte:02x}").expect("写入字符串不会失败");
-    }
-    Ok(json!({"path": path, "length": data.len(), "sha256": sha256}))
+fn read<T: DeserializeOwned>(
+    dir: &Path,
+    file: &FileSpec,
+    extra: usize,
+    ctx: &RunContext,
+) -> Result<(T, MemoryPermit), Error> {
+    // 元数据只含字符串列表和数值向量。按每个源字节两个 String 计，覆盖最短元素、扩容和解析暂存。
+    let permit = reserve(file, 2 * size_of::<String>(), extra, ctx)?;
+    let bytes = payload(dir, file, Some(ctx))?;
+    ctx.check()?;
+    let mut input = serde_json::Deserializer::from_slice(&bytes);
+    let Object(value) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
+        let mut error = parse_error(e);
+        error.origin = file.path.clone();
+        error
+    })?;
+    input.end().map_err(|_| {
+        Error::new(
+            "invalid_package",
+            &file.path,
+            &file.path,
+            "文件末尾存在多余内容",
+        )
+    })?;
+    ctx.check()?;
+    Ok((value, permit))
 }
 
 impl RidgeModel {
@@ -52,15 +72,26 @@ impl RidgeModel {
             return Err(invalid("package_id", "包 ID 不能为空"));
         }
         fs::create_dir(directory).map_err(|e| invalid("directory", e.to_string()))?;
-        let structure = write(directory, "structure.json", &self.plan.structure)?;
-        let transform = write(directory, "transform.json", &self.plan.transform.params)?;
+        let structure = write(
+            directory,
+            "structure.json",
+            &encode("structure.json", &self.plan.structure)?,
+        )?;
+        let transform = write(
+            directory,
+            "transform.json",
+            &encode("transform.json", &self.plan.transform.params)?,
+        )?;
         let weights = write(
             directory,
             "weights.json",
-            &Weights {
-                coefficients: self.regression.coefficients(),
-                intercept: self.regression.intercept(),
-            },
+            &encode(
+                "weights.json",
+                &Weights {
+                    coefficients: self.regression.coefficients(),
+                    intercept: self.regression.intercept(),
+                },
+            )?,
         )?;
         let manifest = json!({
             "schema_version": 1, "package_id": package_id, "kind": "inference",
@@ -70,9 +101,8 @@ impl RidgeModel {
             "transforms": [{"name": "standardize", "file": transform}],
             "partitions": [{"name": "main", "file": weights}],
         });
-        let file = fs::File::create_new(directory.join(MANIFEST))
-            .map_err(|e| invalid(MANIFEST, e.to_string()))?;
-        serde_json::to_writer(file, &manifest).map_err(|e| invalid(MANIFEST, e.to_string()))
+        write(directory, MANIFEST, &encode(MANIFEST, &manifest)?)?;
+        Ok(())
     }
 
     /// 仅加载通过预验的不可变推理包。结构和输入顺序来自本次任务的配置。
@@ -83,7 +113,7 @@ impl RidgeModel {
         ctx: &RunContext,
     ) -> Result<Self, Error> {
         ctx.check()?;
-        let manifest = checked_manifest(
+        let (manifest, _manifest_permit) = checked_manifest(
             directory,
             &Expected {
                 id: ID,
@@ -94,11 +124,22 @@ impl RidgeModel {
                 transforms: &["standardize".into()],
                 partitions: &["main".into()],
             },
+            Some(ctx),
         )?;
+        #[cfg(test)]
+        tests::replace_after_check(directory);
         let structure_path = &manifest.structure.0.path;
         let transform_path = &manifest.transforms[0].0.file.0.path;
         let weights_path = &manifest.partitions[0].0.file.0.path;
-        let structure: Structure = read(directory, structure_path)?;
+        let columns_bytes = columns
+            .iter()
+            .try_fold(columns.capacity() * size_of::<String>(), |n, column| {
+                n.checked_add(column.capacity())
+            })
+            .and_then(|n| n.checked_add(columns.len() * size_of::<&String>()))
+            .ok_or_else(super::overflow)?;
+        let (structure, mut plan_budget) =
+            read::<Structure>(directory, &manifest.structure.0, columns_bytes, ctx)?;
         if &structure != expected {
             return Err(Error::new(
                 "invalid_package",
@@ -108,7 +149,8 @@ impl RidgeModel {
             ));
         }
         ctx.check()?;
-        let transform: Standardize = read(directory, transform_path)?;
+        let (transform, mut transform_budget) =
+            read::<Standardize>(directory, &manifest.transforms[0].0.file.0, 0, ctx)?;
         let package_error = |e: Error| {
             if e.code != "invalid_ridge" {
                 return e;
@@ -119,29 +161,34 @@ impl RidgeModel {
             };
             Error::new("invalid_package", e.field, path, e.reason)
         };
-        let transform = transform.into_fitted(ctx).map_err(package_error)?;
-        let plan = RidgePlan::new(columns, structure, transform, ctx).map_err(package_error)?;
-        let weights: Weights<Vec<Vec<f64>>, Vec<f64>> = read(directory, weights_path)?;
-        let bad_weights =
-            |field: &str, reason: &str| Error::new("invalid_package", field, weights_path, reason);
-        let regression =
-            Ridge::from_parts(weights.coefficients, weights.intercept, ctx).map_err(|e| {
-                if e.code == "invalid_ridge" {
-                    bad_weights(&e.field, &e.reason)
-                } else {
-                    e
+        let transform = transform
+            .fitted(ctx, |n| transform_budget.split_off(n))
+            .map_err(package_error)?;
+        drop(transform_budget);
+        let plan = RidgePlan::build(columns, structure, transform, ctx, |n| {
+            plan_budget.split_off(n)
+        })
+        .map_err(package_error)?;
+        drop(plan_budget);
+        let regression = weights::load(
+            directory,
+            &manifest.partitions[0].0.file.0,
+            plan.input_size(),
+            plan.output_size(),
+            ctx,
+        )?;
+        if !plan.structure.fit_intercept {
+            for block in regression.intercept().chunks(4096) {
+                ctx.check()?;
+                if block.iter().any(|&v| v != 0.) {
+                    return Err(Error::new(
+                        "invalid_package",
+                        "intercept",
+                        weights_path,
+                        "禁用截距时偏置必须为零",
+                    ));
                 }
-            })?;
-        if regression.coefficients().len() != plan.output_size()
-            || regression.coefficients()[0].len() != plan.input_size()
-        {
-            return Err(bad_weights(
-                "coefficients",
-                "系数维度与输入窗口或预测步不匹配",
-            ));
-        }
-        if !plan.structure.fit_intercept && regression.intercept().iter().any(|&v| v != 0.) {
-            return Err(bad_weights("intercept", "禁用截距时偏置必须为零"));
+            }
         }
         ctx.check()?;
         Ok(Self { plan, regression })

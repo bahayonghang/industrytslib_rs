@@ -65,13 +65,21 @@ fn overflow() -> Error {
 
 impl Standardize {
     pub fn into_fitted(self, ctx: &RunContext) -> Result<FittedStandardize, Error> {
+        self.fitted(ctx, |n| ctx.reserve(n))
+    }
+
+    fn fitted(
+        self,
+        ctx: &RunContext,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+    ) -> Result<FittedStandardize, Error> {
         let bytes = self
             .mean
             .capacity()
             .checked_add(self.scale.capacity())
             .and_then(|n| n.checked_mul(size_of::<f64>()))
             .ok_or_else(overflow)?;
-        let permit = ctx.reserve(bytes)?;
+        let permit = reserve(bytes)?;
         self.validate(ctx)?;
         Ok(FittedStandardize {
             params: self,
@@ -172,6 +180,16 @@ impl RidgePlan {
         transform: FittedStandardize,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        Self::build(columns, structure, transform, ctx, |n| ctx.reserve(n))
+    }
+
+    fn build(
+        columns: Vec<String>,
+        structure: Structure,
+        transform: FittedStandardize,
+        ctx: &RunContext,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         let mut bytes = structure
             .target_columns
@@ -190,7 +208,7 @@ impl RidgePlan {
             }
         }
         let scratch = columns.len().max(structure.target_columns.len()) * size_of::<&String>();
-        let mut permit = ctx.reserve(bytes.checked_add(scratch).ok_or_else(overflow)?)?;
+        let mut permit = reserve(bytes.checked_add(scratch).ok_or_else(overflow)?)?;
         for (field, names, steps) in [
             ("columns", &columns, structure.seq_len),
             (
