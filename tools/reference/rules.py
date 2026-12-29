@@ -1,13 +1,11 @@
-"""版本化输出绑定。刻度为试验报告分辨率，不代表传感器标称精度。"""
+"""核对已发布规则。刻度为试验报告分辨率，不代表传感器标称精度。"""
 
-from datetime import UTC, datetime
-
-from evidence import ROOT, inventory, save
+from evidence import ROOT, digest, inventory, load
 
 VERSION = '4.0.1-p1-candidate-1'
 
 
-def candidate():
+def candidate(frozen_at):
     from freeze import DL, NSGA, RIDGE, SCAN
 
     rows, bindings = [], {}
@@ -76,7 +74,7 @@ def candidate():
         for field in ('X', 'F'):
             bind(NSGA, f'selected.{mode}.{field}', field, 'fixture')
     return {
-        'version': VERSION, 'frozen_at': datetime.now(UTC).isoformat(), 'approval': None, 'rules': rows,
+        'version': VERSION, 'frozen_at': frozen_at, 'approval': None, 'rules': rows,
         'bindings': bindings, 'sample_units': {'synthetic': 'synthetic', 'yangquan': 'degC'},
         'exact': ['shape', 'axis_order', 'column_order', 'mask', 'time', 'row_id', 'discrete', 'eligibility'],
         'randomized': {
@@ -93,4 +91,7 @@ def candidate():
 
 
 if __name__ == '__main__':
-    save(ROOT / 'evidence/rules' / f'{VERSION}.json', candidate())
+    book = load(ROOT / 'evidence/rules' / f'{VERSION}.json')
+    if digest(candidate(book['frozen_at'])) != digest(dict(book, approval=None)):
+        raise ValueError('输出绑定与已发布的规则不同')
+    print(VERSION, book['approval']['sha256'])

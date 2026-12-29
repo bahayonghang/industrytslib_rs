@@ -154,14 +154,20 @@ class ReleasedPackageTests(unittest.TestCase):
         self.assertNotEqual(expected, actual)
         self.assertEqual(compare(fixture, scope, expected, actual, generated_at='2024-01-03T00:00:00Z'), 'passed')
 
-    def test_actual_candidate_cannot_authorize_itself(self):
+    def test_approved_scope_requires_a_later_measurement_and_matching_content(self):
         root = ROOT / 'evidence'
         book = load(root / 'rules/4.0.1-p1-candidate-1.json')
         scope = dict(id='time_series:forecasting:DLinear', task='forecasting', output='prediction',
                      precision='float32', device='cpu', unit='degC')
         matching = [row for row in book['rules'] if all(row[k] == v for k, v in scope.items())]
         self.assertEqual(len(matching), 1)
+        stamp = '2026-12-29T10:14:16Z'
+        self.assertEqual(compare(book, scope, [0.0], [0.0], generated_at=stamp), 'passed')
         self.assertEqual(compare(book, scope, [0.0], [0.0]), 'difference_only')
-        self.assertEqual(compare(book, dict(scope, device='cuda'), [0.0], [0.0]), 'difference_only')
+        self.assertEqual(compare(book, scope, [0.0], [0.0], generated_at=book['frozen_at']), 'difference_only')
+        self.assertEqual(compare(book, dict(scope, device='cuda'), [0.0], [0.0],
+                                 generated_at=stamp), 'difference_only')
+        book['bindings'][scope['id']]['trend']['unit'] = 'other'
+        self.assertEqual(compare(book, scope, [0.0], [0.0], generated_at=stamp), 'difference_only')
         with self.assertRaises(ValueError):
             digest({'score': float('nan')})

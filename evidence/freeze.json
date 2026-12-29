@@ -10,7 +10,7 @@
     "references/extra-sources.json": "a347004c4f45cd82b51b22b26072a0bdd3c65a3d8a8d1d3d0b1918b0c1a497a4",
     "references/native-config.json": "ed728599e3090ccd1798d9d70e188149e8d089c702d35922ae3cdf84345645ab",
     "references/synthetic.json": "44e8834ef95c645727bff2150132d595033f2a6f4c67cc3a4e0af2d187e41f6a",
-    "rules/4.0.1-p1-candidate-1.json": "add71d54285b25a567619e5ff0bf32a13d24398099b4b6aa662c1f7b2866a0b5"
+    "rules/4.0.1-p1-candidate-1.json": "6a73c8b8414c4c2188cfd4ee3e53b2e2c54c180fb17aab2d4816ca6293e69817"
   },
   "replay": {
     "runs": 2,

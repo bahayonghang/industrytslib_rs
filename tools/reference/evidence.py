@@ -72,15 +72,20 @@ def _instant(value):
     return timestamp if timestamp.tzinfo else None
 
 
-def compare(book, scope, reference, actual, *, generated_at=None):
-    """按带时区的时刻核对冻结、预批、对照生成顺序。"""
+def _approved_at(book):
     approval = book.get('approval')
-    if (set(scope) != SCOPE or not isinstance(approval, dict)
+    if (not isinstance(approval, dict)
             or not isinstance(approval.get('reviewer'), str) or not approval['reviewer'].strip()
             or approval.get('sha256') != digest({k: v for k, v in book.items() if k != 'approval'})):
-        return 'difference_only'
-    frozen, approved, measured = map(_instant, (book.get('frozen_at'), approval.get('date'), generated_at))
-    if not (frozen and approved and measured and frozen <= approved < measured <= datetime.now(UTC)):
+        return None
+    frozen, approved = map(_instant, (book.get('frozen_at'), approval.get('date')))
+    return approved if frozen and approved and frozen <= approved <= datetime.now(UTC) else None
+
+
+def compare(book, scope, reference, actual, *, generated_at=None):
+    """按带时区的时刻核对冻结、预批、对照生成顺序。"""
+    approved, measured = _approved_at(book), _instant(generated_at)
+    if set(scope) != SCOPE or not (approved and measured and approved < measured <= datetime.now(UTC)):
         return 'difference_only'
     rules = [r for r in book['rules'] if all(r[k] == v for k, v in scope.items())]
     if len(rules) != 1:
@@ -264,6 +269,8 @@ def verify_freeze(root):
     if synthetic['source'] != 'synthetic-v1' or synthetic['environment']['commit'] != manifest['upstream']:
         raise ValueError('上游提交不匹配')
     book = load(root / 'rules/4.0.1-p1-candidate-1.json')
+    if not _approved_at(book):
+        raise ValueError('已发布规则缺少有效的预批记录')
     scopes = [tuple(row[k] for k in sorted(SCOPE)) for row in book['rules']]
     if len(scopes) != len(set(scopes)):
         raise ValueError('规则出现重复适用范围')
