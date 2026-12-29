@@ -50,6 +50,7 @@ pub struct SqlSource {
     access: Access,
     page_rows: usize,
     pool: Pool,
+    blocking: tokio::sync::Semaphore,
 }
 
 impl Source for SqlSource {
@@ -72,6 +73,20 @@ fn local_pool<DB: sqlx::Database>(pool: &sqlx::Pool<DB>) -> sqlx::Pool<DB> {
         .connect_lazy_with((*pool.connect_options()).clone())
 }
 
+// 排队期间轮询同一个申请，既保留排队位置，又能在取消或到期时撤销。
+async fn wait<T>(ctx: &RunContext, pending: impl Future<Output = T>) -> Result<T, Error> {
+    let mut pending = std::pin::pin!(pending);
+    loop {
+        ctx.check()?;
+        if let Ok(value) =
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending).await
+        {
+            ctx.check()?;
+            return Ok(value);
+        }
+    }
+}
+
 impl super::HistorySource for SqlSource {
     fn scan(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Snapshot, Error> {
         self.require(Capability::Read, ctx)?;
@@ -88,6 +103,10 @@ impl super::HistorySource for SqlSource {
             .build()
             .map_err(|_| Error::new("runtime_failed", "scan", self.id(), "无法启动 SQL 运行时"))?;
         rt.block_on(async {
+            // 同源阻塞调用共享独立于异步池的上限，关闭本次连接后才归还许可。
+            let _permit = wait(ctx, self.blocking.acquire())
+                .await?
+                .map_err(|_| self.error("begin", sqlx::Error::PoolClosed))?;
             let pool = match &self.pool {
                 #[cfg(feature = "sqlite")]
                 Pool::Sqlite(pool) if !pool.is_closed() => Pool::Sqlite(local_pool(pool)),
@@ -103,6 +122,7 @@ impl super::HistorySource for SqlSource {
                 #[cfg(feature = "postgres")]
                 Pool::Postgres(pool) => pool.close().await,
             }
+            ctx.check()?;
             result
         })
     }
@@ -175,11 +195,18 @@ impl SqlSource {
                 "不支持订阅或页行数为零",
             ));
         }
+        let limit = match &pool {
+            #[cfg(feature = "sqlite")]
+            Pool::Sqlite(pool) => pool.options().get_max_connections(),
+            #[cfg(feature = "postgres")]
+            Pool::Postgres(pool) => pool.options().get_max_connections(),
+        };
         Ok(Self {
             id: id.into(),
             access,
             page_rows,
             pool,
+            blocking: tokio::sync::Semaphore::new(limit as usize),
         })
     }
 
@@ -224,8 +251,7 @@ impl SqlSource {
     }
 
     async fn begin(&self, ctx: &RunContext, _read: bool) -> Result<Tx, Error> {
-        // 等池不占用结果缓冲；轮询同一个 future，不重复申请连接。
-        let mut begin = std::pin::pin!(async {
+        wait(ctx, async {
             match &self.pool {
                 #[cfg(feature = "sqlite")]
                 Pool::Sqlite(pool) => pool.begin().await.map(Tx::Sqlite),
@@ -237,16 +263,9 @@ impl SqlSource {
                 #[cfg(feature = "postgres")]
                 Pool::Postgres(pool) => pool.begin().await.map(Tx::Postgres),
             }
-        });
-        loop {
-            ctx.check()?;
-            if let Ok(tx) =
-                tokio::time::timeout(std::time::Duration::from_millis(10), &mut begin).await
-            {
-                ctx.check()?;
-                return tx.map_err(|e| self.error("begin", e));
-            }
-        }
+        })
+        .await?
+        .map_err(|e| self.error("begin", e))
     }
 
     // 已发到数据库的命令按连接的锁/语句上限等待结束。取消期间不归还连接或许可。
@@ -262,6 +281,19 @@ impl SqlSource {
 
     async fn begin_read(&self, ctx: &RunContext) -> Result<(Tx, [u8; 32]), Error> {
         let mut tx = self.begin(ctx, true).await?;
+        // TRUNCATE 不保留旧视图的行。先锁历史表至事务结束，不阻塞普通写入；
+        // 若排他锁已被占用则直接报告锁冲突，不依赖连接默认超时。
+        #[cfg(feature = "postgres")]
+        match &mut tx {
+            Tx::Postgres(t) => {
+                let locked = sqlx::query("LOCK TABLE its_history IN ACCESS SHARE MODE NOWAIT")
+                    .execute(&mut **t)
+                    .await;
+                self.completed("history_lock", locked, ctx)?;
+            }
+            #[cfg(feature = "sqlite")]
+            Tx::Sqlite(_) => {}
+        }
         let result = on_tx!(&mut tx, |t| sqlx::query_scalar(
             "SELECT token FROM its_version WHERE id=1"
         )

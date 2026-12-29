@@ -357,6 +357,65 @@ mod sqlite {
         pool.close().await;
     }
 
+    fn check_sync_capacity(
+        rt: &tokio::runtime::Runtime,
+        pool: &sqlx::SqlitePool,
+        req: &Scan<'_>,
+        file: &Snapshot,
+    ) {
+        use std::sync::{Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        // 只拦住首次真实重连；绕过并发上限的后续连接会直接读完整个文件。
+        let (connected, ready) = mpsc::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = Mutex::new(Some(wait));
+        let guard = rt.enter();
+        let limited = pool
+            .options()
+            .clone()
+            .after_connect(move |_, _| {
+                let wait = first.lock().unwrap().take();
+                let connected = connected.clone();
+                Box::pin(async move {
+                    if let Some(wait) = wait {
+                        connected.send(()).unwrap();
+                        tokio::time::timeout(Duration::from_secs(3), wait)
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    }
+                    Ok(())
+                })
+            })
+            .connect_lazy_with((*pool.connect_options()).clone());
+        drop(guard);
+        let source = SqlSource::sqlite("limited", limited, Access::READ_ONLY, 2).unwrap();
+        let ctx = RunContext::new(1 << 20, Some(Instant::now() + Duration::from_secs(5)));
+        let cancelled = RunContext::new(1 << 20, None);
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| source.scan(req, &ctx));
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let waiting = scope.spawn(|| source.scan(req, &cancelled));
+            let due = RunContext::new(1 << 20, Some(Instant::now() + Duration::from_millis(60)));
+            let expired = source.scan(req, &due);
+            cancelled.cancel();
+            let stopped = waiting.join().unwrap();
+            release.send(()).unwrap();
+            matches_file(&running.join().unwrap().unwrap(), file);
+            assert_eq!(expired.unwrap_err().code, "deadline_exceeded");
+            assert_eq!(stopped.unwrap_err().code, "cancelled");
+            assert_eq!(due.peak_bytes(), 0);
+            assert_eq!(cancelled.peak_bytes(), 0);
+        });
+        let small = RunContext::new(1, None);
+        assert_eq!(
+            source.scan(req, &small).unwrap_err().code,
+            "resource_exhausted"
+        );
+        matches_file(&source.scan(req, &ctx).unwrap(), file);
+    }
+
     #[test]
     fn sync_history_preserves_file_results_and_rejects_nested_runtime() {
         let db = Database::new("sync");
@@ -379,6 +438,7 @@ mod sqlite {
         let err = rt.block_on(async { source.scan(&req, &ctx) }).unwrap_err();
         assert_eq!(err.code, "nested_runtime");
         assert!(err.reason.contains("scan_async"));
+        check_sync_capacity(&rt, &pool, &req, &file);
         rt.block_on(pool.close());
     }
 
@@ -393,8 +453,17 @@ mod sqlite {
         let signals = [Signal::new("value", "kg")];
         let file = frozen(&scan(&signals));
         load_file!(&pool, file);
+        let (version, option): (String, String) = sqlx::query_as(
+            "SELECT sqlite_version(), compile_options FROM pragma_compile_options
+             WHERE compile_options LIKE 'COMPILER=%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let compiler = option.strip_prefix("COMPILER=").unwrap();
         let source = SqlSource::sqlite("test", pool, Access::READ_ONLY, 2).unwrap();
         check_bound_history(&source).await;
+        println!("\nITS_SQLITE_VERSION={version} ITS_SQLITE_CC={compiler}");
     }
 }
 

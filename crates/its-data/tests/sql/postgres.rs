@@ -61,6 +61,47 @@ async fn concurrent_insert_and_explicit_resume() {
     let reader = pool("ITS_PG_READER_URL", "boundaries").await;
     let source = SqlSource::postgres("test", reader, Access::READ_ONLY, 2).unwrap();
     check_boundaries!(source, &admin);
+
+    let signals = [Signal::new("value", "kg")];
+    let mut req = scan(&signals);
+    req.visible_at = START + 150_000;
+    let ctx = RunContext::new(1 << 20, None);
+    let reading = source.open(&req, &ctx).await.unwrap();
+
+    // 已冻结版本、尚未读取第一页时，另一连接也不能截断历史表。
+    let mut ddl = admin.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(&mut *ddl)
+        .await
+        .unwrap();
+    let blocked = sqlx::query("TRUNCATE its_history")
+        .execute(&mut *ddl)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    ddl.rollback().await.unwrap();
+    let old = reading.finish().await.unwrap();
+    matches_file(&old, &frozen(&req));
+
+    // 原事务完成后截断应成功；持有排他锁时，新读取必须有界失败且释放连接。
+    let mut ddl = admin.begin().await.unwrap();
+    sqlx::query("TRUNCATE its_history")
+        .execute(&mut *ddl)
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), source.open(&req, &ctx))
+        .await
+        .expect("历史表锁等待超时")
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "lock_timeout");
+    ddl.commit().await.unwrap();
+    let fresh = source.scan_async(&req, &ctx).await.unwrap();
+    assert!(fresh.rows().is_empty());
+    assert_ne!(fresh.version(), old.version());
 }
 
 #[tokio::test]
