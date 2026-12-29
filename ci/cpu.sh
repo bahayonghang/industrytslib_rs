@@ -6,8 +6,12 @@ out=$(mktemp -d target/cpu/run.XXXXXXXX)
 
 # 只查发行依赖和动态库名，不把源码目录、开发依赖或配置中的算法名当成依赖。
 check_dependencies() {
-    awk '
+    awk -v opt="${2:-0}" '
         { sub(/^[0-9]+[[:space:]]*/, "") }
+        opt && tolower($1) ~ /candle|polars|its-(models|train|runtime|nn)/ {
+            print "独立优化库引入模型或数据框架：" $1 > "/dev/stderr"
+            failed = 1
+        }
         tolower($1) ~ /python|pyo3|numpy|cuda|cudnn|cublas|cufft|curand|cusparse|nvrtc|nvml|nvidia|rocm|hipblas|amdhip|opencl|vulkan|gpu|tensorrt|sql|postgres|libpq|odbc|influxdb|mongodb|redis|duckdb|mariadb|tiberius/ {
             print "CPU 构建含禁用依赖：" $0 > "/dev/stderr"
             failed = 1
@@ -29,7 +33,10 @@ check_workspace() {
         "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$package.normal-build.txt"
         "${tree[@]}" -e features > "$out/$package.features.txt"
         "${tree[@]}" -d -e normal,build > "$out/$package.duplicates.txt"
-        check_dependencies "$out/$package.normal-build.txt"
+        case "$package" in
+            its-opt|its-opt-consumer) check_dependencies "$out/$package.normal-build.txt" 1 ;;
+            *) check_dependencies "$out/$package.normal-build.txt" ;;
+        esac
     done
     "${cargo[@]}" fmt --all --manifest-path "$manifest" -- --check
     local args=(--locked --no-default-features --target "$target" --manifest-path "$manifest" --target-dir "$target_dir")
@@ -122,18 +129,36 @@ verify() {
     check_workspace opt-consumer tests/opt-consumer/Cargo.toml target/opt-consumer its-opt-consumer
     local opt="$PWD/target/opt-consumer/$target/release/its-opt-consumer$suffix"
     check_linkage "$opt" its-opt-consumer
-    if grep -Ei 'candle|polars|its-(models|train|runtime|nn)' \
-        "$out/its-opt-consumer.normal-build.txt" "$out/its-opt.normal-build.txt"; then
-        echo "独立优化库引入模型或数据框架" >&2
-        return 1
-    fi
     "${isolated[@]}" "$opt" > "$out/optimization.txt"
     test -s "$out/optimization.txt"
 
     local args=(--locked --no-default-features --target "$target" --target-dir target)
     local files=(-p its-data -p its-dataset --features its-dataset/files)
     "${cargo[@]}" test "${args[@]}" "${files[@]}"
-    "${cargo[@]}" build "${args[@]}" --release "${files[@]}"
+    local python=python3 native_path="$build_path"
+    if [[ -n "$suffix" ]]; then
+        python=python
+        native_path=$(cygpath -aw "$build_path")
+    fi
+    export PYTHONUTF8=1
+    "${cargo[@]}" test "${args[@]}" --release "${files[@]}" --test windows --no-run \
+        --message-format=json-render-diagnostics > "$out/files.release.jsonl"
+    local windows
+    windows=$("$python" -B -S -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = map(json.loads, stream)
+    binary, = [e["executable"] for e in entries if e["reason"] == "compiler-artifact"
+               and e["target"]["name"] == "windows" and e["target"]["kind"] == ["test"]]
+    print(binary, end="")
+' "$out/files.release.jsonl")
+    if [[ -n "$suffix" ]]; then
+        windows=$(cygpath -u "$windows")
+    fi
+    check_linkage "$windows" files
+    PATH="$build_path" "$windows" --exact files_produce_identical_causal_windows_and_fitted_replay \
+        | tee "$out/files-replay.txt"
+    grep -q 'test result: ok. 1 passed;' "$out/files-replay.txt"
     local tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${files[@]}")
     "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/files.normal-build.txt"
     "${tree[@]}" -e features > "$out/files.features.txt"
@@ -142,18 +167,13 @@ verify() {
 
     local examples=(-p its-nn -p its-preprocess -p its-opt --examples)
     "${cargo[@]}" test "${args[@]}" "${examples[@]}"
-    "${cargo[@]}" build --release "${args[@]}" "${examples[@]}"
+    "$python" -B -S tools/reference/build.py --build-path "$native_path"
     local bin="$PWD/target/$target/release/examples" example
     for example in preprocess_reference solver_reference scan_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
-    local python=python3
-    if [[ -n "$suffix" ]]; then
-        python=python
-    fi
-    export PYTHONUTF8=1
     "$python" -B -S tools/reference/evidence.py
     (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
