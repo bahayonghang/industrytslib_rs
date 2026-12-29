@@ -156,6 +156,37 @@ mod ridge {
     }
 
     #[test]
+    fn small_residuals_decide_the_winner_in_either_window_order() {
+        let ctx = RunContext::new(1 << 20, None);
+        let contract = contract();
+        let zero = constant(-2., &ctx);
+        let one = constant(-1.5, &ctx);
+        // 两个大残差的平方和相同，其余窗口的平方和分别为 24 和 9。
+        let mut target = [1.; 23];
+        target[..2].copy_from_slice(&[100_000_000., -99_999_999.]);
+        target[22] = -2.;
+        for reversed in [false, true] {
+            if reversed {
+                target.reverse();
+            }
+            let best = contract
+                .select(
+                    [
+                        ("zero", Predictor::Ridge(&zero)),
+                        ("one", Predictor::Ridge(&one)),
+                    ],
+                    Validation {
+                        input: &[4.; 23],
+                        target: &target,
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(best.run_id(), "one");
+        }
+    }
+
+    #[test]
     fn selects_on_all_raw_targets_and_keeps_first_minimum() {
         let ctx = RunContext::new(1 << 20, None);
         let contract = contract();
@@ -214,8 +245,8 @@ mod dlinear {
 
     fn contract(model: &DLinear) -> Contract {
         Contract {
-            role: "双通道预测".into(),
-            units: vec!["℃".into(), "℃".into()],
+            role: "温度预测".into(),
+            units: vec!["℃".into(); model.config().channels.len()],
             period_ms: 500,
             network: Network::DLinear {
                 config: model.config().clone(),
@@ -252,6 +283,69 @@ mod dlinear {
         let small = RunContext::new(16, None);
         assert_eq!(score(&valid, 0., &small).code, "resource_exhausted");
         assert_eq!(small.used_bytes(), 0);
+    }
+
+    #[test]
+    fn compares_mixed_scale_errors_before_rounding_and_keeps_the_first_tie() {
+        let biased = |bias: [f32; 4]| {
+            let mut weights = Named::new();
+            for (branch, values) in [("Linear_Seasonal", bias), ("Linear_Trend", [0.; 4])] {
+                weights.insert(
+                    format!("{branch}.weight"),
+                    Tensor::new(&[[0f32; 1]; 4], &Device::Cpu).unwrap(),
+                );
+                weights.insert(
+                    format!("{branch}.bias"),
+                    Tensor::new(&values, &Device::Cpu).unwrap(),
+                );
+            }
+            DLinear::from_named(
+                Config {
+                    seq_len: 1,
+                    pred_len: 4,
+                    moving_avg: 1,
+                    individual: false,
+                    channels: vec!["出口".into()],
+                },
+                weights,
+            )
+            .unwrap()
+        };
+        let large = 100_000_000.;
+        let first = biased([1., 1., large, 0.]);
+        let tied = biased([large, 1., 1., 0.]);
+        let worse = biased([large, 1., 1., 1.]);
+        let contract = contract(&first);
+        let ctx = RunContext::new(1 << 20, None);
+        let select = |models| {
+            contract
+                .select(
+                    models,
+                    Validation {
+                        input: &[0.],
+                        target: &[0.; 4],
+                    },
+                    &ctx,
+                )
+                .unwrap()
+        };
+        let best = select([
+            ("first", Predictor::DLinear(&first)),
+            ("worse", Predictor::DLinear(&worse)),
+            ("tied", Predictor::DLinear(&tied)),
+        ]);
+        assert_eq!(best.run_id(), "first");
+        assert_eq!(best.mse(), 2_500_000_000_000_000.5);
+
+        // 末位的 1 不足以改变舍入后的均方误差，仍决定候选优劣。
+        let extra = biased([large, 1., 0., 0.]);
+        let exact = biased([large, 0., 0., 0.]);
+        let best = select([
+            ("extra", Predictor::DLinear(&extra)),
+            ("exact", Predictor::DLinear(&exact)),
+            ("tied", Predictor::DLinear(&tied)),
+        ]);
+        assert_eq!(best.run_id(), "exact");
     }
 
     #[test]

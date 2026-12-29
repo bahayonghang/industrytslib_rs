@@ -58,7 +58,7 @@ impl Candidate {
         input: &[f64],
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        let output = best.probe(best.contract(), input, ctx)?;
+        let output = best.probe(input, ctx)?;
         let model = dir.join(version);
         best.export(&model, version, ctx)?;
         let proof = Proof {

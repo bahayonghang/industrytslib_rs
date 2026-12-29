@@ -5,7 +5,7 @@ use std::fmt;
 use std::num::Saturating as Count;
 use std::path::Path;
 
-use its_core::{Error, Object, RunContext};
+use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_models::PackagePin;
 #[cfg(feature = "dlinear")]
 use its_models::dlinear::{Config, DLinear, FlatPrediction, InferencePackage, workspace};
@@ -164,17 +164,9 @@ impl Best<'_> {
         Ok(size)
     }
 
-    pub(super) fn probe(
-        &self,
-        contract: &Contract,
-        input: &[f64],
-        ctx: &RunContext,
-    ) -> Result<Hash, Error> {
-        ctx.check()?;
-        if self.contract != contract {
-            return Err(invalid("contract", "预热契约与选优时不符"));
-        }
-        contract.probe(input, ctx, || self.model.predict(contract, input, ctx))
+    pub(super) fn probe(&self, input: &[f64], ctx: &RunContext) -> Result<Hash, Error> {
+        self.contract
+            .probe(input, ctx, || self.model.predict(self.contract, input, ctx))
     }
 }
 
@@ -199,6 +191,44 @@ fn names<'a>(columns: &'a [String], field: &str) -> Result<Vec<&'a String>, Erro
     Ok(sorted)
 }
 
+// 非负平方项用 Neumaier 补偿求和。归一化为高低两部分，避免先舍入再比较造成伪平局。
+fn squared_error(
+    prediction: &[f64],
+    target: &[f64],
+    ctx: &RunContext,
+) -> Result<(f64, f64), Error> {
+    if prediction.len() != target.len() {
+        return Err(invalid("prediction", "验证预测与目标形状不匹配"));
+    }
+    let mut sum = 0.;
+    let mut correction = 0.;
+    for (i, (&y, &expected)) in prediction.iter().zip(target).enumerate() {
+        if i.is_multiple_of(4096) {
+            ctx.check()?;
+        }
+        if !expected.is_finite() {
+            return Err(invalid("target", "验证目标必须为有限数"));
+        }
+        let diff = y - expected;
+        let square = diff * diff;
+        let next = sum + square;
+        if !next.is_finite() {
+            return Err(invalid("mse", "验证平方误差超出有限数范围"));
+        }
+        correction += if sum >= square {
+            (sum - next) + square
+        } else {
+            (square - next) + sum
+        };
+        sum = next;
+    }
+    let high = sum + correction;
+    if !high.is_finite() {
+        return Err(invalid("mse", "验证平方误差超出有限数范围"));
+    }
+    Ok((high, (sum - high) + correction))
+}
+
 impl Contract {
     pub fn columns(&self) -> &[String] {
         match &self.network {
@@ -211,6 +241,30 @@ impl Contract {
 
     pub fn check(&self) -> Result<(), Error> {
         self.validate(None).map(|_| ())
+    }
+
+    pub(super) fn reserve(&self, ctx: &RunContext) -> Result<MemoryPermit, Error> {
+        ctx.check()?;
+        // 表中尚未使用的槽位也占内存；字符串内容则只计已初始化元素的底层分配。
+        let strings = |items: &Vec<String>| {
+            let table = Count(items.capacity()) * Count(size_of::<String>());
+            items
+                .iter()
+                .fold(table, |bytes, item| bytes + Count(item.capacity()))
+        };
+        let network = match &self.network {
+            #[cfg(feature = "dlinear")]
+            Network::DLinear { config } => strings(&config.channels),
+            #[cfg(feature = "ridge")]
+            Network::Ridge { columns, structure } => {
+                strings(columns) + strings(&structure.target_columns)
+            }
+        };
+        let bytes = Count(self.role.capacity()) + strings(&self.units) + network;
+        let permit = ctx.reserve(bytes.0)?;
+        self.validate(Some(ctx))?;
+        ctx.check()?;
+        Ok(permit)
     }
 
     fn validate(&self, ctx: Option<&RunContext>) -> Result<Axes, Error> {
@@ -321,42 +375,33 @@ impl Contract {
         if (input.len() / axes.history).checked_mul(axes.future) != Some(target.len()) {
             return Err(invalid("target", "验证目标与批次、预测步或通道不匹配"));
         }
-        let mut best: Option<Best<'a>> = None;
+        let mut best = None;
+        let mut minimum = (f64::INFINITY, 0.);
         for (run_id, model) in candidates {
             ctx.check()?;
             if run_id.trim().is_empty() {
                 return Err(invalid("run_id", "来源运行标识不能为空"));
             }
             let forecast = model.predict(self, input, ctx)?;
-            if forecast.values().len() != target.len() {
-                return Err(invalid("prediction", "验证预测与目标形状不匹配"));
-            }
-            let mut sum = 0.;
-            for (i, (&y, &expected)) in forecast.values().iter().zip(target).enumerate() {
-                if i.is_multiple_of(4096) {
-                    ctx.check()?;
-                }
-                if !expected.is_finite() {
-                    return Err(invalid("target", "验证目标必须为有限数"));
-                }
-                let diff = y - expected;
-                sum += diff * diff;
-                if !sum.is_finite() {
-                    return Err(invalid("mse", "验证平方误差超出有限数范围"));
-                }
-            }
-            let mse = sum / target.len() as f64;
-            if best.as_ref().is_none_or(|previous| mse < previous.mse) {
-                best = Some(Best {
-                    contract: self,
-                    model,
-                    run_id,
-                    mse,
-                });
+            // 全部候选共用同一分母，先比较平方和，仅对优胜者计算均方误差。
+            let error = squared_error(forecast.values(), target, ctx)?;
+            if error < minimum {
+                minimum = error;
+                best = Some((run_id, model));
             }
         }
         ctx.check()?;
-        best.ok_or_else(|| invalid("candidates", "缺少候选模型"))
+        let (run_id, model) = best.ok_or_else(|| invalid("candidates", "缺少候选模型"))?;
+        let (sum, residual) = minimum;
+        let count = target.len() as f64;
+        let mean = sum / count;
+        let mse = mean + ((-mean).mul_add(count, sum) + residual) / count;
+        Ok(Best {
+            contract: self,
+            model,
+            run_id,
+            mse,
+        })
     }
 }
 

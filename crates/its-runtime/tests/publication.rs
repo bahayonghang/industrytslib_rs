@@ -1,7 +1,5 @@
 #![cfg(any(feature = "ridge", feature = "dlinear"))]
 
-use std::path::Path;
-
 use its_core::RunContext;
 use its_runtime::publication::{Contract, LocalStore, Network, Predictor, Validation};
 
@@ -17,6 +15,7 @@ mod ridge {
     use super::*;
     use its_models::ridge::{RidgeModel, RidgePlan, Solver, Standardize, Structure};
     use its_runtime::publication::{Candidate, Revision};
+    use std::path::Path;
 
     fn structure() -> Structure {
         Structure {
@@ -83,8 +82,11 @@ mod ridge {
     fn conditional_publish_pins_readers_and_replays_rollback() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("models");
-        let store = create(&root);
+        let owner = run();
+        let store = LocalStore::create(&root, contract(), VERIFY, LIMIT, &owner).unwrap();
         let ctx = run();
+        assert!(LocalStore::create(&root, contract(), VERIFY, LIMIT, &ctx).is_err());
+        assert!(LocalStore::recovery(&root, contract(), VERIFY, LIMIT, &ctx).is_err());
         let first = initial(&store);
         let mut input = [2.];
         let held = store.bind(&["t".into()], &input, &ctx).unwrap();
@@ -92,7 +94,12 @@ mod ridge {
         assert_eq!(held.snapshot(), &[2.]);
         assert_eq!(held.predict(&ctx).unwrap().values(), &[11.]);
         let next = prepare(&store, "second", 20., 3.);
-        let second = store.publish(&next, Some(&first), &ctx).unwrap();
+        let writer = LocalStore::open(&root, contract(), VERIFY, LIMIT, &ctx).unwrap();
+        let second = writer.publish(&next, Some(&first), &ctx).unwrap();
+        drop(writer);
+        let rejected = run();
+        assert!(store.bind(&["other".into()], &input, &rejected).is_err());
+        assert_eq!(rejected.used_bytes(), 0);
         let new = store.bind(&["t".into()], &input, &ctx).unwrap();
         assert_eq!(new.revision(), &second);
         assert_eq!(new.predict(&ctx).unwrap().values(), &[23.]);
@@ -106,7 +113,11 @@ mod ridge {
         let bound = cold.bind(&["t".into()], &input, &ctx).unwrap();
         assert_eq!(bound.revision(), &restored);
         assert_eq!(bound.predict(&ctx).unwrap().values(), &[11.]);
-        drop((bound, held, new, store, cold));
+        drop((bound, new, store, cold));
+        assert!(owner.used_bytes() > 0);
+        assert_eq!(held.predict(&ctx).unwrap().values(), &[11.]);
+        drop(held);
+        assert_eq!(owner.used_bytes(), 0);
         assert_eq!(ctx.used_bytes(), 0);
     }
 
@@ -149,6 +160,13 @@ mod ridge {
         fs::rename(&backup, &package).unwrap();
 
         let second = store.publish(&next, Some(&first), &ctx).unwrap();
+        let head = root.join("HEAD");
+        let bytes = fs::read(&head).unwrap();
+        fs::write(&head, vec![0u8; bytes.len()]).unwrap();
+        assert!(LocalStore::open(&root, contract(), VERIFY, LIMIT, &ctx).is_err());
+        assert!(store.publish(&next, None, &ctx).is_err());
+        assert!(LocalStore::recovery(&root, contract(), VERIFY, LIMIT, &ctx).is_err());
+        fs::write(head, bytes).unwrap();
         assert!(store.bind(&["other".into()], &[2.], &ctx).is_err());
         for name in ["latest", "../first", "SECOND", "first.", "con"] {
             assert!(store.bind_version(name, &columns, &[2.], &ctx).is_err());
@@ -180,8 +198,19 @@ mod ridge {
         fs::remove_file(transform).unwrap();
         assert!(LocalStore::open(&root, contract(), VERIFY, LIMIT, &ctx).is_err());
         assert!(store.bind_version("second", &columns, &[2.], &ctx).is_err());
-        let restored = store.rollback("first", &second, &ctx).unwrap();
+        drop((archived, held, store));
+        let recovery = || LocalStore::recovery(&root, contract(), VERIFY, LIMIT, &ctx).unwrap();
+        let pending = recovery();
+        let stale = recovery();
+        assert_eq!(pending.revision(), &second);
+        assert!(recovery().rollback("latest", &ctx).is_err());
+        let restored = pending.rollback("first", &ctx).unwrap();
         assert!(restored.is_rollback());
+        assert_eq!(
+            stale.rollback("first", &ctx).unwrap_err().code,
+            "version_conflict"
+        );
+        let store = LocalStore::open(&root, contract(), VERIFY, LIMIT, &ctx).unwrap();
         assert_eq!(
             store
                 .bind(&columns, &[2.], &ctx)
@@ -291,6 +320,18 @@ mod ridge {
         for test_target in [-100., 900.] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("models");
+            let small = RunContext::new(1024, None);
+            let mut large = contract();
+            large.role.reserve(8192);
+            assert_eq!(
+                LocalStore::create(&root, large, VERIFY, LIMIT, &small)
+                    .err()
+                    .unwrap()
+                    .code,
+                "resource_exhausted"
+            );
+            assert_eq!(small.used_bytes(), 0);
+            assert!(!root.exists());
             let store = create(&root);
             let first = initial(&store);
             let ctx = run();

@@ -1,4 +1,4 @@
-//! HEAD 只保存完整发布记录的摘要。记录按前驱串联，回滚后也不会复用旧的比较令牌。
+//! HEAD 保存带校验的发布记录摘要。记录按前驱串联，回滚后也不会复用旧的比较令牌。
 
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
@@ -100,13 +100,30 @@ fn atomic(path: &Path, bytes: &[u8], ctx: &RunContext) -> Result<(), Error> {
     Ok(())
 }
 
+// 首次发布也必须有完整的指针。卷上等长清零不能让既有仓库接受 None。
+fn pointer(id: Hash) -> [u8; 64] {
+    let mut bytes = [0; 64];
+    bytes[..32].copy_from_slice(&id);
+    bytes[32..].copy_from_slice(&Sha256::digest(id));
+    bytes
+}
+
 impl LocalStore {
     pub(super) fn initialize(&self, ctx: &RunContext) -> Result<(), Error> {
-        fs::create_dir(&self.root).map_err(io)?;
-        fs::create_dir(self.root.join("history")).map_err(io)?;
-        fs::create_dir(self.root.join("versions")).map_err(io)?;
-        File::create_new(self.root.join("writer.lock")).map_err(io)?;
-        atomic(&self.root.join("HEAD"), &EMPTY, ctx)
+        if self.root.try_exists().map_err(io)? {
+            return Err(io(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        // 两个创建者竞争时，先就位的非空仓库不能被目录改名覆盖。
+        let parent = self.root.parent().ok_or_else(|| invalid("directory"))?;
+        let stage = tempfile::tempdir_in(parent).map_err(io)?;
+        let dir = stage.path();
+        fs::create_dir(dir.join("history")).map_err(io)?;
+        fs::create_dir(dir.join("versions")).map_err(io)?;
+        File::create_new(dir.join("writer.lock")).map_err(io)?;
+        atomic(&dir.join("contract.sha256"), &self.fingerprint()?, ctx)?;
+        atomic(&dir.join("HEAD"), &pointer(EMPTY), ctx)?;
+        ctx.check()?;
+        fs::rename(dir, &self.root).map_err(io)
     }
 
     // 写锁与被原子替换的 HEAD 必须位于不同文件，否则旧句柄无法串行化新写者。
@@ -132,12 +149,16 @@ impl LocalStore {
         let path = self.root.join("HEAD");
         local(&path, false)?;
         let mut file = File::open(path).map_err(io)?;
-        let mut bytes = [0; 32];
-        if file.metadata().map_err(io)?.len() != 32 {
+        let mut bytes = [0; 64];
+        if file.metadata().map_err(io)?.len() != bytes.len() as u64 {
             return Err(invalid("HEAD"));
         }
         file.read_exact(&mut bytes).map_err(io)?;
-        Ok(bytes)
+        let id = bytes[..32].try_into().unwrap();
+        if bytes != pointer(id) {
+            return Err(invalid("HEAD"));
+        }
+        Ok(id)
     }
 
     pub(super) fn revision(&self, id: Hash) -> Result<Option<Revision>, Error> {
@@ -221,7 +242,7 @@ impl LocalStore {
         } else {
             atomic(&record, &bytes, ctx)?;
         }
-        atomic(&self.root.join("HEAD"), &id, ctx)?;
+        atomic(&self.root.join("HEAD"), &pointer(id), ctx)?;
         Ok(Revision { id, entry })
     }
 }
