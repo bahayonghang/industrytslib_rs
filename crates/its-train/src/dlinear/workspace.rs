@@ -5,7 +5,7 @@ use its_core::Error;
 use its_models::dlinear::workspace::{Shapes, bytes, resident, storage, velocity};
 use its_models::dlinear::{Config, DLinear, Named};
 
-use super::{Data, Settings, Sgd, backend, invalid};
+use super::{Data, Settings, Sgd, invalid};
 
 pub(super) struct Plan {
     pub peak: usize,
@@ -27,16 +27,13 @@ pub(super) fn step(
     target: &Tensor,
     optimizer: &Sgd,
 ) -> Result<usize, Error> {
-    let config = model.config();
-    let (batch, length, channels) = input.dims3().map_err(backend)?;
-    if batch == 0
-        || length != config.seq_len
-        || channels != config.channels.len()
-        || target.dims() != [batch, config.pred_len, channels]
-    {
-        return Err(invalid("data", "训练输入或监督维度与模型不符"));
-    }
-    let shape = Shapes::new(config, batch);
+    let shape = Shapes::batch(model, input, Some(target)).map_err(|error| {
+        if error.code == "invalid_data" {
+            invalid("data", "训练输入或监督维度与模型不符")
+        } else {
+            error
+        }
+    })?;
     let entry = resident(model) + velocity(&optimizer.velocity);
     bytes(storage([input, target])? + entry + shape.training(optimizer.momentum != 0.).0)
 }

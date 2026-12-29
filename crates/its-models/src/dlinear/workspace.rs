@@ -177,11 +177,8 @@ impl Shapes {
         }
     }
 
-    pub(super) fn batch(
-        model: &DLinear,
-        input: &Tensor,
-        target: Option<&Tensor>,
-    ) -> Result<Self, Error> {
+    /// 校验本批的时间轴、通道和可选监督，计算模型与训练共用的规模。
+    pub fn batch(model: &DLinear, input: &Tensor, target: Option<&Tensor>) -> Result<Self, Error> {
         let config = model.config();
         let (batch, length, channels) = input.dims3().map_err(backend)?;
         if batch == 0
