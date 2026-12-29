@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use its_core::{Error, Object};
@@ -7,14 +7,95 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Config, DLinear, ID, Named};
-use crate::{Expected, MANIFEST, Manifest, PackageKind, check_package, invalid};
+use crate::{
+    Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
+    metadata, open_file, parse_error,
+};
+
+#[cfg(test)]
+mod tests;
 
 fn io(error: std::io::Error) -> Error {
     invalid("directory", error.to_string())
 }
 
-fn encode(value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(value).map_err(|e| invalid("structure", e.to_string()))
+fn encode(field: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(value).map_err(|_| invalid(field, "无法编码 JSON"))
+}
+
+// 预验只冻结清单，不冻结文件。限读到声明长度再多一个字节，只解码本次核验的缓冲区。
+fn payload(directory: &Path, spec: &FileSpec) -> Result<Vec<u8>, Error> {
+    let error = |field: &str, reason: &str| Error::new("invalid_package", field, &spec.path, reason);
+    let mut path = directory.to_owned();
+    let mut parts = spec.path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if parts.peek().is_some() && !metadata(&path, &spec.path)?.is_dir() {
+            return Err(error("path", "路径中存在链接或非目录项"));
+        }
+    }
+    let file = open_file(&path, &spec.path)?;
+    let limit = spec
+        .length
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| error("length", "文件长度超出可读取范围"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(limit)
+        .map_err(|_| error("length", "无法分配文件缓冲区"))?;
+    file.take(limit as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| error("path", &e.to_string()))?;
+    if bytes.len() as u64 != spec.length {
+        return Err(error("length", "文件长度与清单不符"));
+    }
+    // checked_manifest 已检查摘要是 64 位十六进制，大小写均可。
+    for (i, &byte) in Sha256::digest(&bytes).iter().enumerate() {
+        if u8::from_str_radix(&spec.sha256[2 * i..2 * i + 2], 16) != Ok(byte) {
+            return Err(error("sha256", "文件摘要与清单不符"));
+        }
+    }
+    Ok(bytes)
+}
+
+fn structure(directory: &Path, file: &FileSpec) -> Result<Config, Error> {
+    let bytes = payload(directory, file)?;
+    let mut input = serde_json::Deserializer::from_slice(&bytes);
+    let Object(config) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
+        let mut error = parse_error(e);
+        if error.field == MANIFEST {
+            error.field = "structure".into();
+        }
+        error.origin = file.path.clone();
+        error
+    })?;
+    input.end().map_err(|_| {
+        Error::new(
+            "invalid_package",
+            "structure",
+            &file.path,
+            "模型结构末尾存在多余内容",
+        )
+    })?;
+    Ok(config)
+}
+
+fn load_model(
+    directory: &Path,
+    file: &FileSpec,
+    field: &str,
+    config: Config,
+) -> Result<DLinear, Error> {
+    let bytes = payload(directory, file)?;
+    DLinear::decode(config, &bytes).map_err(|_| {
+        Error::new(
+            "invalid_package",
+            field,
+            &file.path,
+            "权重格式、参数名称、维度或数值无效",
+        )
+    })
 }
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
@@ -97,10 +178,10 @@ impl DLinear {
             .ok_or_else(|| invalid("directory", "缺少父目录"))?;
         let temporary = tempfile::tempdir_in(parent).map_err(io)?;
         let dir = temporary.path();
-        let structure = write(dir, "structure.json", &encode(self.config())?)?;
+        let structure = write(dir, "structure.json", &encode("structure", self.config())?)?;
         let bytes = self
             .encode()
-            .map_err(|e| invalid("weights", e.to_string()))?;
+            .map_err(|_| invalid("weights", "无法编码模型权重"))?;
         let weights = write(dir, "weights.safetensors", &bytes)?;
         let mut manifest = json!({
             "schema_version":1, "package_id":identity(directory)?, "kind":"inference",
@@ -117,14 +198,14 @@ impl DLinear {
             let best = training
                 .best
                 .encode()
-                .map_err(|e| invalid("best", e.to_string()))?;
+                .map_err(|_| invalid("best", "无法编码最佳模型权重"))?;
             let file = write(dir, "best.safetensors", &best)?;
             manifest["partitions"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"name":"best", "file":file}));
             let velocity = safetensors::serialize(training.velocity, None)
-                .map_err(|e| invalid("optimizer", e.to_string()))?;
+                .map_err(|_| invalid("optimizer", "无法编码优化器动量"))?;
             let mut files = json!({"optimizer":write(dir, "optimizer.safetensors", &velocity)?});
             for name in [
                 "scheduler",
@@ -140,11 +221,11 @@ impl DLinear {
                     .state
                     .get(name)
                     .ok_or_else(|| invalid(name, "缺少训练状态"))?;
-                files[name] = write(dir, &format!("{name}.json"), &encode(value)?)?;
+                files[name] = write(dir, &format!("{name}.json"), &encode(name, value)?)?;
             }
             manifest["training_state"] = files;
         }
-        write(dir, MANIFEST, &encode(&manifest)?)?;
+        write(dir, MANIFEST, &encode(MANIFEST, &manifest)?)?;
         check_package(dir, &expected(self.config(), kind, &partitions))?;
         fs::rename(dir, directory).map_err(io)
     }
@@ -168,17 +249,29 @@ impl DLinear {
             ),
             config,
         )?;
-        let best = fs::read(directory.join(&manifest.partitions[1].0.file.0.path)).map_err(io)?;
-        let best =
-            Self::decode(config.clone(), &best).map_err(|e| invalid("best", e.to_string()))?;
+        let best = load_model(
+            directory,
+            &manifest.partitions[1].0.file.0,
+            "best",
+            config.clone(),
+        )?;
         let files = manifest
             .training_state
             .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
-        let bytes = fs::read(directory.join(files.optimizer.0.path)).map_err(io)?;
-        let velocity = candle_core::safetensors::load_buffer(&bytes, &candle_core::Device::Cpu)
-            .map_err(|e| invalid("optimizer", e.to_string()))?
-            .into_iter()
-            .collect();
+        let velocity = candle_core::safetensors::load_buffer(
+            &payload(directory, &files.optimizer.0)?,
+            &candle_core::Device::Cpu,
+        )
+        .map_err(|_| {
+            Error::new(
+                "invalid_package",
+                "optimizer",
+                &files.optimizer.0.path,
+                "优化器动量格式无效",
+            )
+        })?
+        .into_iter()
+        .collect();
         let mut state = json!({});
         for (name, Object(file)) in [
             ("scheduler", files.scheduler),
@@ -190,8 +283,14 @@ impl DLinear {
             ("snapshot", files.snapshot),
             ("config", files.config),
         ] {
-            state[name] = serde_json::from_slice(&fs::read(directory.join(file.path)).map_err(io)?)
-                .map_err(|_| invalid(name, "训练状态不是有效的 JSON"))?;
+            state[name] = serde_json::from_slice(&payload(directory, &file)?).map_err(|_| {
+                Error::new(
+                    "invalid_package",
+                    name,
+                    &file.path,
+                    "训练状态不是有效的 JSON",
+                )
+            })?;
         }
         Ok(TrainingPackage {
             model,
@@ -206,24 +305,27 @@ impl DLinear {
         wanted: &Expected<'_>,
         config: &Config,
     ) -> Result<(Self, Manifest), Error> {
-        check_package(directory, wanted)?;
-        let Object(manifest): Object<Manifest> =
-            serde_json::from_slice(&fs::read(directory.join(MANIFEST)).map_err(io)?)
-                .map_err(|e| invalid(MANIFEST, e.to_string()))?;
+        let manifest = checked_manifest(directory, wanted)?;
+        #[cfg(test)]
+        tests::replace_after_check(directory);
         if manifest.package_id != identity(directory)? {
             return Err(invalid("package_id", "包目录与发布标识不符"));
         }
-        let structure: Config = serde_json::from_slice(
-            &fs::read(directory.join(&manifest.structure.0.path)).map_err(io)?,
-        )
-        .map_err(|e| invalid("structure", e.to_string()))?;
+        let structure = structure(directory, &manifest.structure.0)?;
         if structure != *config {
-            return Err(invalid("structure", "模型结构与配置不一致"));
+            return Err(Error::new(
+                "invalid_package",
+                "structure",
+                manifest.structure.0.path,
+                "模型结构与配置不一致",
+            ));
         }
-        let weights =
-            fs::read(directory.join(&manifest.partitions[0].0.file.0.path)).map_err(io)?;
-        let model =
-            Self::decode(structure, &weights).map_err(|e| invalid("weights", e.to_string()))?;
+        let model = load_model(
+            directory,
+            &manifest.partitions[0].0.file.0,
+            "weights",
+            structure,
+        )?;
         Ok((model, manifest))
     }
 }
