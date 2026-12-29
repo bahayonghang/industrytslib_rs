@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+dlinear = ["dep:candle-core"]
+
 [dependencies]
+candle-core = { workspace = true, optional = true }
 its-core.workspace = true
 serde.workspace = true
 

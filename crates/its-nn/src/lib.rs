@@ -1,5 +1,8 @@
 //! 单样本 CPU f32 选择性扫描参考算子，不包含外层卷积、门控和预测模型。
 
+#[cfg(feature = "dlinear")]
+pub mod decomposition;
+
 use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Deserialize, Serialize};
 

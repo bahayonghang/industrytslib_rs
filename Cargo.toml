@@ -13,6 +13,13 @@ its-core = { path = "crates/its-core", default-features = false }
 its-data = { path = "crates/its-data", default-features = false }
 its-preprocess = { path = "crates/its-preprocess", default-features = false }
 its-models = { path = "crates/its-models", default-features = false }
+its-nn = { path = "crates/its-nn", default-features = false }
+candle-core = { version = "=0.11.1", default-features = false }
+candle-nn = { version = "=0.11.1", default-features = false }
+safetensors = { version = "=0.8.0", default-features = false, features = ["std"] }
+tempfile = { version = "=3.27.0", default-features = false }
+rand = { version = "=0.9.5", default-features = false }
+rand_chacha = { version = "=0.9.0", default-features = false }
 its-runtime = { path = "crates/its-runtime", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
