@@ -4,6 +4,9 @@ use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
+mod context;
+pub use context::{MemoryPermit, RunContext};
+
 #[derive(Debug, Serialize)]
 pub struct Error {
     pub code: &'static str,
