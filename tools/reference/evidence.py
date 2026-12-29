@@ -66,13 +66,14 @@ def difference(reference, actual, path, rule, peak, order=None):
     """精确项不接受类型转换；数值项保留首个偏离坐标和本字段的最大绝对误差。"""
     if type(reference) is not type(actual):
         return path
+    missing = None
     if isinstance(reference, dict):
         if reference.keys() != actual.keys():
-            return path
-        pairs = ((v, actual[k], f'{path}.{k}') for k, v in reference.items())
+            missing = f'{path}.{min(reference.keys() ^ actual.keys())}'
+        pairs = ((v, actual[k], f'{path}.{k}') for k, v in reference.items() if k in actual)
     elif isinstance(reference, list):
         if len(reference) != len(actual):
-            return path
+            missing = f'{path}[{min(len(reference), len(actual))}]'
         pairs = ((x, y, f'{path}[{i}]') for i, (x, y) in enumerate(zip(reference, actual)))
     elif type(reference) is float:
         if not math.isfinite(reference) or not math.isfinite(actual):
@@ -90,6 +91,8 @@ def difference(reference, actual, path, rule, peak, order=None):
         issue = difference(left, right, child, rule, peak, order)
         if issue and (not first or order and order(issue) < order(first)):
             first = issue
+    if missing and (not first or order and order(missing) < order(first)):
+        return missing
     return first
 
 
@@ -104,10 +107,10 @@ def _instant(value):
 
 
 def _approved_at(book):
+    from rules import APPROVAL, VERSION
     approval = book.get('approval')
-    if (not isinstance(approval, dict)
-            or not isinstance(approval.get('reviewer'), str) or not approval['reviewer'].strip()
-            or approval.get('sha256') != digest({k: v for k, v in book.items() if k != 'approval'})):
+    if (book.get('version') != VERSION or approval != APPROVAL
+            or APPROVAL['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
         return None
     frozen, approved = map(_instant, (book.get('frozen_at'), approval.get('date')))
     return approved if frozen and approved and frozen <= approved <= datetime.now(UTC) else None

@@ -147,12 +147,9 @@ class ReleasedPackageTests(unittest.TestCase):
         actual = outputs['chunk_diagnostic']['gradients']
         scope = dict(id='time_series:forecasting:MambaSimple', task='forecasting', output='gradient',
                      precision='float32', device='cpu', unit='tensor')
-        # 仅在内存构造带历史时刻的单测表，不改动或批准候选表。
-        fixture = {'version': 'test', 'frozen_at': '2024-01-01T00:00:00Z',
-                   'rules': [dict(scope, resolution=1e-5, near_zero=1e-4, atol=1e-6, rtol=5e-5)]}
-        fixture['approval'] = {'reviewer': 'test', 'date': '2024-01-02T00:00:00Z', 'sha256': digest(fixture)}
+        book = load(root / 'rules/4.0.1-p1-candidate-1.json')
         self.assertNotEqual(expected, actual)
-        self.assertEqual(compare(fixture, scope, expected, actual, generated_at='2024-01-03T00:00:00Z'), 'passed')
+        self.assertEqual(compare(book, scope, expected, actual, generated_at='2026-12-29T10:14:16Z'), 'passed')
 
     def test_approved_scope_requires_a_later_measurement_and_matching_content(self):
         root = ROOT / 'evidence'

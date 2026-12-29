@@ -38,12 +38,12 @@ def _windows_peak(process):
     return values.peak
 
 
-def run(command, payload):
+def run(command, payload, *, scratch=None):
     # 直接启动二进制，不经 cargo、shell 或中间启动器，否则峰值会记到另一个进程。
     env = {'PATH': '', 'RAYON_NUM_THREADS': '1'}
     if sys.platform == 'win32':
         env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
-    with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as result:
+    with tempfile.TemporaryFile(dir=scratch) as source, tempfile.TemporaryFile(dir=scratch) as result:
         source.write(payload)
         source.seek(0)
         started = perf_counter_ns()
@@ -97,11 +97,11 @@ def checksum(data):
     return result['checksum']
 
 
-def measure(executable, payload, *args):
+def measure(executable, payload, *args, scratch=None):
     times, peaks = [], []
     output = None
     for _ in range(3):
-        data, elapsed, peak = run([executable, *args], payload)
+        data, elapsed, peak = run([executable, *args], payload, scratch=scratch)
         if output is not None and data != output:
             raise ValueError('固定请求的独立进程结果不一致')
         output = data

@@ -56,6 +56,46 @@ class NativeComparisonTest(unittest.TestCase):
                 self.assertEqual(status, 'failed')
                 self.assertEqual(error['first_difference'], expected)
 
+    def test_scan_checks_the_common_prefix_before_the_first_missing_or_extra_step(self):
+        for change, expected in [('truncated', 'whole.states[0][6]'), ('extra', 'whole.states[0][7]'),
+                                 ('both', 'whole.states[0][0][0][0]')]:
+            def alter(out):
+                states = out['whole']['states'][0]
+                if change == 'extra':
+                    states.append(states[-1])
+                else:
+                    states.pop()
+                if change == 'both':
+                    states[0][0][0] += 1.
+                out['whole']['final_state'][0][0][0] += 1.
+
+            with self.subTest(change=change):
+                status, report = self.assess('time_series:forecasting:MambaSimple', 'selective_scan', alter)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(report['first_difference'], expected)
+
+    def test_resealed_thresholds_or_substituted_signatures_cannot_approve_a_run(self):
+        from native import validate_index
+        root = ROOT / 'evidence'
+        name = 'time_series:forecasting:MambaSimple'
+        case = self.ref[name]['selective_scan']
+        for change in ['atol', 'reviewer', 'date', 'version']:
+            book = copy.deepcopy(self.book)
+            if change == 'atol':
+                next(r for r in book['rules'] if r['id'] == name)['atol'] = 1.
+            elif change == 'version':
+                book['version'] = 'replacement'
+            else:
+                book['approval'][change] = 'other' if change == 'reviewer' else '2026-12-29T10:00:00Z'
+            book['approval']['sha256'] = digest({k: v for k, v in book.items() if k != 'approval'})
+            rows = load(root / 'issues/14.json')['records']
+            rows[0]['approval'] = book['approval']
+            with self.subTest(change=change):
+                status, _ = evaluate(book, name, 'selective_scan', 'synthetic', case, case['outputs'], self.stamp)
+                self.assertEqual(status, 'difference_only')
+                with self.assertRaises(ValueError):
+                    validate_index(root, 14, rows, book)
+
     def test_source_and_lock_are_checked_against_the_recorded_commit(self):
         from native import validate_index
         root = ROOT / 'evidence'
@@ -94,6 +134,20 @@ class NativeComparisonTest(unittest.TestCase):
         validate_index(sources, 14, [receipt, failed], self.book)
         with self.assertRaises(ValueError):
             validate_index(sources, 14, [receipt, dict(failed, status='passed')], self.book)
+
+    def test_measurement_uses_the_private_directory_even_with_an_unusable_system_temp(self):
+        from measure import run
+        with tempfile.TemporaryDirectory() as private:
+            previous = tempfile.tempdir
+            try:
+                tempfile.tempdir = str(Path(private) / 'nonexistent')
+                result, _, _ = run([sys.executable, '-B', '-S', '-c',
+                                    'import sys;sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])'],
+                                   b'1234', scratch=private)
+            finally:
+                tempfile.tempdir = previous
+            self.assertEqual(result, b'4321')
+            self.assertEqual(list(Path(private).iterdir()), [])
 
     def test_unavailable_scan_keeps_input_and_error_without_a_passing_result(self):
         from replay import run_case

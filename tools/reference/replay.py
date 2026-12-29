@@ -18,10 +18,10 @@ def current_time():
     return datetime.now(UTC).isoformat()
 
 
-def run_case(program, request, case, build, number, branch):
+def run_case(program, request, case, build, number, branch, *, scratch=None):
     stage = 'execution'
     try:
-        data, cost = measure(program, request)
+        data, cost = measure(program, request, scratch=scratch)
         stage = 'outputs'
         outputs = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
         if not isinstance(outputs, dict) or not outputs:
@@ -32,7 +32,7 @@ def run_case(program, request, case, build, number, branch):
             cost['lengths'] = {}
             for length in (7, 128, 1024, 4096):
                 stage = f'lengths.{length}'
-                data, sample = measure(program, request, '--length', str(length))
+                data, sample = measure(program, request, '--length', str(length), scratch=scratch)
                 sample.update(statistics(sample['wall_ns'], length, 'steps'), checksum=checksum(data))
                 cost['lengths'][str(length)] = sample
         return outputs, dict(build, **cost), None
@@ -61,7 +61,8 @@ def collect(root, binary, public, private, number, book, build):
         request = encode(dict(id=name, branch=branch, inputs=case['inputs'])).encode()
         if not preapproved(book, current_time()):
             raise ValueError('生成结果前必须有有效预批')
-        outputs, performance, failure = run_case(program, request, case, hardware, number, branch)
+        outputs, performance, failure = run_case(program, request, case, hardware, number, branch,
+                                                 scratch=private if controlled else None)
         stamp = current_time()
         metadata = dict(client='rust-sdk', batch=private_name.removesuffix('.json'), comparison_at=stamp,
                         platform=HOST, input_sha256=source['input_sha256'], performance=performance)
