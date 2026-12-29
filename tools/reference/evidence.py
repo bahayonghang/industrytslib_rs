@@ -208,7 +208,13 @@ def _case(link, record, public, controlled, packs):
     items, checksum = packs[link]
     if link == record['reference'] and record['reference_sha256'] != checksum:
         raise ValueError(f'参考包摘要不符：{link}')
-    case = items.get(record['id'] or record['scenario'], {}).get(record['branch'])
+    branch = record['branch']
+    if link == record['reference'] and link == 'references/synthetic.json':
+        from ridge_import import IMPORT, RIDGE
+        # 导入与重训共用同一套冻结输入和真值，实际输出必须来自各自分支。
+        if record['id'] == RIDGE and branch == IMPORT:
+            branch = 'rank_deficient'
+    case = items.get(record['id'] or record['scenario'], {}).get(branch)
     if not case or not case.get('outputs'):
         raise ValueError(f'失效分支：{link}')
     return case

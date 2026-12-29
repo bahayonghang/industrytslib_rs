@@ -11,6 +11,7 @@ from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inve
                       load, preapproved, resolve_output, save, verify, verify_freeze)
 from measure import HOST, checksum, describe, measure, statistics
 from native import TICKETS, evaluate, expected_records, workload
+from ridge_import import IMPORT, PACKAGE
 from rules import VERSION
 
 
@@ -18,10 +19,10 @@ def current_time():
     return datetime.now(UTC).isoformat()
 
 
-def run_case(program, request, case, build, number, branch, *, scratch=None):
+def run_case(program, request, case, build, number, branch, *, scratch=None, args=()):
     stage = 'execution'
     try:
-        data, cost = measure(program, request, scratch=scratch)
+        data, cost = measure(program, request, *args, scratch=scratch)
         stage = 'outputs'
         outputs = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
         if not isinstance(outputs, dict) or not outputs:
@@ -58,11 +59,13 @@ def collect(root, binary, public, private, number, book, build):
         case = _case(source['reference'], source, root, private, sources)
         if digest(case['inputs']) != source['input_sha256']:
             raise ValueError(f'输入摘要不同：{name}/{branch}')
-        request = encode(dict(id=name, branch=branch, inputs=case['inputs'])).encode()
+        args = ('--package', root / 'references' / PACKAGE) if branch == IMPORT else ()
+        request = encode(dict(id=name, branch='rank_deficient' if branch == IMPORT else branch,
+                              inputs=case['inputs'])).encode()
         if not preapproved(book, current_time()):
             raise ValueError('生成结果前必须有有效预批')
         outputs, performance, failure = run_case(program, request, case, hardware, number, branch,
-                                                 scratch=private if controlled else None)
+                                                 scratch=private if controlled else None, args=args)
         stamp = current_time()
         metadata = dict(client='rust-sdk', batch=private_name.removesuffix('.json'), comparison_at=stamp,
                         platform=HOST, input_sha256=source['input_sha256'], performance=performance)
@@ -80,7 +83,7 @@ def collect(root, binary, public, private, number, book, build):
                f'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue {number}')
         if controlled:
             cmd += ' --controlled "$PRIVATE"'
-        records.append({**source, **metadata, 'capability': TICKETS[number].capability,
+        records.append({**source, **metadata,
                         'implementation_version': build['version'], 'features': build['features'],
                         'approval': book['approval'], 'command': cmd, 'status': status, 'error': errors,
                         'reason': reason, 'result': link, 'result_sha256': output_sha})

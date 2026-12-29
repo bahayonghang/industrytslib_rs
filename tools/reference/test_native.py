@@ -23,6 +23,38 @@ class NativeComparisonTest(unittest.TestCase):
         change(output)
         return evaluate(self.book, name, branch, 'synthetic', ref, output, self.stamp)
 
+    def test_dlinear_validates_reloaded_weights_and_gradient_under_f32_rules(self):
+        name = 'time_series:forecasting:DLinear'
+        for branch in ('individual_7', 'shared_8'):
+            def change(out):
+                out['input_gradient'][0][0][1] += 1e-7
+                out['reloaded_prediction'][0][1][1] += 1.
+            with self.subTest(branch=branch):
+                status, error = self.assess(name, branch, change)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(error['first_difference'], 'reloaded_prediction[0][1][1]')
+                self.assertGreater(error['max_abs']['input_gradient'], 0.)
+
+    def test_ridge_import_cannot_be_counted_as_retraining_or_supply_a_joblib_hash(self):
+        from evidence import _case
+        from native import expected_records
+        name = 'MLTrainer:regressor:Ridge'
+        root = ROOT / 'evidence'
+        cases = expected_records(root, 10)
+        self.assertEqual({(branch, scene) for _, branch, scene in cases},
+                         {('rank_deficient', 'synthetic'), ('rank_deficient', 'yangquan'),
+                          ('joblib_import', 'synthetic')})
+        row = cases[name, 'joblib_import', 'synthetic']
+        case = _case(row['reference'], row, root, None, {})
+        self.assertEqual(case['outputs']['prediction'], self.ref[name]['rank_deficient']['outputs']['prediction'])
+        actual = copy.deepcopy(case['outputs'])
+        del actual['joblib_sha256']
+        actual['coefficients'][0][2] += 1.
+        status, error = evaluate(self.book, name, row['branch'], 'synthetic', case, actual, self.stamp)
+        self.assertEqual((status, error['first_difference']), ('failed', 'coefficients[0][2]'))
+        status, error = evaluate(self.book, name, row['branch'], 'synthetic', case, case['outputs'], self.stamp)
+        self.assertEqual((status, error['first_difference']), ('failed', 'joblib_sha256'))
+
     def test_scan_reports_the_first_deviating_state_without_losing_chunk_identity(self):
         name = 'time_series:forecasting:MambaSimple'
         def change(out):
