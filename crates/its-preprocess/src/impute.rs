@@ -65,6 +65,48 @@ pub(crate) fn offset(time: i64, origin: i64) -> Result<f64, Error> {
     Ok(value)
 }
 
+// TwoDiff：两个可表示坐标相减也可能丢失低位，保留舍入余量参与加权。
+fn difference(x: f64, y: f64) -> (f64, f64) {
+    let high = x - y;
+    let part = x - high;
+    let low = (x - (high + part)) + (part - y);
+    (high, low)
+}
+
+// 线性插补和 de Boor 递推共用两端的直接距离，不从已舍入的比例反推另一端。
+pub(crate) fn blend(left: f64, right: f64, x: f64, a: f64, b: f64) -> f64 {
+    if a == b || x == left {
+        return a;
+    }
+    if x == right {
+        return b;
+    }
+    let span = right - left;
+    if x > left && x < right && a.is_sign_negative() == b.is_sign_negative() {
+        // 同号内插从较近的端点起算，不形成两个接近浮点上限的乘积之和。
+        return if x - left <= right - x {
+            (b - a).mul_add((x - left) / span, a)
+        } else {
+            (a - b).mul_add((right - x) / span, b)
+        };
+    }
+    // 整数时间轴的最大跨度小于 2^64。仅在乘积可能溢出时等比缩放。
+    const LIMIT: f64 = (1_u128 << 66) as f64;
+    let scale = if a.abs().max(b.abs()) > f64::MAX / LIMIT {
+        1. / LIMIT
+    } else {
+        1.
+    };
+    let (from_left, left_tail) = difference(x, left);
+    let (from_right, right_tail) = difference(right, x);
+    // 异号内插或区间外推可能发生抵消。先补回乘积和距离的低位，最后才归一化。
+    let a = a * scale;
+    let b = b * scale;
+    let product = from_left * b;
+    let sum = from_right.mul_add(a, product) + from_left.mul_add(b, -product);
+    (sum + right_tail.mul_add(a, left_tail * b)) / (span * scale)
+}
+
 pub(crate) fn linear(
     ctx: &RunContext,
     values: &mut [Option<f64>],
@@ -116,11 +158,7 @@ pub(crate) fn linear(
                         Some(t) => offset(t[j], t[start - 1]),
                         None => Ok((j + 1 - start) as f64),
                     };
-                    Some(crate::rolling::interpolate(
-                        a,
-                        b,
-                        distance(i)? / distance(end)?,
-                    ))
+                    Some(blend(0., distance(end)?, distance(i)?, a, b))
                 }
                 (Some(_), _, _, _) => edge,
                 _ => None,

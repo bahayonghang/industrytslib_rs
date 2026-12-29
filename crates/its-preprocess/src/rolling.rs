@@ -32,7 +32,7 @@ impl Interpolation {
 }
 
 /// 异号端点的差可能超出浮点范围，改为分别缩放后相加。
-pub(crate) fn interpolate(lo: f64, hi: f64, fraction: f64) -> f64 {
+fn interpolate(lo: f64, hi: f64, fraction: f64) -> f64 {
     if lo.is_sign_negative() != hi.is_sign_negative() {
         lo * (1. - fraction) + hi * fraction
     } else if fraction < 0.5 {

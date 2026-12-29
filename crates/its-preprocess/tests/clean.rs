@@ -603,6 +603,95 @@ fn linear_distinguishes_elapsed_time_from_row_and_keeps_boundary_kind() {
     assert!(out.values()[3].unwrap().is_nan());
 }
 
+fn time_interpolators() -> [CleanStep; 2] {
+    [
+        CleanStep::Linear {
+            missing_threshold: 1.,
+            consider_trend: true,
+            limit_direction: its_preprocess::Direction::Both,
+            limit: None,
+        },
+        CleanStep::ImputeSpline {
+            missing_threshold: 1.,
+            consider_trend: true,
+            degree: 1,
+            smoothing_factor: Some(0.),
+        },
+    ]
+}
+
+#[test]
+fn long_gap_keeps_neighboring_ticks_distinct_across_zero() {
+    let a = 3_i64 << 51;
+    let times = [0, a + 1, a + 2, 2 * a];
+    for step in time_interpolators() {
+        let plan = CleanPlan::new(Mode::Offline, vec![step]).unwrap();
+        let values = vec![Some(-(a as f64)), None, None, Some(a as f64)];
+        let out = plan.run(&context(), Some(&times), values).unwrap();
+        assert_eq!(out.filled(), [false, true, true, false]);
+        assert_eq!(&out.values()[1..3], &[Some(1.), Some(2.)]);
+    }
+}
+
+#[test]
+fn long_gap_preserves_the_remainder_of_the_opposite_distance() {
+    // 跨度、查询坐标都能精确表示，但跨度减 1 不能。直线 y = (span + 1)x - span。
+    let span = 1_i64 << 54;
+    let s = span as f64;
+    for step in time_interpolators() {
+        let plan = CleanPlan::new(Mode::Offline, vec![step]).unwrap();
+        let out = plan
+            .run(
+                &context(),
+                Some(&[0, 1, span]),
+                vec![Some(-s), None, Some(s * s)],
+            )
+            .unwrap();
+        assert_eq!(out.values()[1], Some(1.));
+    }
+}
+
+#[test]
+fn long_gap_weights_preserve_a_single_tick_at_either_end() {
+    let span = 3_i64 << 51;
+    let height = span as f64;
+    let [linear, spline] = time_interpolators();
+    let ctx = context();
+    let fill = |step, t, left, right| {
+        let out = CleanPlan::new(Mode::Offline, vec![step])
+            .unwrap()
+            .run(
+                &ctx,
+                Some(&[0, t, span]),
+                vec![Some(left), None, Some(right)],
+            )
+            .unwrap();
+        assert_eq!(out.filled(), [false, true, false]);
+        out.values()[1].unwrap()
+    };
+    for (t, left, right) in [(span - 1, height, 0.), (1, 0., height)] {
+        assert_eq!(
+            [
+                fill(linear.clone(), t, left, right),
+                fill(spline.clone(), t, left, right)
+            ],
+            [1., 1.]
+        );
+    }
+    for step in [linear, spline.clone()] {
+        assert_eq!(fill(step, span / 2, -f64::MAX, f64::MAX), 0.);
+    }
+    let extrapolated = CleanPlan::new(Mode::Offline, vec![spline])
+        .unwrap()
+        .run(
+            &ctx,
+            Some(&[0, span, span + 1]),
+            vec![Some(height), Some(0.), None],
+        )
+        .unwrap();
+    assert_eq!(extrapolated.values()[2], Some(-1.));
+}
+
 #[test]
 fn time_interpolation_does_not_merge_distinct_integer_ticks() {
     let spline = CleanStep::ImputeSpline {

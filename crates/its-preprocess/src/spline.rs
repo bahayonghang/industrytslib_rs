@@ -94,8 +94,8 @@ impl Curve {
         for r in 1..=degree {
             for j in (r..=degree).rev() {
                 let i = start + j;
-                let a = (x - t[i]) / (t[i + degree + 1 - r] - t[i]);
-                work[j] = (1. - a) * work[j - 1] + a * work[j];
+                work[j] =
+                    crate::impute::blend(t[i], t[i + degree + 1 - r], x, work[j - 1], work[j]);
             }
         }
         if !work[degree].is_finite() {
