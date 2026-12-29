@@ -556,6 +556,32 @@ fn adjacent_floats_from_separate_writes_conflict_above_one() {
 }
 
 #[test]
+fn sql_compares_decoded_labels_and_parses_escaped_keys_and_time() {
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let ctx = RunContext::new(2048, None);
+    let row = r#"{"entity":"\u006biln","segment":"r\u0075n","signal":"\u0076alue","unit":"k\u0067","sample_id":"\u0031","revision_id":"\u0030","time":"2025-01-01T00:00:00\u005a","available_at":1735689600000,"quality":true,"value":10,"source_row":1}"#;
+    let decode = |text: &str| Protocol::Sql.decode("plant", &req, 1, text.as_bytes(), &ctx);
+    let snap = decode(row).unwrap();
+    let point = &snap.rows()[0];
+    assert_eq!(
+        (point.sample_id, point.revision_id, point.sample_at),
+        (1, 0, START)
+    );
+    assert_eq!(point.reading(0), Reading::Valid(10.));
+    drop(snap);
+    for mismatch in [r"\u006ailn", r"\u00zziln"] {
+        assert_eq!(
+            decode(&row.replace(r"\u006biln", mismatch))
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+    }
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
 fn sql_jsonl_requires_every_record_even_if_cut_after_a_line() {
     let ctx = RunContext::new(1 << 20, None);
     let signals = [Signal::new("value", "kg")];

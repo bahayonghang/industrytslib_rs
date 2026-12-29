@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDateTime};
 use its_core::{Error, Object, RunContext};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 mod client;
 pub use client::{Deployment, History, Influx};
@@ -16,14 +17,20 @@ pub enum Protocol {
 
 #[derive(Deserialize)]
 struct Point<'a> {
-    entity: &'a str,
-    segment: &'a str,
-    signal: &'a str,
-    unit: &'a str,
-    sample_id: &'a str,
-    revision_id: &'a str,
-    #[serde(alias = "_time")]
-    time: &'a str,
+    #[serde(borrow)]
+    entity: Cow<'a, str>,
+    #[serde(borrow)]
+    segment: Cow<'a, str>,
+    #[serde(borrow)]
+    signal: Cow<'a, str>,
+    #[serde(borrow)]
+    unit: Cow<'a, str>,
+    #[serde(borrow)]
+    sample_id: Cow<'a, str>,
+    #[serde(borrow)]
+    revision_id: Cow<'a, str>,
+    #[serde(borrow, alias = "_time")]
+    time: Cow<'a, str>,
     available_at: i64,
     revised_at: Option<i64>,
     quality: bool,
@@ -120,11 +127,11 @@ impl Export<'_> {
             return Err(invalid(self.id));
         }
         // Core 的无时区 Arrow 时间列以 UTC 表示，不能套用调用方的展示偏移。
-        let time = DateTime::parse_from_rfc3339(point.time)
+        let time = DateTime::parse_from_rfc3339(&point.time)
             .map(|t| t.to_utc())
             .or_else(|err| match protocol {
                 Protocol::Flux => Err(err),
-                Protocol::Sql => NaiveDateTime::parse_from_str(point.time, "%Y-%m-%dT%H:%M:%S%.f")
+                Protocol::Sql => NaiveDateTime::parse_from_str(&point.time, "%Y-%m-%dT%H:%M:%S%.f")
                     .map(|t| t.and_utc()),
             })
             .map_err(|_| invalid(self.id))?;
@@ -221,7 +228,10 @@ impl Export<'_> {
             if line.is_empty() {
                 continue;
             }
-            let scratch = ctx.reserve(sql_workspace(line))?;
+            // 无转义时直接借用响应页。解码后的各字段合计不会长于原始行，
+            // 但它们会和解析器的暂存同时存活，直到标签比对和时间解析完成。
+            let owned = if line.contains(&b'\\') { line.len() } else { 0 };
+            let _scratch = ctx.reserve(sql_workspace(line).saturating_add(owned))?;
             let Object(point) = serde_json::from_slice::<Object<Point<'_>>>(line).map_err(|e| {
                 if e.is_eof() {
                     truncated(self.id)
@@ -229,7 +239,6 @@ impl Export<'_> {
                     invalid(self.id)
                 }
             })?;
-            drop(scratch);
             self.push(Protocol::Sql, point)?;
         }
         Ok(())
