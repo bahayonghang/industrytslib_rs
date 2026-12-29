@@ -1,0 +1,115 @@
+# Python 接口设计
+
+[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。以下是目标调用方式，仓库尚未提供可安装的包。
+
+## 按配置运行和加载模型
+
+```python
+from pathlib import Path
+import industrytslib_rs as its
+
+project = Path("ridge.toml")
+result = its.run(project, overrides=its.Overrides(device="cpu"))
+if isinstance(result, its.TrainResult):
+    print(result.run_id, result.metrics)
+    model = its.load_model(result.package_path, device="cpu")
+    print(model.model_id, model.version, model.capabilities)
+```
+
+示例中的 `ridge.toml` 由调用方提供，声明训练任务、数据、时间划分、特征、模型和输出位置。`run(config, *, overrides=None) -> RunResult` 接收 `str | PathLike[str] | Config`，字符串只表示文件路径。`Config.load(path, *, overrides=None)` 和 `run` 共用 Rust 解析器，按默认值、带 `schema_version` 的 TOML、显式 `Overrides` 的顺序合并。未传的字段不覆盖，改训练轮数不连带修改调度器。未知字段、类型错误、冲突及缺失能力在执行前报错。每次运行冻结生效配置、参数来源、实现和模型版本，记录时剔除凭据。
+
+`RunResult` 是按任务区分的结果联合，每种结果都带 `run_id` 和任务类型。`TrainResult` 返回指标和完整写入的候选模型包路径，不自动切换正式版本。`PredictResult` 返回带样本标识的预测批次，求解和决策分开返回。`load_model(path, *, device) -> Model` 只读完整推理包，核对格式、摘要、特征顺序、频率、预处理参数和权重。加载时解析一次版本，后续切换发布指针不改变已有句柄。旧配置和权重须显式转换，不在加载时执行旧项目代码。
+
+## 分开使用数据集、训练器和模型
+
+```python
+cfg = its.Config.load("dlinear.toml")
+data = its.Dataset.open(cfg)
+trainer = its.Trainer.from_config(cfg)
+model = its.Model.from_config(cfg)
+fit = trainer.fit(model, train=data.train, validation=data.validation)
+for batch in data.test.batches(batch_size=64):
+    prediction = fit.model.predict(batch.inputs)
+    print(prediction.sample_ids, prediction.values.shape)
+```
+
+- `Dataset.open` 按配置读取。已有数据可用 `Dataset.from_arrow(table, config=cfg)`、`from_polars(frame, config=cfg)` 或 `from_numpy(values, schema=..., config=cfg)`。数组须显式给出列名、时间和有效性信息。各入口执行相同的[时间划分和可见性检查](数据与性能.md)，`batch.inputs` 不含未来标签。
+- `Model.from_config` 创建待训练实例。`Trainer.fit` 只在训练集拟合预处理参数，验证集择优，返回 `FitResult`，含冻结的 `model`、指标和训练记录。推理句柄按包内规则处理输入一次，检查字段、形状、精度及能力。示例中 DLinear 的预测值按 `[批量, 预测步, 目标列]` 排列，不压缩长度为一的轴。测试集仅用于最终评估。
+- 用 `fit(..., warm_start=package)` 以指定权重重新开始训练，用 `trainer.resume(checkpoint, data=...)` 恢复完整训练状态。缺少精确续训所需状态时拒绝恢复，不能改作热启动。包与检查点的区别见[模型与实验](模型与实验.md)。
+
+## 独立求解和批量评价
+
+以下问题有两个连续变量、两个最小化目标和一个不等式约束。示例预算是调用参数，不是性能标准。
+
+```python
+import numpy as np
+from industrytslib_rs import opt
+
+spec = opt.ProblemSpec(
+    variables=[opt.Real(-2.0, 2.0), opt.Real(-2.0, 2.0)],
+    directions=["min", "min"], n_ineq=1, n_eq=0,
+)
+
+def evaluate_batch(batch: opt.CandidateBatch) -> opt.EvaluationBatch:
+    x = batch.x
+    f = np.column_stack(((x ** 2).sum(axis=1), ((x - 1) ** 2).sum(axis=1)))
+    g = x.sum(axis=1, keepdims=True) - 1.0
+    return opt.EvaluationBatch(ids=batch.ids, F=f, G=g)
+
+problem = opt.Problem(spec, evaluate_batch=evaluate_batch)
+solver = opt.NSGA2(population_size=32)
+result = solver.solve(problem, budget=320, seed=7)
+print(result.termination, result.archive, result.stats)
+```
+
+`Problem.evaluate_batch` 每批调用一次，目标和约束共用计算。连续变量的 `x` 是只读 `float64[N,D]`，混合变量按声明提供有类型的列及枚举字典，不能把大整数转成浮点数。按原目标方向返回有限的 `float64` 矩阵 `F[N,M]`、`G[N,I]`、`H[N,E]`。`G ≤ 0`，等式按约定容差判断。仅零列项可省略。结果必须逐行对应候选 ID，禁止广播、按完成顺序猜测对应关系或用无穷大代替异常。
+
+外部批量评价时，改用同一个 `Solver` 创建独立的 `AskTell` 会话。两段示例各自从零计预算，不接续种群。
+
+```python
+with solver.start(spec, budget=320, seed=7) as session:
+    while (batch := session.ask()) is not None:
+        scores = evaluate_batch(batch)
+        session.tell(scores)
+    result = session.result()
+```
+
+`ask()` 发出带会话、批次和候选标识的批次，只有正常终止才返回 `None`。首版每次只允许一批未结算。Python 绑定的 `tell` 接收整批结果，外部并行评价后按 ID 恢复原序。跨会话、重复、缺行、过期或形状不符的提交整批拒绝，不更新种群。发出时占用预算，命中缓存或取消都不退回。同一事件拒绝重复回传；再次发出相同内容是新事件，另占预算。提前退出上下文取消未完成任务。初始化、额外搜索、档案和计数按[优化与决策](优化与决策.md)执行。
+
+全量接口允许 Python 自定义 `Solver`。工厂按 `ProblemSpec` 和种子创建每次运行独占的策略状态，实现 `ask(limit)` 提议变量、`tell(batch, scores)` 更新状态、`done()` 报告终止。外层会话分配 ID、检查变量和预算、管理取消并生成 `SolveResult`，直接求解也走同一套规则。自定义问题可直接传入，需从配置引用时用 `Registry.register_problem(id, factory)`、`register_solver(id, factory)`，再用 `Runtime(registry=registry).run(config)`。注册时声明参数、能力和版本，使用独立命名空间，重名拒绝，运行中不替换工厂。
+
+同样的注册方式用于数据源、预处理、特征、模型、损失、指标、训练步骤、进化算子和选解策略。事件回调只收只读快照。可训练的 Python 损失须提供对应梯度或接管训练步骤，不能把返回的 NumPy 标量当作可微张量。依赖 Python 回调的任务标明运行条件，不计入 Rust 原生覆盖。目录查询区分已注册、当前可运行和已验证，不加载权重。
+
+## 结果、异常与取消
+
+| 情况 | Python 调用方看到的结果 |
+|---|---|
+| 达到正常终止条件或用完候选预算 | `SolveResult` 给出终止原因、档案、可行性和统计。不可行候选仅供分析 |
+| 决策层完成复核 | `DecisionResult` 区分建议调整、主动保持、无可执行解，附约束判定和原因。无解没有可执行建议，不能沿用旧建议 |
+| 配置、数据、模型或执行错误 | 统一基类 `IndustryTSError`，按 Rust 类别映射到 `ConfigurationError`、`DataSourceError`、`DataQualityError`、`ShapeError`、`ModelError`、`DeviceError`、`NumericalError`、`OptimizationError`、`ResourceError`。保留错误码、阶段、任务标识和脱敏上下文 |
+| Python 回调抛错 | 停止派发，携带批次标识，在调用线程以原异常及回溯作为 `__cause__` 抛出对应阶段异常，不记为无解 |
+| 请求取消或超过时限 | 分别抛 `its.CancelledError`、`its.TimeoutError`，保留诊断信息，不发布半包或返回成功建议。用户中断清理后重抛 `KeyboardInterrupt` |
+
+同步 `run` 需要外部取消时，改用 `job = its.submit(config, overrides=...)`，从另一线程调用 `job.cancel()`，由 `job.result()` 取回同型结果或异常。分层训练、预测和求解可显式传入共享的 `CancelToken`，交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已启动的 GPU 计算或 Python 回调不保证立即停止，等待安全退出后释放资源，迟到结果不提交。同步等待期间定期检查 Python 信号。
+
+## GIL 和缓冲区所有权
+
+绑定在持有 GIL 时检查 Python 对象并取得安全的所有权。长时间读取、训练、推理、求解及等待工作线程时用 PyO3 `detach`。跨线程只传可安全共享的自有数据和受管理的回调句柄，不能传借用的 Python 引用或裸指针。回调线程先 `attach`，不持有求解器锁调用 Python，默认每个会话串行调用，返回后先验证并取得结果快照，再继续计算。参见 [PyO3 并行调用](https://github.com/PyO3/pyo3/blob/2e717de77d14bb82238c2eeabfa656221d3f5531/guide/src/parallelism.md#L155-L174)。
+
+| 数据方向 | 交接规则 |
+|---|---|
+| NumPy 输入和回调返回值 | 调用方须保证交接期间无并发写入或重分配。一般数组先复制成 Rust 独占快照。仅来源能保证底层不可变、生命周期足够且类型、布局、对齐、设备均匹配时才借用。`WRITEABLE=False`、持有 GIL 或 [rust-numpy 只读借用](https://github.com/PyO3/rust-numpy/blob/5ec313275586b77667b6efaabfa05e665074c356/src/borrow/mod.rs#L138-L149)都不能排除别名写入 |
+| Arrow 和 Polars 输入 | 经 [Arrow PyCapsule](https://github.com/apache/arrow/blob/99a0ad520f6ddff8066041d06341ba9f0140fd2d/docs/source/format/CDataInterface/PyCapsuleInterface.rst#L101-L116) 的 `__arrow_c_array__` 或 `__arrow_c_stream__` 逐批接收，每个胶囊只消费一次。保留分块、偏移、空值位图和时间单位。校验实际模式及所有者的跨线程读取和释放条件。不能保证不可变性时在交接期复制，需要 Python 的读取或释放操作只在允许的线程附着解释器后执行 |
+| Rust 输出和候选视图 | 每批冻结缓冲区，NumPy 只读视图的 [base](https://github.com/PyO3/rust-numpy/blob/5ec313275586b77667b6efaabfa05e665074c356/src/array.rs#L304-L312) 持有所有者，Arrow 按[顶层释放协议](https://github.com/apache/arrow/blob/99a0ad520f6ddff8066041d06341ba9f0140fd2d/docs/source/format/CDataInterface.rst#L608-L633)释放。最后一个视图和设备操作都结束后才可回池。回调返回、下一批开始或任务取消均不能提前复用 |
+
+`copy=False` 表示禁止复制，条件不满足直接报错。默认安全模式允许必要的快照和布局转换，不允许静默改变精度或设备。布尔位打包、分块合并、列转连续矩阵、主机与设备间传输分别记录复制量和耗时。长期保留视图占用内存预算，超限时报资源错误，不能覆盖旧视图。
+
+## 打包和分阶段验收
+
+发行名 `industrytslib-rs`，导入名 `industrytslib_rs`，不占用[原包](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L3-L7)或[原命令](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L124)。CLI 为 `industryts-rs`。采用 [maturin 混合项目布局](https://github.com/PyO3/maturin/blob/6ed9b9cbd62452aea4f773beb81baa45bc01dbfc/guide/src/project_layout.md#L187-L253)，PyO3 扩展放在 `industrytslib_rs._native`，随包分发公开接口的 `.pyi` 和 `py.typed`。面向常规 CPython 3.12 及以上版本，按已验证的解释器、系统和架构构建 wheel，不以普通 [abi3](https://github.com/PyO3/pyo3/blob/2e717de77d14bb82238c2eeabfa656221d3f5531/guide/src/building-and-distribution.md#L253-L265) 推断自由线程支持。依赖兼容线见[技术选型](技术选型.md)。
+
+CPU 和 CUDA 使用同一发行名，按构建特性互斥发包。默认渠道仅放 CPU，CUDA 通过独立渠道分发带本地版本标识的 wheel。按精确文件和摘要锁定，单个环境只装一种，切换时新建环境。不得用两个不同发行名写入同一个 `_native`，也不靠 extras 替换二进制。导入后可查询构建能力，请求不可用的设备直接报错。
+
+1. P1 在 Windows 和 Linux 的干净 CPU 环境中安装 wheel，验证新旧包共存、类型提示和不装旧包也能独立执行。以同一数据和配置对照 Rust SDK、CLI、Python 高层及分层调用，核对时间窗口、有效性、Ridge 和 DLinear 训练、推理包双向加载及预测。用 NSGA-II 分别跑批回调和 Ask/Tell，检查目标、约束、候选预算及异常路径。
+2. P1 还要覆盖可写别名、非连续切片、带空值的分块表、跨批保留视图、回调抛错、迟到提交和取消。分开测绑定、转换和计算开销。确定性结果逐项核对，随机搜索按预设多种子和相同预算比较解集质量。
+3. P2 至 P5 随[迁移清单](算法迁移清单.csv)补齐任务能力、扩展协议和对照用例。Linux CUDA 优先验证，Windows CUDA 单独验收。P3 阳泉回转窑影子回放分开验收冻结候选和真实搜索，只输出建议，不向设备写入。P1 样例不代表业务验收或全量覆盖。
