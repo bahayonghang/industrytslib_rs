@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use candle_core::{Device, Tensor};
+use its_core::RunContext;
 use serde_json::json;
 
 use super::{Config, DLinear, MANIFEST, Named};
@@ -72,7 +73,7 @@ fn training_rejects_duplicate_keys_at_any_depth() -> Result<(), Box<dyn std::err
         file["sha256"] = json!(digest);
         fs::write(directory.join(format!("{name}.json")), bytes)?;
         fs::write(&path, serde_json::to_vec(&manifest)?)?;
-        let err = DLinear::load_training(&directory, &config)
+        let err = DLinear::load_training(&directory, &config, &RunContext::new(1 << 20, None))
             .err()
             .expect("重复键不能由末项静默覆盖");
         assert_eq!((err.code, err.field.as_str()), ("invalid_package", name));
@@ -91,7 +92,7 @@ fn training_uses_the_original_checked_manifest() -> Result<(), Box<dyn std::erro
         serde_json::from_slice(&fs::read(directory.join(MANIFEST))?)?;
     manifest["partitions"] = json!([]);
     REPLACE.set(Some((MANIFEST, serde_json::to_vec(&manifest)?)));
-    let restored = DLinear::load_training(&directory, &config)?;
+    let restored = DLinear::load_training(&directory, &config, &RunContext::new(1 << 20, None))?;
     assert_eq!(restored.state["progress"]["epochs"], 1);
     assert_eq!(restored.model.config(), &config);
     Ok(())
@@ -111,7 +112,7 @@ fn training_rejects_replaced_tensors() -> Result<(), Box<dyn std::error::Error>>
         let start = bytes.len() - 4;
         bytes[start..].copy_from_slice(&2f32.to_le_bytes());
         REPLACE.set(Some((file, bytes)));
-        let error = DLinear::load_training(&directory, &config)
+        let error = DLinear::load_training(&directory, &config, &RunContext::new(1 << 20, None))
             .err()
             .expect("不能读取同长度但值已改变的张量");
         assert_eq!(error.code, "invalid_package");
@@ -133,7 +134,7 @@ fn training_rejects_replaced_json() -> Result<(), Box<dyn std::error::Error>> {
         let directory = temp.path().join("run");
         let config = checkpoint(&directory)?;
         REPLACE.set(Some((file, bytes.to_vec())));
-        let error = DLinear::load_training(&directory, &config)
+        let error = DLinear::load_training(&directory, &config, &RunContext::new(1 << 20, None))
             .err()
             .expect("不能读取预验后替换的结构或训练状态");
         assert_eq!(error.code, "invalid_package");

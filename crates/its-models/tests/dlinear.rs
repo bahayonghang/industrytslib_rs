@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use candle_core::{Device, Tensor};
+use its_core::RunContext;
 use its_models::dlinear::{Config, DLinear, Named};
 use its_models::{Expected, PackageKind, check_package};
 use serde_json::{Value, json};
@@ -61,7 +62,7 @@ fn inference_requires_named_structure_fields() -> Result<(), Box<dyn std::error:
     let package = temporary.path().join("forecast");
     model.save_inference(&package)?;
     replace_payload(&package, "/structure", br#"[2,1,3,false,["a","b"]]"#)?;
-    let error = DLinear::load_inference(&package, model.config())
+    let error = DLinear::load_inference(&package, model.config(), &RunContext::new(1 << 20, None))
         .err()
         .expect("位置数组不能代替具名模型结构");
     assert_eq!(error.code, "invalid_package");
@@ -78,7 +79,7 @@ fn structure_diagnostic_identifies_field_without_value() -> Result<(), Box<dyn s
     let mut structure = serde_json::to_value(model.config())?;
     structure["moving_avg"] = json!("sensitive_window");
     replace_payload(&package, "/structure", &serde_json::to_vec(&structure)?)?;
-    let error = DLinear::load_inference(&package, model.config())
+    let error = DLinear::load_inference(&package, model.config(), &RunContext::new(1 << 20, None))
         .err()
         .expect("窗口须为整数");
     assert!(!error.to_string().contains("sensitive_window"));
@@ -98,7 +99,7 @@ fn invalid_weight_metadata_is_redacted() -> Result<(), Box<dyn std::error::Error
     bytes.extend_from_slice(header);
     bytes.extend_from_slice(&[0; 5]);
     replace_payload(&package, "/partitions/0/file", &bytes)?;
-    let error = DLinear::load_inference(&package, model.config())
+    let error = DLinear::load_inference(&package, model.config(), &RunContext::new(1 << 20, None))
         .err()
         .expect("错误张量偏移须拒绝");
     assert!(!error.to_string().contains("sensitive_tensor"));
@@ -142,10 +143,20 @@ fn channel_projections_reload_with_pytorch_names() -> Result<(), Box<dyn std::er
             partitions: &["weights".into()],
         },
     )?;
-    let restored = DLinear::load_inference(&package, &config)?;
+    let ctx = RunContext::new(1 << 20, None);
+    let restored = DLinear::load_inference(&package, &config, &ctx)?;
+    let tight = RunContext::new(ctx.peak_bytes() - 1, None);
+    assert_eq!(
+        DLinear::load_inference(&package, &config, &tight)
+            .err()
+            .unwrap()
+            .code,
+        "resource_exhausted"
+    );
+    assert_eq!(tight.used_bytes(), 0);
     let mut reversed = config.clone();
     reversed.channels.reverse();
-    assert!(DLinear::load_inference(&package, &reversed).is_err());
+    assert!(DLinear::load_inference(&package, &reversed, &ctx).is_err());
     // 原始存储是 [批次, 通道, 时间]，转置视图不能按连续内存展平。
     let x = Tensor::new(&[[[0f32, 9., 3.], [3., 0., 9.]]], &Device::Cpu)?.t()?;
     for m in [model, restored] {

@@ -140,8 +140,7 @@ pub(super) fn load(
     if (features * outputs) as u64 > file.length / 2 {
         return Err(invalid("coefficients", "系数维度与文件长度不符"));
     }
-    let data = payload(directory, file, Some(ctx))?;
-    ctx.check()?;
+    let data = payload(directory, file, ctx)?;
     let mut input = serde_json::Deserializer::from_slice(&data);
     let field = Cell::new("weights");
     let result = input.deserialize_map(MatrixReader {

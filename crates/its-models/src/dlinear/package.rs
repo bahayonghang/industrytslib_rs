@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use its_core::{Error, Object};
+use its_core::{Error, MemoryPermit, Object, RunContext};
 use serde_json::{Value, json};
 
 use super::{Config, DLinear, ID, Named};
@@ -20,8 +20,10 @@ fn io(error: std::io::Error) -> Error {
     invalid("directory", error.to_string())
 }
 
-fn structure(directory: &Path, file: &FileSpec) -> Result<Config, Error> {
-    let bytes = payload(directory, file, None)?;
+// 解析具名字段和字符串列表时，原文、解码暂存和未填满的数组同时存在。
+fn structure(directory: &Path, file: &FileSpec, ctx: &RunContext) -> Result<Config, Error> {
+    let _permit = ctx.reserve((file.length as usize).saturating_mul(2 * size_of::<String>()))?;
+    let bytes = payload(directory, file, ctx)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
     let Object(config) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
         let mut error = parse_error(e);
@@ -42,21 +44,34 @@ fn structure(directory: &Path, file: &FileSpec) -> Result<Config, Error> {
     Ok(config)
 }
 
-fn load_model(
+fn tensors<T>(
     directory: &Path,
     file: &FileSpec,
     field: &str,
-    config: Config,
-) -> Result<DLinear, Error> {
-    let bytes = payload(directory, file, None)?;
-    DLinear::decode(config, &bytes).map_err(|_| {
+    ctx: &RunContext,
+    decode: impl FnOnce(&[u8]) -> candle_core::Result<T>,
+) -> Result<T, Error> {
+    let error = || {
         Error::new(
             "invalid_package",
             field,
             &file.path,
-            "权重格式、参数名称、维度或数值无效",
+            "张量格式、参数名称、维度或数值无效",
         )
-    })
+    };
+    // safetensors 的前八字节给出 JSON 头长。仅对头部按元数据展开计费，
+    // 数值区另计文件、解码和构建训练变量时可能同时存在的副本。
+    let size = usize::try_from(file.length).map_err(|_| error())?;
+    let _buffer = ctx.reserve(size.saturating_mul(3))?;
+    let bytes = payload(directory, file, ctx)?;
+    let header = u64::from_le_bytes(bytes.first_chunk().copied().ok_or_else(error)?);
+    if header > file.length - 8 {
+        return Err(error());
+    }
+    let _metadata = ctx.reserve((header as usize).saturating_mul(2 * size_of::<String>()))?;
+    let result = decode(&bytes).map_err(|_| error())?;
+    ctx.check()?;
+    Ok(result)
 }
 
 fn identity(directory: &Path) -> Result<&str, Error> {
@@ -179,17 +194,27 @@ impl DLinear {
         fs::rename(dir, directory).map_err(io)
     }
 
-    pub fn load_inference(directory: &Path, config: &Config) -> Result<Self, Error> {
-        let (model, _) = Self::load_bundle(
+    /// 上下文限制包校验与解码工作区，模型在计算时按实际参数计入工作集。
+    pub fn load_inference(
+        directory: &Path,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        let (model, _, _) = Self::load_bundle(
             directory,
             &expected(config, PackageKind::Inference, &["weights".into()]),
             config,
+            ctx,
         )?;
         Ok(model)
     }
 
-    pub fn load_training(directory: &Path, config: &Config) -> Result<TrainingPackage, Error> {
-        let (model, manifest) = Self::load_bundle(
+    pub fn load_training(
+        directory: &Path,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<TrainingPackage, Error> {
+        let (model, manifest, _manifest) = Self::load_bundle(
             directory,
             &expected(
                 config,
@@ -197,32 +222,23 @@ impl DLinear {
                 &["weights".into(), "best".into()],
             ),
             config,
+            ctx,
         )?;
-        let best = load_model(
+        let best = tensors(
             directory,
             &manifest.partitions[1].0.file.0,
             "best",
-            config.clone(),
+            ctx,
+            |bytes| Self::decode(config.clone(), bytes),
         )?;
         let files = manifest
             .training_state
             .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
-        let velocity = candle_core::safetensors::load_buffer(
-            &payload(directory, &files.optimizer.0, None)?,
-            &candle_core::Device::Cpu,
-        )
-        .map_err(|_| {
-            Error::new(
-                "invalid_package",
-                "optimizer",
-                &files.optimizer.0.path,
-                "优化器动量格式无效",
-            )
-        })?
-        .into_iter()
-        .collect();
-        let mut state = json!({});
-        for (name, Object(file)) in [
+        let velocity = tensors(directory, &files.optimizer.0, "optimizer", ctx, |bytes| {
+            candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)
+                .map(|map| map.into_iter().collect())
+        })?;
+        let sections = [
             ("scheduler", files.scheduler),
             ("scaler", files.scaler),
             ("rng", files.rng),
@@ -231,8 +247,18 @@ impl DLinear {
             ("selection", files.selection),
             ("snapshot", files.snapshot),
             ("config", files.config),
-        ] {
-            state[name] = state::decode(&payload(directory, &file, None)?).map_err(|_| {
+        ];
+        // 前面解码的状态对象会保留到最后一个分区完成。一次预留所有对象、键和解析暂存。
+        let state_bytes = sections
+            .iter()
+            .try_fold(0usize, |total, (_, Object(file))| {
+                total.checked_add(usize::try_from(file.length).ok()?)
+            })
+            .ok_or_else(|| invalid("training_state", "训练状态大小溢出"))?;
+        let _state = ctx.reserve(state_bytes.saturating_mul(4 * size_of::<Value>()))?;
+        let mut state = json!({});
+        for (name, Object(file)) in sections {
+            state[name] = state::decode(&payload(directory, &file, ctx)?).map_err(|_| {
                 Error::new(
                     "invalid_package",
                     name,
@@ -241,6 +267,7 @@ impl DLinear {
                 )
             })?;
         }
+        ctx.check()?;
         Ok(TrainingPackage {
             model,
             best,
@@ -253,14 +280,16 @@ impl DLinear {
         directory: &Path,
         wanted: &Expected<'_>,
         config: &Config,
-    ) -> Result<(Self, Manifest), Error> {
-        let (manifest, _) = checked_manifest(directory, wanted, None)?;
+        ctx: &RunContext,
+    ) -> Result<(Self, Manifest, Option<MemoryPermit>), Error> {
+        ctx.check()?;
+        let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx))?;
         #[cfg(test)]
         tests::replace_after_check(directory);
         if manifest.package_id != identity(directory)? {
             return Err(invalid("package_id", "包目录与发布标识不符"));
         }
-        let structure = structure(directory, &manifest.structure.0)?;
+        let structure = structure(directory, &manifest.structure.0, ctx)?;
         if structure != *config {
             return Err(Error::new(
                 "invalid_package",
@@ -269,12 +298,13 @@ impl DLinear {
                 "模型结构与配置不一致",
             ));
         }
-        let model = load_model(
+        let model = tensors(
             directory,
             &manifest.partitions[0].0.file.0,
             "weights",
-            structure,
+            ctx,
+            |bytes| Self::decode(structure, bytes),
         )?;
-        Ok((model, manifest))
+        Ok((model, manifest, permit))
     }
 }

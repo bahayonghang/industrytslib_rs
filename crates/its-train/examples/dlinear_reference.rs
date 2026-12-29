@@ -143,15 +143,11 @@ fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<
         parameters.insert(name, tensor);
     }
     let mut model = DLinear::from_named(config.clone(), parameters)?;
-    let step = Sgd::new(inputs.optimizer.lr, 0.)?.step(
-        &RunContext::new(1 << 20, None),
-        &mut model,
-        &x,
-        &target,
-    )?;
+    let ctx = RunContext::new(1 << 20, None);
+    let step = Sgd::new(inputs.optimizer.lr, 0.)?.step(&ctx, &mut model, &x, &target)?;
     let updated = model.forward(&x)?.prediction;
     model.save_inference(package)?;
-    let restored = DLinear::load_inference(package, &config)?;
+    let restored = DLinear::load_inference(package, &config, &ctx)?;
     let reloaded = restored.forward(&x)?.prediction;
     let weights = model
         .parameters()
@@ -192,7 +188,7 @@ fn predict(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), 
     {
         return Err("独立重载的结构或输入不符".into());
     }
-    let model = DLinear::load_inference(package, &config)?;
+    let model = DLinear::load_inference(package, &config, &RunContext::new(1 << 20, None))?;
     let x = Tensor::from_vec(x.into_flattened(), (1, config.seq_len, 2), &Device::Cpu)?;
     let prediction = model.forward(&x)?.prediction.to_vec3::<f32>()?;
     // 与训练轨迹一样先构造 JSON 数值，避免同一 f32 在两条输出路径上采用不同的小数位。

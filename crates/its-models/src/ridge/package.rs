@@ -45,8 +45,7 @@ fn read<T: DeserializeOwned>(
 ) -> Result<(T, MemoryPermit), Error> {
     // 元数据只含字符串列表和数值向量。按每个源字节两个 String 计，覆盖最短元素、扩容和解析暂存。
     let permit = reserve(file, 2 * size_of::<String>(), extra, ctx)?;
-    let bytes = payload(dir, file, Some(ctx))?;
-    ctx.check()?;
+    let bytes = payload(dir, file, ctx)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
     let Object(value) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
         let mut error = parse_error(e);

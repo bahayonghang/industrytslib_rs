@@ -49,7 +49,7 @@ impl Trainer {
             best,
             velocity,
             state,
-        } = DLinear::load_training(directory, network)?;
+        } = DLinear::load_training(directory, network, run)?;
         run.check()?;
         let mut trainer = Self::new(model, data, settings)?;
         run.check()?;

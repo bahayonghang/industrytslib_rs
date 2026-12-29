@@ -13,7 +13,7 @@ use crate::{FileSpec, invalid, metadata, open_file};
 pub(super) fn payload(
     directory: &Path,
     spec: &FileSpec,
-    ctx: Option<&RunContext>,
+    ctx: &RunContext,
 ) -> Result<Vec<u8>, Error> {
     let error =
         |field: &str, reason: &str| Error::new("invalid_package", field, &spec.path, reason);
@@ -32,7 +32,8 @@ pub(super) fn payload(
     bytes
         .try_reserve_exact(len)
         .map_err(|_| error("length", "无法分配文件缓冲区"))?;
-    spec.verify(file, None, ctx, Some(&mut bytes))?;
+    spec.verify(file, None, Some(ctx), Some(&mut bytes))?;
+    ctx.check()?;
     Ok(bytes)
 }
 

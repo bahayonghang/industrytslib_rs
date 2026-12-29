@@ -164,7 +164,7 @@ fn resume_matches_next_batch_momentum_and_best_across_epochs()
         },
     )?;
     let mut resumed = Trainer::resume(&run, &checkpoint, &config(), data()?, settings())?;
-    assert!(DLinear::load_inference(&checkpoint, &config()).is_err());
+    assert!(DLinear::load_inference(&checkpoint, &config(), &run).is_err());
     assert_eq!(resumed.steps(), 6);
     assert!(
         values(resumed.velocity())
@@ -231,6 +231,29 @@ fn resume_reserves_validation_and_honors_stop_before_loading()
 }
 
 #[test]
+fn resume_limits_serialized_state_before_decoding() -> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("original");
+    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    trainer.epoch(&run)?;
+    trainer.save(&path)?;
+    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
+    // 权重、形状与数据都很小，但状态对象本身已超过本次恢复的全部额度。
+    let oversized = root.path().join("oversized");
+    bundle.state["config"]["extra"] = "x".repeat(1 << 20).into();
+    bundle
+        .model
+        .save_training(&oversized, &bundle.best, &bundle.velocity, &bundle.state)?;
+    let error = Trainer::resume(&run, &oversized, &config(), data()?, settings())
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn resume_checks_frozen_state_before_validation() -> Result<(), Box<dyn std::error::Error>> {
     let run = RunContext::new(1 << 20, None);
     let mut trainer = Trainer::new(model()?, data()?, settings())?;
@@ -269,7 +292,7 @@ fn refuses_partial_corrupt_or_incompatible_training_packages()
     let mut options = settings();
     options.seed += 1;
     assert!(Trainer::resume(&run, &path, &config(), data()?, options).is_err());
-    let mut bundle = DLinear::load_training(&path, &config())?;
+    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
     // 重新封包使文件摘要仍然成立，验证语义校验不会只依赖校验和。
     let broken = root.path().join("missing-position");
     bundle.state["rng"]
@@ -301,7 +324,7 @@ fn current_best_epoch_requires_the_same_weights() -> Result<(), Box<dyn std::err
     let mut trainer = Trainer::new(initial.clone(), data()?, settings())?;
     assert_eq!(trainer.epoch(&run)?.best_epoch(), 1);
     trainer.save(&path)?;
-    let bundle = DLinear::load_training(&path, &config())?;
+    let bundle = DLinear::load_training(&path, &config(), &run)?;
     assert_ne!(
         values(initial.parameters()),
         values(bundle.best.parameters())
@@ -331,7 +354,7 @@ fn latest_score_cannot_beat_a_recorded_earlier_best() -> Result<(), Box<dyn std:
     trainer.epoch(&run)?;
     assert!(trainer.epoch(&run)?.best_mse() > 0.);
     trainer.save(&path)?;
-    let mut bundle = DLinear::load_training(&path, &config())?;
+    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
     bundle.state["selection"]["best_epoch"] = 1.into();
     bundle.state["selection"]["stale_epochs"] = 1.into();
     let mixed = root.path().join("better");
