@@ -1,0 +1,132 @@
+"""按真实执行的测试名称核对数据源；不把测试进程耗时当作单次查询延迟。"""
+
+import hashlib
+import re
+from typing import NamedTuple
+
+from evidence import ROOT, _instant, digest, load
+from measure import PLATFORMS, statistics
+from provenance import committed
+
+
+class Suite(NamedTuple):
+    issue: int
+    package: str
+    target: str
+    features: tuple
+
+
+SUITES = {
+    'sqlite': Suite(6, 'its-data', 'sql', ('files', 'sqlite')),
+    'postgres': Suite(6, 'its-data', 'sql', ('files', 'postgres')),
+    'influx2': Suite(8, 'its-data', 'influx_service', ('influx',)),
+    'influx3': Suite(8, 'its-data', 'influx_service', ('influx',)),
+    'disconnected': Suite(8, 'its-data', 'influx_service', ('influx',)),
+    'live': Suite(9, 'its-data', 'live', ('files',)),
+    'live_windows': Suite(9, 'its-dataset', 'live_windows', ('files',)),
+}
+ISSUES = {suite.issue for suite in SUITES.values()}
+REFERENCE = 'references/history.json'
+REFERENCE_DIGEST = 'a41225c196c42caa247a154c61b986db14f7b37f91ab4abbc5764461e24798e1'
+SCENARIO = 'revision-history'
+
+
+def contracts(root):
+    pack = load(root / REFERENCE)
+    if digest(pack) != REFERENCE_DIGEST:
+        raise ValueError('服务版本、输入或验收用例与冻结记录不符')
+    cases = pack['items'][SCENARIO]
+    fixture = cases['live']['inputs']
+    actual = hashlib.sha256((ROOT / fixture['fixture']).read_bytes()).hexdigest()
+    if cases.keys() != SUITES.keys() or any(c['inputs']['fixture_sha256'] != actual for c in cases.values()):
+        raise ValueError('数据源未共用冻结的修订记录')
+    return cases
+
+
+def check_observed(name, case, outputs):
+    if outputs != case['outputs']:
+        raise ValueError(f'{name} 实测用例与指定协议、预期行为不符')
+
+
+INFLUX_CASES = {'influx2': 'influx2_flux_history', 'influx3': 'influx3_sql_history'}
+
+
+def checked_tests(suite, text):
+    names = sorted(re.findall(r'^test ([^\s]+) \.\.\. ok\s*$', text, re.M))
+    result = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured;', text, re.M)
+    if (not names or len(set(names)) != len(names) or result != [str(len(names))]
+            or suite in INFLUX_CASES and names != [INFLUX_CASES[suite]]
+            or suite in ('postgres', 'sqlite') and not all(name.startswith(suite + '::') for name in names)):
+        raise ValueError(f'{suite} 未实际执行完整的指定测试')
+    return names
+
+
+def summarize(trials):
+    if len(trials) != 3 or not trials[0]['tests'] or any(t['tests'] != trials[0]['tests'] for t in trials):
+        raise ValueError('三个冷进程没有执行相同的实库用例')
+    times = [t['wall_ns'] for t in trials]
+    peaks = [t['peak_bytes'] for t in trials]
+    if not all(type(v) is int and v > 0 for v in times + peaks):
+        raise ValueError('缺少实测时间或峰值')
+    return dict(wall_ns=times, peak_bytes=peaks, **statistics(times, 1, 'suite'))
+
+
+def require_suites(issue, records):
+    required = {name for name, suite in SUITES.items() if suite.issue == issue}
+    if len(records) != len(required) or {r['branch'] for r in records} != required:
+        raise ValueError(f'#{issue} 数据源场景重复或不完整')
+
+
+def identity(name, case):
+    suite = SUITES[name]
+    return dict(id=None, related_ids=case['inputs']['downstream'], scenario=SCENARIO,
+                task='data', branch=name, client='rust-sdk', device='cpu', precision='exact',
+                capability=suite.target, features=list(suite.features), rule_version='history-v1',
+                applicability=case['inputs']['protocol'], reference=REFERENCE, reference_sha256=REFERENCE_DIGEST,
+                input_sha256=digest(case['inputs']), result=f'runs/{suite.issue}.json',
+                status='contract_verified', error=None, reason=None,
+                approval=None,
+                command=f'python -B -S tools/reference/capture_services.py --issue {suite.issue} --output "$OUT"')
+
+
+def validate_services(root, issue, records):
+    require_suites(issue, records)
+    cases = contracts(root)
+    groups = set()
+    binaries = {}
+    for row in records:
+        name = row['branch']
+        case = cases[name]
+        suite = SUITES[name]
+        if (any(row[k] != v for k, v in identity(name, case).items())
+                or row['platform'] not in PLATFORMS or not _instant(row['comparison_at'])
+                or not re.fullmatch('[0-9a-f]{40}', row['implementation_version'])):
+            raise ValueError(f'{name} 数据源记录与版本、范围或命令不匹配')
+        batch = row['batch'], row['platform'], row['implementation_version']
+        perf = row['performance']
+        platform = PLATFORMS[row['platform']]
+        if (not isinstance(perf, dict) or perf.get('method') != 'cold_release_test'
+                or perf.get('memory') != platform.memory or perf.get('threads') != 1
+                or perf.get('warmups') != 0 or not perf.get('cpu') or not perf.get('os')
+                or not re.fullmatch('[0-9a-f]{64}', perf.get('binary_sha256', ''))):
+            raise ValueError(f'{name} 缺少实测环境或程序摘要')
+        build = perf.get('build')
+        if (not isinstance(build, dict) or build.get('commit') != row['implementation_version']
+                or build.get('dirty') is not False or build.get('profile') != 'release'
+                or build.get('binary_sha256') != perf['binary_sha256']
+                or binaries.setdefault(suite, build['binary_sha256']) != build['binary_sha256']
+                or build.get('package') != suite.package or build.get('features') != row['features']
+                or build.get('test') != suite.target or build.get('target') != platform.target
+                or not re.fullmatch('[0-9a-f]{40}', build.get('rustc_commit', ''))
+                or f"({build['rustc_commit'][:9]} " not in build.get('rustc', '')
+                or (build.get('source_sha256'), build.get('lock_sha256')) != committed(build['commit'])):
+            raise ValueError(f'{name} 实测与原生构建不符')
+        groups.add((*batch, build['rustc_commit']))
+        if len(perf.get('wall_ns', [])) != 3 or len(perf.get('peak_bytes', [])) != 3:
+            raise ValueError(f'{name} 缺少三个独立进程')
+        cost = summarize([dict(tests=case['outputs']['tests'], wall_ns=t, peak_bytes=p)
+                          for t, p in zip(perf['wall_ns'], perf['peak_bytes'])])
+        if any(perf.get(k) != v for k, v in cost.items()):
+            raise ValueError(f'{name} 延迟或吞吐不符')
+    if len(groups) != 1:
+        raise ValueError(f'#{issue} 实测批次或来源不一致')

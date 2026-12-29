@@ -8,7 +8,9 @@ v3='influxdb:3.5.0-core@sha256:28cb716470df458e81cf299ffe6a8f778452b0e648d19d23b
 
 # 先编译，避免凭据进入依赖构建脚本的环境。
 test_cmd=(cargo test --release --locked --no-default-features -p its-data --features influx --test influx_service)
-"${test_cmd[@]}" --no-run
+if (( $# == 0 )); then
+    "${test_cmd[@]}" --no-run
+fi
 network=''
 containers=()
 cleanup() {
@@ -59,9 +61,13 @@ ITS_INFLUX3_TOKEN=$(docker exec "$id3" influxdb3 create token --admin 2>&1 | tr 
     { echo '未能在 InfluxDB Core 签发唯一的管理员令牌' >&2; exit 1; }
 export ITS_INFLUX2_URL ITS_INFLUX3_URL ITS_INFLUX2_TOKEN ITS_INFLUX3_TOKEN
 if (( $# )); then
-    "$@"
+    ITS_INFLUX_PHASE=connected "$@"
 else
     "${test_cmd[@]}" -- --ignored --exact influx2_flux_history influx3_sql_history --test-threads=1
 fi
 docker stop "$id2" "$id3"
-"${test_cmd[@]}" -- --ignored --exact disconnected_read_retries_once_but_never_replays_write
+if (( $# )); then
+    ITS_INFLUX_PHASE=disconnected "$@"
+else
+    "${test_cmd[@]}" -- --ignored --exact disconnected_read_retries_once_but_never_replays_write
+fi

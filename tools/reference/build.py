@@ -52,10 +52,7 @@ def executable(binary, number):
     return binary / (TICKETS[number].example + ('.exe' if sys.platform == 'win32' else ''))
 
 
-def build(build_path):
-    identity = source()
-    tool = toolchain()
-    target = PLATFORMS[HOST].target
+def compiler_tools(build_path=None):
     env = os.environ.copy()
     for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'CUDA_PATH', 'CUDA_HOME',
                 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'RUSTC', 'RUSTDOC'):
@@ -66,7 +63,15 @@ def build(build_path):
     suffix = '.exe' if sys.platform == 'win32' else ''
     tools = Path(sysroot) / 'bin'
     env['RUSTC'] = str(tools / ('rustc' + suffix))
-    command = [str(tools / ('cargo' + suffix)), 'build', '--release', '--locked', '--no-default-features',
+    return str(tools / ('cargo' + suffix)), env
+
+
+def build(build_path):
+    identity = source()
+    tool = toolchain()
+    target = PLATFORMS[HOST].target
+    cargo, env = compiler_tools(build_path)
+    command = [cargo, 'build', '--release', '--locked', '--no-default-features',
                '--target', target, '--target-dir', str(target_dir(tool)), '--examples',
                '--message-format=json-render-diagnostics']
     # 按特性分次构建，避免 DLinear 把 Candle 带进扫描，或让 Ridge 链接神经网络。

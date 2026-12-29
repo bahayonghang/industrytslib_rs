@@ -38,18 +38,20 @@ def _windows_peak(process):
     return values.peak
 
 
-def run(command, payload, *, scratch=None):
+def run(command, payload, *, scratch=None, cwd=None, forward=()):
     # 直接启动二进制，不经 cargo、shell 或中间启动器，否则峰值会记到另一个进程。
     # Rust 的重载试验也会写临时模型。子进程与计量器必须使用同一授权目录。
     directory = os.fspath(scratch) if scratch is not None else tempfile.gettempdir()
     env = {'PATH': '', 'RAYON_NUM_THREADS': '1', 'TMPDIR': directory, 'TMP': directory, 'TEMP': directory}
     if sys.platform == 'win32':
         env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+    for key in forward:
+        env[key] = os.environ[key]
     with tempfile.TemporaryFile(dir=scratch) as source, tempfile.TemporaryFile(dir=scratch) as result:
         source.write(payload)
         source.seek(0)
         started = perf_counter_ns()
-        with subprocess.Popen(command, stdin=source, stdout=result, stderr=subprocess.PIPE, env=env) as process:
+        with subprocess.Popen(command, stdin=source, stdout=result, stderr=subprocess.PIPE, env=env, cwd=cwd) as process:
             if sys.platform == 'win32':
                 error = process.communicate()[1]
                 peak = _windows_peak(process)

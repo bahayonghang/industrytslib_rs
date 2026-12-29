@@ -1,0 +1,159 @@
+"""运行修订历史的 release 验收。每次实库测量都启动全新容器，启动和编译不计入测试进程。"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+from build import compiler_tools, sha256, source, target_dir, toolchain
+from evidence import ROOT, digest, inventory, load, save, verify
+from measure import HOST, PLATFORMS, describe, run
+from native import SDK_VERSION
+from services import (ISSUES, SCENARIO, SUITES, check_observed, checked_tests, contracts,
+                      identity, summarize)
+
+
+def build_test(suite, origin, compiler):
+    target = PLATFORMS[HOST].target
+    build = target_dir(compiler)
+    cargo, env = compiler_tools()
+    args = [cargo, 'test', '--locked', '--release', '--no-run', '--no-default-features',
+            '--target', target, '--target-dir', str(build), '-p', suite.package,
+            '--features', ','.join(suite.features), '--test', suite.target,
+            '--message-format=json-render-diagnostics']
+    messages = subprocess.check_output(args, cwd=ROOT, env=env)
+    item, = [m for m in map(json.loads, messages.splitlines()) if m['reason'] == 'compiler-artifact'
+             and m['target']['kind'] == ['test'] and m['target']['name'] == suite.target]
+    program = Path(item['executable']).resolve(strict=True)
+    manifest = ROOT / 'crates' / suite.package / 'Cargo.toml'
+    profile = item['profile']
+    if (Path(item['manifest_path']).resolve() != manifest.resolve()
+            or not item['package_id'].endswith('#' + SDK_VERSION)
+            or item['features'] != list(suite.features) or not profile['test']
+            or profile['debug_assertions'] or profile['opt_level'] != '3'
+            # Cargo 可按包和单元哈希拆分目录，不能假设测试总在 release/deps。
+            or not program.is_relative_to((build / target / 'release').resolve())
+            or not program.stem.startswith(suite.target + '-')):
+        raise ValueError(f'{suite.target} 不是指定后端的 release 测试程序')
+    details = describe(program)
+    receipt = dict(**origin, **compiler, package=suite.package, features=item['features'],
+                   profile='release', test=suite.target, target=target,
+                   binary_sha256=details['binary_sha256'])
+    details.update(method='cold_release_test', build=receipt)
+    return program, details
+
+
+def trial(name, program, case):
+    suite = SUITES[name]
+    command = [program, '--test-threads=1', '--color', 'never', '--format', 'pretty']
+    forward = ()
+    if name == 'postgres':
+        forward = ('ITS_PG_ADMIN_URL', 'ITS_PG_READER_URL', 'ITS_PG_WRITER_URL')
+        command.extend(['--ignored', 'postgres::'])
+    elif suite.issue == 8:
+        versions = (2, 3) if name == 'disconnected' else (int(name[-1]),)
+        forward = tuple(f'ITS_INFLUX{v}_{field}' for v in versions for field in ('URL', 'TOKEN'))
+        command.extend(['--ignored', '--exact', *case['outputs']['tests']])
+    data, elapsed, peak = run(command, b'', cwd=ROOT / 'crates' / suite.package, forward=forward)
+    tests = checked_tests(name, data.decode())
+    check_observed(name, case, {'tests': tests})
+    print(f'{name}: {len(tests)} 项，{elapsed} ns，{peak} bytes', flush=True)
+    return dict(tests=tests, wall_ns=elapsed, peak_bytes=peak)
+
+
+def worker(driver, directory, program, cases):
+    # 由引导脚本在认证完成后调用；停服验证沿用原来两个端点，不新建服务。
+    if driver == 'influx':
+        names = {'connected': ('influx2', 'influx3'),
+                 'disconnected': ('disconnected',)}[os.environ['ITS_INFLUX_PHASE']]
+    else:
+        names = ('postgres',)
+    for name in names:
+        save(directory / f'{name}.json', trial(name, program, cases[name]))
+
+
+def samples(programs, compiler, cases):
+    records = {key: [] for key in programs}
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir(compiler)), CARGO_BUILD_TARGET=PLATFORMS[HOST].target)
+    for _ in range(3):
+        for name, (program, _) in programs.items():
+            if name in ('influx3', 'disconnected'):
+                continue
+            if name not in ('postgres', 'influx2'):
+                records[name].append(trial(name, program, cases[name]))
+                continue
+            driver = 'postgres' if name == 'postgres' else 'influx'
+            with tempfile.TemporaryDirectory() as folder:
+                # Windows 直接执行裸 bash 会优先找到 System32 的 WSL 启动器。
+                bash = shutil.which('bash')
+                if not bash:
+                    raise FileNotFoundError('实库验收需要 Bash，Windows 请在 Git Bash 中运行')
+                subprocess.run([bash, f'ci/{driver}.sh', sys.executable, '-B', '-S',
+                                str(Path(__file__).resolve()), '--worker', driver, folder, str(program)],
+                               cwd=ROOT, env=env, check=True)
+                for branch in (('postgres',) if driver == 'postgres' else ('influx2', 'influx3', 'disconnected')):
+                    records[branch].append(load(Path(folder) / f'{branch}.json'))
+    return records
+
+
+def capture(output, issues, cases):
+    root = ROOT / 'evidence'
+    if output.is_relative_to(root) or root.is_relative_to(output):
+        raise ValueError('不得覆盖已发布的证据目录')
+    output.mkdir(parents=True, exist_ok=False)
+    origin, compiler = source(), toolchain()
+    targets, programs = {}, {}
+    for name, suite in SUITES.items():
+        if suite.issue in issues:
+            if suite not in targets:
+                targets[suite] = build_test(suite, origin, compiler)
+            programs[name] = targets[suite]
+    batch = datetime.now(UTC).strftime('history-%Y%m%dT%H%M%S%fZ')
+    trials = samples(programs, compiler, cases)
+    if origin != source():
+        raise ValueError('实测期间原生源码或锁文件发生变更')
+    for issue in sorted(issues):
+        rows, results = [], {}
+        for name, (program, env) in programs.items():
+            if SUITES[name].issue != issue:
+                continue
+            if env['binary_sha256'] != sha256(program):
+                raise ValueError(f'{name} 实测期间测试程序发生变更')
+            case = cases[name]
+            cost = summarize(trials[name])
+            observed = {'tests': trials[name][0]['tests']}
+            check_observed(name, case, observed)
+            row = identity(name, case)
+            row.update(platform=HOST, implementation_version=origin['commit'], batch=batch,
+                       comparison_at=datetime.now(UTC).isoformat(), performance=dict(**env, **cost),
+                       result_sha256=digest(observed))
+            results[name] = dict(client=row['client'], batch=batch, input_sha256=row['input_sha256'],
+                                 comparison_at=row['comparison_at'], outputs=observed)
+            rows.append(row)
+        save(output / f'runs/{issue}.json', {'items': {SCENARIO: results}})
+        index = output / f'issues/{issue}.json'
+        save(index, dict(schema_version=1, issue=issue, records=rows))
+        if verify(index, set(inventory()), frozen=root) != (len(rows), 0):
+            raise ValueError(f'#{issue} 实测回执不完整')
+        print(f'#{issue} 核实 {len(rows)} 组')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--issue', type=int, choices=sorted(ISSUES), action='append')
+    parser.add_argument('--worker', nargs=3, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    cases = contracts(ROOT / 'evidence')
+    if args.worker:
+        driver, directory, program = args.worker
+        worker(driver, Path(directory), Path(program), cases)
+    elif args.output:
+        capture(args.output.resolve(), set(args.issue or ISSUES), cases)
+    else:
+        parser.error('请指定新的 --output 目录')

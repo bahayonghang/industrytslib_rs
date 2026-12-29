@@ -177,7 +177,8 @@ def _record_key(record, ids):
             continue
         if not isinstance(record[key], str) or not re.fullmatch('[0-9a-f]{64}', record[key]):
             raise ValueError(f'无效摘要：{key}')
-    if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only', 'passed'):
+    if record['status'] not in ('reference', 'build_verified', 'contract_verified', 'blocked', 'failed',
+                                'difference_only', 'passed'):
         raise ValueError('参考记录不得代签算法通过')
     if record['status'] in ('failed', 'blocked'):
         if not isinstance(record['reason'], str) or not record['reason'].strip():
@@ -232,18 +233,23 @@ def verify(path, ids, controlled=None, *, frozen=None):
     results = path.parent.parent
     public = frozen if frozen is not None else results
     from native import TICKETS, validate_index, validate_measurement
+    from services import ISSUES, check_observed, validate_services
     number = index['issue']
     native = number in TICKETS
+    service = number in ISSUES
     book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or number == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
-        if record['status'] == 'passed' and not native:
+        if (record['status'] == 'passed' and not native
+                or record['status'] == 'contract_verified' and not service):
             raise ValueError('参考记录不得代签算法通过')
     if native:
         validate_index(public, number, index['records'], book)
+    elif service:
+        validate_services(public, number, index['records'])
     for record in index['records']:
         key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
@@ -264,6 +270,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
                 raise ValueError(f'实际结果摘要不符：{key}')
             if native and ref is not None:
                 validate_measurement(book, record, ref, measured)
+            elif service:
+                check_observed(record['branch'], ref, measured['outputs'])
         pending += ref is None or measured is None
     return len(seen) - pending, pending
 
@@ -366,8 +374,9 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from native import TICKETS
+    from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    missing = {2, 3, *TICKETS} - {int(p.stem) for p in paths}
+    missing = {2, 3, *TICKETS, *ISSUES} - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
     return paths
