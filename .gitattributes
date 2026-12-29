@@ -8,6 +8,7 @@
 .trellis/workspace/*/journal-*.md merge=union
 
 /Cargo.lock text eol=lf
-/ci/cpu.sh text eol=lf
+/ci/*.sh text eol=lf
+/crates/its-data/tests/fixtures/*.csv text eol=lf
 /evidence/**/*.json text eol=lf
 /tools/reference/*.py text eol=lf
