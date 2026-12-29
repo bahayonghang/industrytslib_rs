@@ -29,6 +29,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # 按已归档的源码提交复核工作区树和锁文件，不限于当前合并提交。
+          fetch-depth: 0
       - name: 安装工具链与审计工具
         run: |
           mkdir -p target/cpu
