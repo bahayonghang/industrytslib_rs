@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use candle_core::{CpuStorage, Device, Module, Result, Storage, Tensor, Var};
+use candle_core::{Device, Module, Result, Tensor, Var};
 use candle_nn::Linear;
+pub use its_nn::decomposition::check_finite;
 use its_nn::decomposition::{Components, moving_average};
 use serde::{Deserialize, Serialize};
 
@@ -36,23 +37,6 @@ pub struct DLinear {
     parameters: Named,
     seasonal: Vec<Linear>,
     trend: Vec<Linear>,
-}
-
-/// 直接检查底层有效范围，不把整个张量拷出到 Vec。
-pub fn check_finite(tensor: &Tensor) -> Result<()> {
-    let contiguous = tensor.contiguous()?;
-    let (storage, layout) = contiguous.storage_and_layout();
-    let Storage::Cpu(CpuStorage::F32(values)) = &*storage else {
-        candle_core::bail!("DLinear 仅支持 CPU float32")
-    };
-    let start = layout.start_offset();
-    if !values[start..start + tensor.elem_count()]
-        .iter()
-        .all(|x| x.is_finite())
-    {
-        candle_core::bail!("DLinear 张量包含非有限值")
-    }
-    Ok(())
 }
 
 impl DLinear {
