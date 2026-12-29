@@ -587,9 +587,11 @@ dependencies = [
 name = "its-preprocess"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "its-core",
  "serde",
  "serde_json",
+ "splinefit",
 ]
 
 [[package]]
@@ -942,6 +944,24 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "splinefit"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf5bbc8791000d76d15c2fc2116a86c39fa81e72caf3794085833edc48a5506c"
+dependencies = [
+ "csv",
+ "serde",
+ "serde_json",
+ "spliny",
+]
+
+[[package]]
+name = "spliny"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6101a87b097a5529a15179b41906744511a4208aac777749e1ce52382e0353a7"
 
 [[package]]
 name = "syn"
