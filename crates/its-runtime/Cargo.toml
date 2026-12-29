@@ -5,9 +5,29 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+publication = ["dep:tempfile", "dep:sha2", "dep:serde_json"]
+ridge = ["publication", "its-models/ridge"]
+dlinear = ["publication", "its-models/dlinear", "dep:candle-core"]
+
 [dependencies]
 its-core.workspace = true
 its-models.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
 toml.workspace = true
+tempfile = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["float_roundtrip"] }
+candle-core = { workspace = true, optional = true }
+
+[[bin]]
+name = "its-verify"
+path = "src/bin/its-verify.rs"
+required-features = ["publication"]
+test = false
+
+[[example]]
+name = "publication_shadow"
+required-features = ["ridge", "dlinear"]
