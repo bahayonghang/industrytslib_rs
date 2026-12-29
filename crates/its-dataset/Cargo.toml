@@ -1,0 +1,20 @@
+[package]
+name = "its-dataset"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+files = ["its-data/files", "dep:arrow-array", "dep:parquet"]
+
+[dependencies]
+its-core.workspace = true
+its-data.workspace = true
+its-preprocess.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+arrow-array = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }

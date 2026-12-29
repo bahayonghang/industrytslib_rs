@@ -10,6 +10,8 @@ rust-version = "1.95.0"
 
 [workspace.dependencies]
 its-core = { path = "crates/its-core", default-features = false }
+its-data = { path = "crates/its-data", default-features = false }
+its-preprocess = { path = "crates/its-preprocess", default-features = false }
 its-models = { path = "crates/its-models", default-features = false }
 its-runtime = { path = "crates/its-runtime", default-features = false }
 serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
@@ -17,6 +19,7 @@ serde_json = { version = "=1.0.157", default-features = false, features = ["std"
 serde_path_to_error = { version = "=0.1.20", default-features = false }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 sha2 = { version = "=0.11.3", default-features = false }
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 arrow-array = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }
 arrow-csv = { version = "=60.3.0", default-features = false }
