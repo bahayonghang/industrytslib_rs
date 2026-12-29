@@ -11,7 +11,7 @@ class EvidenceTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.path = self.root / 'issues/13.json'
+        self.path = self.root / 'issues/101.json'
         self.id = 'optimization:solver:MOEA/D'
         case = {'inputs': {'seed': 3}, 'outputs': {'row': 2}}
         pack = {'items': {self.id: {'sort': case, 'selection': case}}}
@@ -26,7 +26,7 @@ class EvidenceTest(unittest.TestCase):
                            input_sha256=digest(case['inputs']), result_sha256=digest(case['outputs']))
 
     def check(self, records, controlled=None):
-        save(self.path, {'schema_version': 1, 'issue': 13, 'records': records})
+        save(self.path, {'schema_version': 1, 'issue': 101, 'records': records})
         return verify(self.path, {self.id}, controlled)
 
     def test_slash_is_an_id_not_a_directory(self):

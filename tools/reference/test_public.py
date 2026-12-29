@@ -130,8 +130,8 @@ class ReleasedPackageTests(unittest.TestCase):
                 records.append(dict(record, client=client, batch=batch, result=path, comparison_at=stamp,
                                     result_sha256=digest(outputs), status='failed' if i == 3 else 'difference_only',
                                     reason='缺口首值错误' if i == 3 else None))
-            index_path = root / 'issues/4.json'
-            index = {'schema_version': 1, 'issue': 4, 'records': records}
+            index_path = root / 'issues/101.json'
+            index = {'schema_version': 1, 'issue': 101, 'records': records}
             save(index_path, index)
             self.assertEqual(verify(index_path, {name}), (4, 0))
             records[0]['result'] = records[2]['result']
