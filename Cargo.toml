@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/its-*"]
-exclude = ["tests/consumer"]
+exclude = ["tests/consumer", "tests/opt-consumer"]
 resolver = "3"
 
 [workspace.package]
