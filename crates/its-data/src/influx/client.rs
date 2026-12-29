@@ -1,0 +1,425 @@
+use super::{Protocol, truncated};
+use crate::{Access, Capability, HistorySource, Observation, Scan, Snapshot, Source};
+use its_core::{Error, RunContext};
+use reqwest::{Client, RequestBuilder, Response, Url, header};
+use serde_json::json;
+use std::{fmt::Write, time::Duration};
+use tokio::runtime::{Builder, Handle, Runtime};
+
+#[derive(Clone, Copy)]
+pub enum Deployment<'a> {
+    V2 { org: &'a str, bucket: &'a str },
+    V3 { database: &'a str },
+}
+
+pub struct Influx<'a> {
+    id: &'a str,
+    url: Url,
+    deployment: Deployment<'a>,
+    client: Client,
+    runtime: Option<Runtime>,
+}
+
+/// 单次导出不跨请求拼页；清单行数计入区间内的所有修订，不计重复写入。
+pub struct History<'a> {
+    db: &'a Influx<'a>,
+    expected_rows: usize,
+}
+
+// Flux 字符串和 LP 标签使用相同白名单，禁止插值、转义和换行。
+fn label(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c))
+}
+
+fn validate(id: &str, req: &Scan<'_>) -> Result<(), Error> {
+    if req.projection.len() != 1 {
+        return Err(Error::new(
+            "unsupported_capability",
+            "projection",
+            id,
+            "仅支持单测点历史",
+        ));
+    }
+    let signal = &req.projection[0];
+    if ![req.entity, req.segment, &signal.name, &signal.unit]
+        .into_iter()
+        .all(label)
+        || req.samples.is_empty()
+        || !(-1439..=1439).contains(&req.utc_offset_minutes)
+        || req.samples.start.checked_mul(1_000_000).is_none()
+        || req.samples.end.checked_mul(1_000_000).is_none()
+        || req.page_bytes == 0
+    {
+        return Err(Error::new(
+            "invalid_scan",
+            "scan",
+            id,
+            "标签、区间或页上限无效",
+        ));
+    }
+    Ok(())
+}
+
+impl Deployment<'_> {
+    fn protocol(self) -> Protocol {
+        match self {
+            Self::V2 { .. } => Protocol::Flux,
+            Self::V3 { .. } => Protocol::Sql,
+        }
+    }
+}
+
+impl Drop for Influx<'_> {
+    fn drop(&mut self) {
+        // 连接也可能被移交给异步任务，在那里不能阻塞等待运行时关闭。
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl<'a> Influx<'a> {
+    /// 同步 SDK 独占当前线程的 Tokio 运行时，不在异步任务内嵌套阻塞。
+    pub fn new(
+        id: &'a str,
+        endpoint: &str,
+        deployment: Deployment<'a>,
+        token: &str,
+    ) -> Result<Self, Error> {
+        let invalid = || Error::new("invalid_source", "influx", "influx", "连接配置或凭据无效");
+        let url = Url::parse(endpoint).map_err(|_| invalid())?;
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+        if !label(id)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(url.scheme() == "https" || (local && url.scheme() == "http"))
+            || token.is_empty()
+        {
+            return Err(invalid());
+        }
+        let scheme = match deployment {
+            Deployment::V2 { org, bucket } if label(org) && label(bucket) => "Token",
+            Deployment::V3 { database } if label(database) => "Bearer",
+            _ => return Err(invalid()),
+        };
+        let mut auth =
+            header::HeaderValue::from_str(&format!("{scheme} {token}")).map_err(|_| invalid())?;
+        auth.set_sensitive(true);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, auth);
+        let client = Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|_| Error::new("transport", "client", id, "无法初始化 HTTP 客户端"))?;
+        let runtime = if Handle::try_current().is_ok() {
+            None
+        } else {
+            Some(
+                Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| Error::new("transport", "runtime", id, "无法初始化 Tokio"))?,
+            )
+        };
+        Ok(Self {
+            id,
+            url,
+            deployment,
+            client,
+            runtime,
+        })
+    }
+
+    pub fn history(&self, protocol: Protocol, expected_rows: usize) -> Result<History<'_>, Error> {
+        if self.deployment.protocol() != protocol {
+            return Err(Error::new(
+                "unsupported_capability",
+                "protocol",
+                self.id,
+                "部署不支持请求的查询协议",
+            ));
+        }
+        Ok(History {
+            db: self,
+            expected_rows,
+        })
+    }
+
+    fn run<T>(&self, task: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        match &self.runtime {
+            Some(runtime) if Handle::try_current().is_err() => runtime.block_on(task),
+            _ => Err(Error::new(
+                "unsupported_capability",
+                "runtime",
+                self.id,
+                "同步访问须在 Tokio 任务之外创建和调用",
+            )),
+        }
+    }
+
+    fn query(&self, req: &Scan<'_>) -> RequestBuilder {
+        let mut url = self.url.clone();
+        let signal = &req.projection[0];
+        match self.deployment {
+            Deployment::V2 { org, bucket } => {
+                url.set_path("/api/v2/query");
+                url.query_pairs_mut().append_pair("org", org);
+                let flux = format!(
+                    r#"from(bucket: "{bucket}")
+                    |> range(start: time(v: {}), stop: time(v: {}))
+                    |> filter(fn: (r) => r._measurement == "its_history" and
+                        r.entity == "{}" and r.segment == "{}" and
+                        r.signal == "{}" and r.unit == "{}")
+                    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")"#,
+                    req.samples.start * 1_000_000,
+                    req.samples.end * 1_000_000,
+                    req.entity,
+                    req.segment,
+                    signal.name,
+                    signal.unit
+                );
+                self.client
+                    .post(url)
+                    .header(header::ACCEPT, "application/csv")
+                    .json(&json!({
+                        "query": flux, "type": "flux",
+                        "dialect": {"header": true, "annotations": ["group", "datatype", "default"]}
+                    }))
+            }
+            Deployment::V3 { database } => {
+                url.set_path("/api/v3/query_sql");
+                // Core 3.5.0 对无类型占位符会在响应头送出后中断 JSONL；明确按毫秒整数绑定。
+                self.client.post(url).json(&json!({
+                    "db": database, "format": "jsonl",
+                    "q": "SELECT * FROM its_history WHERE entity = $entity AND segment = $segment \
+                          AND signal = $signal AND unit = $unit \
+                          AND time >= to_timestamp_millis(CAST($lo AS BIGINT)) \
+                          AND time < to_timestamp_millis(CAST($hi AS BIGINT)) \
+                          ORDER BY time, sample_id, revision_id",
+                    "params": {"entity":req.entity, "segment":req.segment, "signal":signal.name,
+                               "unit":signal.unit, "lo":req.samples.start, "hi":req.samples.end}
+                }))
+            }
+        }
+    }
+
+    async fn response(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Response, Error> {
+        // 只在尚未接收成功响应头时重试一次；断页需重新核验清单。
+        for attempt in 1..=2 {
+            ctx.check()?;
+            match self.query(req).send().await {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let code = match status {
+                        401 | 403 => "authentication",
+                        404 | 405 | 501 => "unsupported_capability",
+                        429 | 502..=504 if attempt == 1 => continue,
+                        _ => "query_failed",
+                    };
+                    return Err(Error::new(
+                        code,
+                        "query",
+                        self.id,
+                        format!("HTTP {status}，attempts={attempt}"),
+                    ));
+                }
+                Err(e) if (e.is_connect() || e.is_timeout()) && attempt == 1 => continue,
+                Err(_) => {
+                    return Err(Error::new(
+                        "transport",
+                        "query",
+                        self.id,
+                        format!("读取请求失败，attempts={attempt}"),
+                    ));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    async fn page(
+        &self,
+        mut res: Response,
+        cap: usize,
+        ctx: &RunContext,
+    ) -> Result<Vec<u8>, Error> {
+        let limit = || {
+            Error::new(
+                "resource_exhausted",
+                "page_bytes",
+                self.id,
+                "响应超出页上限",
+            )
+        };
+        if res.content_length().is_some_and(|n| n > cap as u64) {
+            return Err(limit());
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(cap).map_err(|_| limit())?;
+        while let Some(chunk) = res.chunk().await.map_err(|_| truncated(self.id))? {
+            ctx.check()?;
+            if chunk.len() > cap - bytes.len() {
+                return Err(limit());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    /// 测点身份与修订号进入标签，避免同一时刻的新版本覆盖旧版本。
+    pub fn write(
+        &self,
+        req: &Scan<'_>,
+        rows: &[Observation],
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        validate(self.id, req)?;
+        let signal = &req.projection[0];
+        let _permit = ctx.reserve(req.page_bytes)?;
+        let mut lp = String::new();
+        for row in rows {
+            ctx.check()?;
+            if row.values.len() != 1
+                || row.values[0].is_some_and(|v| !v.is_finite())
+                || row.source_row > i64::MAX as u64
+                || !req.samples.contains(&row.sample_at)
+                || row.available_at < row.sample_at
+            {
+                return Err(Error::new(
+                    "invalid_observation",
+                    "row",
+                    self.id,
+                    "写入行无效",
+                ));
+            }
+            write!(
+                lp,
+                "its_history,entity={},segment={},signal={},unit={},sample_id={},revision_id={} \
+                 available_at={}i,source_row={}i,quality={}",
+                req.entity,
+                req.segment,
+                signal.name,
+                signal.unit,
+                row.sample_id,
+                row.revision_id,
+                row.available_at,
+                row.source_row,
+                row.quality
+            )
+            .unwrap();
+            if let Some(t) = row.revised_at {
+                write!(lp, ",revised_at={t}i").unwrap();
+            }
+            if let Some(v) = row.values[0] {
+                write!(lp, ",value={v}").unwrap();
+            }
+            writeln!(lp, " {}", row.sample_at).unwrap();
+            if lp.len() > req.page_bytes {
+                return Err(Error::new(
+                    "resource_exhausted",
+                    "page_bytes",
+                    self.id,
+                    "写入超页",
+                ));
+            }
+        }
+        self.write_lp(lp, ctx)
+    }
+
+    /// 原始 LP 接口只提交一次。部分成功或结果未知时，由调用方核对已入库的点。
+    pub fn write_lp(&self, lp: String, ctx: &RunContext) -> Result<(), Error> {
+        ctx.check()?;
+        if lp.is_empty() {
+            return Err(Error::new(
+                "invalid_observation",
+                "write",
+                self.id,
+                "空写入批次",
+            ));
+        }
+        let mut url = self.url.clone();
+        match self.deployment {
+            Deployment::V2 { org, bucket } => {
+                url.set_path("/api/v2/write");
+                url.query_pairs_mut().extend_pairs([
+                    ("org", org),
+                    ("bucket", bucket),
+                    ("precision", "ms"),
+                ]);
+            }
+            Deployment::V3 { database } => {
+                url.set_path("/api/v3/write_lp");
+                url.query_pairs_mut().extend_pairs([
+                    ("db", database),
+                    ("precision", "millisecond"),
+                    ("accept_partial", "true"),
+                ]);
+            }
+        }
+        self.run(async {
+            let unknown =
+                || Error::new("write_unknown", "write", self.id, "写入未确认，attempts=1");
+            let response = self
+                .client
+                .post(url)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(lp)
+                .send()
+                .await
+                .map_err(|_| unknown())?;
+            let status = response.status().as_u16();
+            if status == 204 {
+                return Ok(());
+            }
+            let protocol = self.deployment.protocol();
+            if !matches!(status, 400 | 422) {
+                return Err(protocol.write_error(self.id, status, &[]));
+            }
+            const LIMIT: usize = 64 * 1024;
+            let _permit = ctx.reserve(LIMIT).map_err(|_| unknown())?;
+            let body = self
+                .page(response, LIMIT, ctx)
+                .await
+                .map_err(|_| unknown())?;
+            Err(protocol.write_error(self.id, status, &body))
+        })
+    }
+}
+
+impl Source for History<'_> {
+    fn id(&self) -> &str {
+        self.db.id
+    }
+
+    fn access(&self) -> Access {
+        Access::READ_ONLY
+    }
+}
+
+impl HistorySource for History<'_> {
+    fn scan(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Snapshot, Error> {
+        self.db.run(self.scan_async(req, ctx))
+    }
+}
+
+impl History<'_> {
+    pub async fn scan_async(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Snapshot, Error> {
+        self.require(Capability::Read, ctx)?;
+        validate(self.id(), req)?;
+        let _page = ctx.reserve(req.page_bytes)?;
+        let response = self.db.response(req, ctx).await?;
+        let data = self.db.page(response, req.page_bytes, ctx).await?;
+        self.db
+            .deployment
+            .protocol()
+            .decode(self.id(), req, self.expected_rows, &data, ctx)
+    }
+}

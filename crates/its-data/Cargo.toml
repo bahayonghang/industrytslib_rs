@@ -7,6 +7,7 @@ publish = false
 
 [features]
 default = []
+influx = ["dep:chrono", "dep:csv", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tokio"]
 files = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-csv", "dep:parquet", "dep:chrono", "dep:sha2"]
 
 [dependencies]
@@ -17,3 +18,8 @@ arrow-csv = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+csv = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }

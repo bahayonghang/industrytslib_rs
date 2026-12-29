@@ -10,6 +10,9 @@ pub trait HistorySource: Source {
 #[cfg(feature = "files")]
 pub mod files;
 
+#[cfg(feature = "influx")]
+pub mod influx;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     Read,
