@@ -148,6 +148,11 @@ async fn lock_timeout_cancellation_and_single_connection_reuse() {
     let source = SqlSource::postgres("writer", writer.clone(), WRITE, 2).unwrap();
     let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()");
     let before = pid.fetch_one(&writer).await.unwrap();
+    // 普通 PostgreSQL 连接默认不限时。不能靠测试角色的超时设置释放适配器。
+    sqlx::raw_sql("SET statement_timeout = 0; SET lock_timeout = 0")
+        .execute(&writer)
+        .await
+        .unwrap();
     let mut lock = admin.begin().await.unwrap();
     sqlx::query("LOCK TABLE its_results IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock)
@@ -163,7 +168,10 @@ async fn lock_timeout_cancellation_and_single_connection_reuse() {
             .is_err()
     );
     run.cancel();
-    assert_eq!(receipt.await.unwrap_err().code, "cancelled");
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), receipt)
+        .await
+        .expect("无服务端默认时限时，已取消的查询仍在等待锁");
+    assert_eq!(stopped.unwrap_err().code, "cancelled");
     assert_eq!(run.used_bytes(), 0);
     check_locked(&source, lock.rollback()).await;
     check_reusable(&source).await;
@@ -172,4 +180,34 @@ async fn lock_timeout_cancellation_and_single_connection_reuse() {
         .await
         .unwrap();
     assert_eq!(before, after);
+    let limits: (String, String) = sqlx::query_as(
+        "SELECT current_setting('statement_timeout'), current_setting('lock_timeout')",
+    )
+    .fetch_one(&writer)
+    .await
+    .unwrap();
+    assert_eq!(limits, ("0".into(), "0".into()));
+    sqlx::raw_sql("SET lock_timeout = '50ms'; SET statement_timeout = '1s'")
+        .execute(&writer)
+        .await
+        .unwrap();
+    sqlx::query(
+        "ALTER TABLE its_results ADD CHECK (
+        current_setting('lock_timeout') = '50ms' AND current_setting('statement_timeout') = '1s'
+    ) NOT VALID",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+    let another = Submission {
+        key: "stricter",
+        ..result()
+    };
+    assert!(
+        source
+            .write(&another, &RunContext::new(4096, None))
+            .await
+            .unwrap()
+            .inserted
+    );
 }

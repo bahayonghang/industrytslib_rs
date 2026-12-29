@@ -268,7 +268,7 @@ impl SqlSource {
     }
 
     async fn begin(&self, ctx: &RunContext, _read: bool) -> Result<Tx, Error> {
-        wait(ctx, async {
+        let tx = wait(ctx, async {
             match &self.pool {
                 #[cfg(feature = "sqlite")]
                 Pool::Sqlite(pool) => pool.begin().await.map(Tx::Sqlite),
@@ -282,7 +282,31 @@ impl SqlSource {
             }
         })
         .await?
-        .map_err(|e| self.error("begin", e))
+        .map_err(|e| self.error("begin", e))?;
+        #[cfg(feature = "postgres")]
+        let tx = match tx {
+            Tx::Postgres(mut t) => {
+                if _read {
+                    // 第一次 SELECT 会冻结事务视图。先防止 TRUNCATE，再读取超时配置。
+                    let lock = sqlx::query("LOCK TABLE its_history IN ACCESS SHARE MODE NOWAIT")
+                        .execute(&mut *t)
+                        .await;
+                    self.completed("history_lock", lock, ctx)?;
+                }
+                // pg_settings 对这两项按毫秒返回。0 表示未设上限，较短的用户限制不能被放宽。
+                // 只在本事务内生效，避免取消后占住连接，或污染池中下一个使用者。
+                let limits = sqlx::query(
+                    "SELECT pg_catalog.set_config(name, LEAST(NULLIF(setting::bigint, 0),
+                        CASE name WHEN 'lock_timeout' THEN 300 ELSE 5000 END)::text, true)
+                     FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')"
+                ).execute(&mut *t).await;
+                self.completed("timeouts", limits, ctx)?;
+                Tx::Postgres(t)
+            }
+            #[cfg(feature = "sqlite")]
+            tx => tx,
+        };
+        Ok(tx)
     }
 
     // 已发到数据库的命令按连接的锁/语句上限等待结束。取消期间不归还连接或许可。
@@ -314,19 +338,6 @@ impl SqlSource {
             ],
         )?;
         let mut tx = self.begin(ctx, true).await?;
-        // TRUNCATE 不保留旧视图的行。先锁历史表至事务结束，不阻塞普通写入；
-        // 若排他锁已被占用则直接报告锁冲突，不依赖连接默认超时。
-        #[cfg(feature = "postgres")]
-        match &mut tx {
-            Tx::Postgres(t) => {
-                let locked = sqlx::query("LOCK TABLE its_history IN ACCESS SHARE MODE NOWAIT")
-                    .execute(&mut **t)
-                    .await;
-                self.completed("history_lock", locked, ctx)?;
-            }
-            #[cfg(feature = "sqlite")]
-            Tx::Sqlite(_) => {}
-        }
         // 两个后端都生成 16 字节令牌，异常大字段必须在数据库侧拒绝。
         let result = on_tx!(&mut tx, |t| sqlx::query_scalar(
             "SELECT token FROM its_version WHERE id=1 AND octet_length(token)=16"
@@ -344,7 +355,7 @@ impl SqlSource {
         Ok((tx, bindings, Sha256::digest(token).into()))
     }
 
-    /// 第一次读版本号即冻结事务视图，后续提交的插入只对新建的扫描可见。
+    /// 打开时在同一事务视图中读取版本号与数据页，后续提交的插入只对新建的扫描可见。
     pub async fn open<'a>(
         &'a self,
         req: &'a Scan<'a>,
