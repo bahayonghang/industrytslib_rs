@@ -165,6 +165,30 @@ class PublicationTest(unittest.TestCase):
                 with self.subTest(messages=messages), self.assertRaises(ValueError):
                     release_pair(case, release, messages)
 
+            # 即使目录已有两份程序，当前批次也必须同时报告正确的示例和校验器。
+            example = release / 'examples' / ('publication_shadow' + suffix)
+            example.parent.mkdir()
+            example.write_bytes(b'shadow')
+            shadow = dict(child, executable=str(example),
+                          target=dict(name='publication_shadow', kind=['example'],
+                                      src_path=str(package / 'examples/publication_shadow.rs')))
+            for messages in ([shadow], [child], [test, child], [shadow, child, shadow],
+                             [dict(shadow, features=['ridge']), child],
+                             [shadow, dict(child, features=['publication'])],
+                             [dict(shadow, profile=dict(shadow['profile'], opt_level='0')), child],
+                             [dict(shadow, target=dict(shadow['target'], src_path=test['target']['src_path'])), child],
+                             [shadow, dict(child, target=dict(child['target'], src_path=shadow['target']['src_path']))],
+                             [dict(shadow, executable=str(binary)), child],
+                             [shadow, dict(child, executable=str(example))]):
+                with self.subTest(messages=messages), self.assertRaises(ValueError):
+                    release_pair(case, release, messages, shadow=True)
+            self.assertEqual(release_pair(case, release, [shadow, child], shadow=True), (example, verifier))
+            # 路径看起来正确，但不能把同一个程序的两个硬链接登记成两个目标。
+            verifier.unlink()
+            verifier.hardlink_to(example)
+            with self.assertRaises(ValueError):
+                release_pair(case, release, [shadow, child], shadow=True)
+
     def test_publication_binds_all_transcripts_to_the_recorded_build_and_timings(self):
         from publication import contract, validate_observations
         case = contract(ROOT / 'evidence')

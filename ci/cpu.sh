@@ -217,11 +217,10 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     "${tree[@]}" -e features > "$out/publication.features.txt"
     "${tree[@]}" -d -e normal,build > "$out/publication.duplicates.txt"
     check_dependencies "$out/publication.normal-build.txt"
-    "${cargo[@]}" build "${publication[@]}" --target-dir "$artifacts" --release --example publication_shadow
     "$python" -B -S tools/reference/capture_publication.py --output "$out/publication"
+    "$python" -B -S tools/reference/publication_shadow.py --output "$out/publication-shadow.json"
     check_linkage "$bin/publication_shadow$suffix" publication_shadow
     check_linkage "$bin/../its-verify$suffix" its-verify
-    "$python" -B -S tools/reference/publication_shadow.py --output "$out/publication-shadow.json"
 }
 
 verify 2>&1 | tee "$out/verify.log"

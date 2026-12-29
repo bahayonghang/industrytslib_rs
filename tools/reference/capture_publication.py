@@ -1,4 +1,4 @@
-"""采集整包发布的三次 release 冷启动；峰值仅指父测试进程，不是进程树合计。"""
+"""采集整包发布的三次 release 冷启动；按主机记录单进程峰值的计量范围。"""
 
 import argparse
 import sys
@@ -10,24 +10,30 @@ from capture_services import compile_tests, release_program, test_details
 from evidence import ROOT, digest, inventory, save, verify
 from measure import HOST, run
 from native import SDK_VERSION
-from publication import BRANCH, ISSUE, SCENARIO, checked_publication, contract, identity, suite
+from publication import BRANCH, ISSUE, MEMORY_SCOPE, SCENARIO, checked_publication, contract, identity, suite
 from services import summarize
 
+SHADOW = 'publication_shadow'
+SHADOW_SOURCE = f'examples/{SHADOW}.rs'
 
-def release_pair(case, release, artifacts):
-    """仅认同一条 Cargo 命令产生的集成测试和 CARGO_BIN_EXE_its-verify。"""
+
+def release_pair(case, release, artifacts, *, shadow=False):
+    """只认同一轮 Cargo 回执中的指定消费端和校验器，不从目录补齐缺失程序。"""
     spec = suite(case)
     inputs = case['inputs']
-    test, = [m for m in artifacts if m['target']['kind'] == ['test'] and m['target']['name'] == spec.target]
+    kind, name, consumer = ('example', SHADOW, SHADOW_SOURCE) if shadow else ('test', spec.target, inputs['consumer'])
+    main, = [m for m in artifacts if m['target']['kind'] == [kind] and m['target']['name'] == name]
     child, = [m for m in artifacts if m['target']['kind'] == ['bin'] and m['target']['name'] == inputs['verifier']]
-    program = release_program(spec, release, test)
+    program = release_program(spec, release, main)
     verifier = release_program(spec, release, child)
     package = ROOT / 'crates' / spec.package
-    filename = inputs['verifier'] + ('.exe' if sys.platform == 'win32' else '')
-    if (child['package_id'] != test['package_id'] or verifier != release / filename
-            or Path(test['target']['src_path']).resolve() != (package / inputs['consumer']).resolve()
+    suffix = '.exe' if sys.platform == 'win32' else ''
+    if (child['package_id'] != main['package_id'] or program.samefile(verifier)
+            or verifier != release / (inputs['verifier'] + suffix)
+            or shadow and program != release / 'examples' / (name + suffix)
+            or Path(main['target']['src_path']).resolve() != (package / consumer).resolve()
             or Path(child['target']['src_path']).resolve() != (package / inputs['verifier_source']).resolve()):
-        raise ValueError('整包发布测试与校验器不是指定源码的同批 release 产物')
+        raise ValueError('整包发布消费端与校验器不是指定源码的同批 release 产物')
     return program, verifier
 
 
@@ -42,7 +48,7 @@ def capture(output):
     release, artifacts = compile_tests(spec, compiler)
     program, verifier = release_pair(case, release, artifacts)
     perf = test_details(spec, origin, compiler, program)
-    perf.update(memory_scope='test_parent_process', verifier_sha256=sha256(verifier))
+    perf.update(memory_scope=MEMORY_SCOPE[HOST], verifier_sha256=sha256(verifier))
     perf['build'].update(version=SDK_VERSION, verifier_sha256=perf['verifier_sha256'],
                          **{k: case['inputs'][k] for k in ('consumer', 'verifier', 'verifier_source')})
 
@@ -57,7 +63,7 @@ def capture(output):
         if sha256(program) != perf['binary_sha256'] or sha256(verifier) != perf['verifier_sha256']:
             raise ValueError('实测期间发布测试程序或校验器发生变更')
         trials.append(dict(tests=tests, stdout=text, wall_ns=elapsed, peak_bytes=peak))
-        print(f'整包发布：{len(tests)} 项，{elapsed} ns，父测试进程峰值 {peak} bytes', flush=True)
+        print(f"整包发布：{len(tests)} 项，{elapsed} ns，峰值 {peak} bytes（{perf['memory_scope']}）", flush=True)
     if origin != source() or compiler != toolchain():
         raise ValueError('实测期间源码、锁文件或编译器发生变更')
 

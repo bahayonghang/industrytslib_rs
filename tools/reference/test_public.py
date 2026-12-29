@@ -56,6 +56,39 @@ class ReleasedPackageTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     verify(path, ids, frozen=root)
 
+    def test_publication_peak_scope_follows_the_recorded_platform(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        index = load(root / 'issues/12.json')
+        row, = index['records']
+        perf = row['performance']
+        pack = load(root / 'runs/12.json')
+        outputs = pack['items']['model-publication']['publication']['outputs']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+
+            def check(scope):
+                perf['memory_scope'] = scope
+                outputs['performance_sha256'] = digest(perf)
+                row['result_sha256'] = digest(outputs)
+                save(Path(folder) / 'runs/12.json', pack)
+                save(path, index)
+                return verify(path, ids, frozen=root)
+
+            parent = 'test_parent_process'
+            maximum = 'max_single_process_rss_including_waited_descendants'
+            for platform, target, memory, valid, wrong in (
+                ('linux-x86_64', 'x86_64-unknown-linux-gnu', 'wait4_maxrss', maximum, parent),
+                ('win32-AMD64', 'x86_64-pc-windows-msvc', 'PeakWorkingSetSize', parent, maximum),
+            ):
+                row['platform'] = platform
+                perf['build']['target'] = target
+                perf['memory'] = memory
+                with self.subTest(platform=platform, scope=wrong), self.assertRaisesRegex(ValueError, '计量范围'):
+                    check(wrong)
+                with self.subTest(platform=platform, scope=valid):
+                    self.assertEqual(check(valid), (1, 0))
+
     def test_public_example_with_no_python_upstream(self):
         pack = load(ROOT / 'evidence/references/synthetic.json')['items']
         forward = pack['direct:preprocess:impute_forward_fill']['limited']

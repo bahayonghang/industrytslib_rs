@@ -13,6 +13,12 @@ BRANCH = 'publication'
 REFERENCE = 'references/publication.json'
 REFERENCE_DIGEST = '15795affae58b0119b5477043521ff42d7beaa6cfb1db440821c46fd4e3f1bdd'
 
+# Linux wait4 可能带回已等待后代的更大峰值，不是同时驻留量之和。
+MEMORY_SCOPE = {
+    'win32-AMD64': 'test_parent_process',
+    'linux-x86_64': 'max_single_process_rss_including_waited_descendants',
+}
+
 
 def contract(root):
     pack = load(root / REFERENCE)
@@ -46,7 +52,7 @@ def validate_publication(root, records):
     perf = row['performance']
     verifier = perf.get('verifier_sha256')
     if (not re.fullmatch(r'publication-\d{8}T\d{12}Z', row['batch'])
-            or perf.get('memory_scope') != 'test_parent_process'
+            or perf.get('memory_scope') != MEMORY_SCOPE[row['platform']]
             or build.get('version') != SDK_VERSION
             or any(build.get(k) != case['inputs'][k] for k in ('consumer', 'verifier', 'verifier_source'))
             or not isinstance(verifier, str) or not re.fullmatch('[0-9a-f]{64}', verifier)
