@@ -60,6 +60,7 @@ pub(crate) fn loess(
     ctx: &RunContext,
     values: &[Option<f64>],
     frac: f64,
+    filled: &mut [bool],
 ) -> Result<Vec<Option<f64>>, Error> {
     let half = ((frac * values.len() as f64) as usize).max(5) / 2;
     let mut output = Vec::with_capacity(values.len());
@@ -94,6 +95,7 @@ pub(crate) fn loess(
         if !smoothed.is_finite() {
             return Err(invalid("loess", "局部平滑结果溢出"));
         }
+        filled[i] |= as_float(value).is_nan();
         output.push(Some(smoothed));
     }
     Ok(output)

@@ -521,6 +521,12 @@ fn loess_is_a_tricube_average_not_local_regression() {
         .run(&context(), None, vec![Some(2.), None, Some(8.)])
         .unwrap();
     assert_eq!(tied.values()[1], Some(2.));
+    assert_eq!(tied.filled(), &[false, true, false]);
+    let isolated = plan
+        .run(&context(), None, vec![Some(f64::NAN), None])
+        .unwrap();
+    assert_eq!(isolated.values(), &[Some(0.), Some(0.)]);
+    assert_eq!(isolated.filled(), &[true, true]);
 }
 
 #[test]

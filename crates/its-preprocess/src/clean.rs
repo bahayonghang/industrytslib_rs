@@ -279,7 +279,7 @@ impl CleanPlan {
                     mode,
                 } => crate::savgol::apply(ctx, &mut values, *window_length, *polyorder, *mode)?,
                 CleanStep::Loess { frac, .. } => {
-                    values = crate::smooth::loess(ctx, &values, *frac)?;
+                    values = crate::smooth::loess(ctx, &values, *frac, &mut filled)?;
                 }
                 CleanStep::GaussianKernel { bandwidth } => {
                     values = crate::smooth::gaussian(ctx, values, *bandwidth)?;
