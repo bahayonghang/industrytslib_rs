@@ -1,6 +1,7 @@
 //! 标准输入只接收一个清洗请求；标准输出仅包含重算的完整列快照。
 
 use chrono::DateTime;
+use its_core::RunContext;
 use its_preprocess::{CleanPlan, CleanStep, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -236,13 +237,14 @@ fn process(request: Request) -> Result<Frame> {
         ),
         _ => None,
     };
+    let ctx = RunContext::new(64 << 20, None);
     for i in 0..frame.columns.len() {
         if !selected.contains(&frame.columns[i]) {
             continue;
         }
         let name = frame.columns[i].clone();
-        let output = plan.run(times.as_deref(), frame.numeric(&name)?)?;
-        if let Some(detection) = output.detections.into_iter().next() {
+        let output = plan.run(&ctx, times.as_deref(), frame.numeric(&name)?)?;
+        if let Some(detection) = output.detections().first() {
             let flag = format!("{name}_outlier_flag");
             let score = format!("{name}_outlier_score");
             if frame.values.contains_key(&flag) || frame.values.contains_key(&score) {
@@ -255,10 +257,10 @@ fn process(request: Request) -> Result<Frame> {
                 .insert(flag.clone(), vec![false; detection.flags.len()]);
             frame
                 .values
-                .insert(flag, detection.flags.into_iter().map(Value::Bool).collect());
-            frame.set_numeric(score, detection.scores.into_iter().map(Some))?;
+                .insert(flag, detection.flags.iter().copied().map(Value::Bool).collect());
+            frame.set_numeric(score, detection.scores.iter().copied().map(Some))?;
         } else {
-            frame.set_numeric(name, output.values.into_iter())?;
+            frame.set_numeric(name, output.values().iter().copied())?;
         }
     }
     Ok(frame)

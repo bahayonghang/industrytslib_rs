@@ -2,8 +2,32 @@
 //! 不能使用会将坐标截到端点的 splinefit::evaluate。
 
 use crate::invalid;
-use its_core::Error;
+use its_core::{Error, RunContext};
 use splinefit::{LinearSplineFit1D, SplineCurveFit};
+
+// splinefit 0.4.1 的 curfit / 一维 concur：输入、权重、节点、系数、整数表、
+// FITPACK 工作区和转换曲线时仍存活的临时向量。库内工作区长度按 i32 传递。
+pub(crate) fn workspace(rows: usize, degree: usize) -> Result<usize, Error> {
+    if rows <= degree {
+        return Ok(0);
+    }
+    let nest = if degree == 1 {
+        rows + 2
+    } else {
+        rows.saturating_mul(degree).saturating_add(1)
+    };
+    let work = rows
+        .saturating_mul(degree + 1)
+        .saturating_add(nest.saturating_mul(7 + 3 * degree));
+    if work > i32::MAX as usize {
+        return Err(invalid("spline", "样条工作区超出长度上限"));
+    }
+    let extra = if degree == 1 { 2 * rows + 3 * nest + 8 } else { 0 };
+    let floats = work + 3 * rows + 4 * nest + extra;
+    Ok(floats
+        .saturating_mul(size_of::<f64>())
+        .saturating_add(nest * size_of::<i32>()))
+}
 
 struct Curve {
     knots: Vec<f64>,
@@ -78,12 +102,14 @@ impl Curve {
 }
 
 pub(crate) fn apply(
+    ctx: &RunContext,
     values: &mut [Option<f64>],
     times: Option<&[i64]>,
     degree: usize,
     smoothing: Option<f64>,
-    impute: bool,
+    mut filled: Option<&mut [bool]>,
 ) -> Result<(), Error> {
+    let impute = filled.is_some();
     if !impute {
         for value in values.iter_mut() {
             value.get_or_insert(f64::NAN);
@@ -102,6 +128,7 @@ pub(crate) fn apply(
             y.push(v);
         }
     }
+    ctx.check()?;
     let curve = Curve::fit(x, y, degree, smoothing).map_err(|e| {
         Error::new(
             "invalid_preprocess",
@@ -112,8 +139,14 @@ pub(crate) fn apply(
     })?;
     let mut span = degree;
     for (i, value) in values.iter_mut().enumerate() {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         if value.is_none_or(f64::is_nan) == impute {
             *value = Some(curve.at(coordinate(i), &mut span, degree)?);
+            if let Some(mask) = &mut filled {
+                mask[i] = true;
+            }
         }
     }
     Ok(())

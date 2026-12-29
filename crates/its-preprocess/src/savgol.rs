@@ -1,3 +1,5 @@
+use crate::invalid;
+use its_core::{Error, RunContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,12 +20,13 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(width: usize, order: usize) -> Self {
+    fn new(ctx: &RunContext, width: usize, order: usize) -> Result<Self, Error> {
         let half = width / 2;
         let mut basis = Vec::with_capacity(order + 1);
         basis.push(vec![1. / (width as f64).sqrt(); width]);
         let mut previous_norm = 0.;
         for k in 1..=order {
+            ctx.check()?;
             let mut next = Vec::with_capacity(width);
             let mut squared_norm = 0.;
             for j in 0..width {
@@ -40,35 +43,54 @@ impl Filter {
             }
             basis.push(next);
         }
-        let weights = (0..width)
-            .map(|i| basis.iter().map(|b| b[i] * b[half]).sum())
-            .collect();
-        Self { basis, weights }
+        let mut weights = Vec::with_capacity(width);
+        for i in 0..width {
+            if i.is_multiple_of(256) {
+                ctx.check()?;
+            }
+            weights.push(basis.iter().map(|b| b[i] * b[half]).sum());
+        }
+        Ok(Self { basis, weights })
     }
 
-    fn edge(&self, samples: &[f64], offset: usize, output: &mut [Option<f64>]) {
+    fn edge(
+        &self,
+        ctx: &RunContext,
+        samples: &[f64],
+        offset: usize,
+        output: &mut [Option<f64>],
+    ) -> Result<(), Error> {
         output.fill(Some(0.));
         for b in &self.basis {
+            ctx.check()?;
             let coeff = dot(samples, b);
             for (value, &x) in output.iter_mut().zip(&b[offset..]) {
                 *value.as_mut().unwrap() += coeff * x;
             }
         }
+        Ok(())
     }
 
-    fn segment(&self, input: &[f64], output: &mut [Option<f64>], mode: Boundary) {
+    fn segment(
+        &self,
+        ctx: &RunContext,
+        input: &[f64],
+        output: &mut [Option<f64>],
+        mode: Boundary,
+    ) -> Result<(), Error> {
         let n = input.len();
         let width = self.weights.len();
         let half = width / 2;
         for (value, samples) in output[half..n - half].iter_mut().zip(input.windows(width)) {
+            ctx.check()?;
             *value = Some(dot(samples, &self.weights));
         }
         if mode == Boundary::Interp {
-            self.edge(&input[..width], 0, &mut output[..half]);
-            self.edge(&input[n - width..], half + 1, &mut output[n - half..]);
-            return;
+            self.edge(ctx, &input[..width], 0, &mut output[..half])?;
+            return self.edge(ctx, &input[n - width..], half + 1, &mut output[n - half..]);
         }
         for i in (0..half).chain(n - half..n) {
+            ctx.check()?;
             let sum = self
                 .weights
                 .iter()
@@ -93,6 +115,7 @@ impl Filter {
                 .sum();
             output[i] = Some(sum);
         }
+        Ok(())
     }
 }
 
@@ -100,26 +123,39 @@ fn dot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
-pub(crate) fn apply(values: &mut [Option<f64>], width: usize, order: usize, mode: Boundary) {
+pub(crate) fn apply(
+    ctx: &RunContext,
+    values: &mut [Option<f64>],
+    width: usize,
+    order: usize,
+    mode: Boundary,
+) -> Result<(), Error> {
     let mut count = 0;
     for value in values.iter_mut() {
         count += usize::from(value.get_or_insert(f64::NAN).is_finite());
     }
     // 全列不足一个窗口时保留原值；否则只保留能独立拟合的连续段。
     if count < width {
-        return;
+        return Ok(());
     }
     let mut filter = None;
     let mut input = Vec::new();
     for segment in values.split_mut(|x| x.unwrap().is_nan()) {
+        ctx.check()?;
         if segment.len() < width {
             segment.fill(Some(f64::NAN));
         } else {
             input.clear();
             input.extend(segment.iter().map(|x| x.unwrap()));
-            filter
-                .get_or_insert_with(|| Filter::new(width, order))
-                .segment(&input, segment, mode);
+            let filter = match &filter {
+                Some(filter) => filter,
+                None => filter.insert(Filter::new(ctx, width, order)?),
+            };
+            filter.segment(ctx, &input, segment, mode)?;
+            if segment.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(invalid("savgol", "滤波结果非有限"));
+            }
         }
     }
+    Ok(())
 }

@@ -35,7 +35,8 @@ pub(super) fn lag(period: Option<usize>) -> usize {
 
 fn subtract(a: Option<f64>, b: Option<f64>) -> Result<Option<f64>, Error> {
     let value = a.zip(b).map(|(x, y)| x - y);
-    if value.is_some_and(|x| !x.is_finite()) {
+    // 两个有限数相减只可能溢出为无穷；NaN 来自清洗步骤的浮点缺失。
+    if value.is_some_and(f64::is_infinite) {
         return Err(invalid("difference", "差分结果溢出"));
     }
     Ok(value)

@@ -1,9 +1,16 @@
+use crate::invalid;
+use its_core::{Error, RunContext};
+
 /// 上游转成浮点数组，空值与 NaN 在此类平滑中都用 NaN 输出。
 fn as_float(value: &Option<f64>) -> f64 {
     value.unwrap_or(f64::NAN)
 }
 
-pub(crate) fn gaussian(mut values: Vec<Option<f64>>, bandwidth: f64) -> Vec<Option<f64>> {
+pub(crate) fn gaussian(
+    ctx: &RunContext,
+    mut values: Vec<Option<f64>>,
+    bandwidth: f64,
+) -> Result<Vec<Option<f64>>, Error> {
     if values
         .iter()
         .filter(|x| as_float(x).is_finite())
@@ -15,7 +22,7 @@ pub(crate) fn gaussian(mut values: Vec<Option<f64>>, bandwidth: f64) -> Vec<Opti
         for value in &mut values {
             value.get_or_insert(f64::NAN);
         }
-        return values;
+        return Ok(values);
     }
     // 每个距离只算一次指数。浮点权重已为零时更远的点不再参与求和。
     let kernel: Vec<_> = (0..values.len())
@@ -24,6 +31,7 @@ pub(crate) fn gaussian(mut values: Vec<Option<f64>>, bandwidth: f64) -> Vec<Opti
         .collect();
     let mut output = Vec::with_capacity(values.len());
     for (i, sample) in values.iter().enumerate() {
+        ctx.check()?;
         if as_float(sample).is_nan() {
             output.push(Some(f64::NAN));
             continue;
@@ -39,15 +47,24 @@ pub(crate) fn gaussian(mut values: Vec<Option<f64>>, bandwidth: f64) -> Vec<Opti
                 total += w;
             }
         }
-        output.push(Some(weighted / total));
+        let smoothed = weighted / total;
+        if !smoothed.is_finite() {
+            return Err(invalid("gaussian", "高斯平滑结果溢出"));
+        }
+        output.push(Some(smoothed));
     }
-    output
+    Ok(output)
 }
 
-pub(crate) fn loess(values: &[Option<f64>], frac: f64) -> Vec<Option<f64>> {
+pub(crate) fn loess(
+    ctx: &RunContext,
+    values: &[Option<f64>],
+    frac: f64,
+) -> Result<Vec<Option<f64>>, Error> {
     let half = ((frac * values.len() as f64) as usize).max(5) / 2;
     let mut output = Vec::with_capacity(values.len());
     for (i, value) in values.iter().enumerate() {
+        ctx.check()?;
         let start = i.saturating_sub(half);
         let end = (i + half + 1).min(values.len());
         let valid = values[start..end]
@@ -74,7 +91,10 @@ pub(crate) fn loess(values: &[Option<f64>], frac: f64) -> Vec<Option<f64>> {
                 // 简化算法明确约定：不足两点时保留当前值，当前也缺失则置零。
                 value.filter(|v| v.is_finite()).unwrap_or(0.)
             };
+        if !smoothed.is_finite() {
+            return Err(invalid("loess", "局部平滑结果溢出"));
+        }
         output.push(Some(smoothed));
     }
-    output
+    Ok(output)
 }

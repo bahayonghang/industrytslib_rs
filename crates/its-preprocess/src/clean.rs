@@ -1,7 +1,9 @@
 use crate::{ColumnState, Interpolation, Transform, invalid, rolling::Window};
-use crate::{Detection, Direction, impute};
-use its_core::Error;
+use crate::{Detection, Direction, Point, impute};
+use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Deserialize, Serialize};
+
+mod budget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,10 +78,33 @@ pub struct CleanPlan {
 
 #[derive(Debug)]
 pub struct Cleaned {
+    values: Vec<Option<f64>>,
+    original_missing: Vec<bool>,
+    filled: Vec<bool>,
+    detections: Vec<Detection>,
+    _permit: MemoryPermit,
+}
+
+impl Cleaned {
     /// None 与 Some(NaN) 分别保留空值和浮点缺失的来源。
-    pub values: Vec<Option<f64>>,
+    pub fn values(&self) -> &[Option<f64>] {
+        &self.values
+    }
+
+    /// 输入行缺失（null 或 NaN），与最终窗口是否有效无关。
+    pub fn original_missing(&self) -> &[bool] {
+        &self.original_missing
+    }
+
+    /// 任一步实际补出有限观测，即使后续窗口仍在预热也保留该标记。
+    pub fn filled(&self) -> &[bool] {
+        &self.filled
+    }
+
     /// 各检测步骤的结果按执行顺序保留，不改写原列。
-    pub detections: Vec<Detection>,
+    pub fn detections(&self) -> &[Detection] {
+        &self.detections
+    }
 }
 
 fn nonnegative(field: &'static str, value: f64) -> Result<(), Error> {
@@ -203,138 +228,178 @@ impl CleanPlan {
     }
 
     /// 仅在线计划可按流执行；每个测点、工况段单独创建。
-    pub fn stream(&self) -> Result<OnlineCleaner, Error> {
+    pub fn stream(&self, ctx: &RunContext) -> Result<OnlineCleaner, Error> {
         if self.mode != Mode::Online {
             return Err(invalid("mode", "离线清洗计划不能接收在线数据"));
         }
-        self.steps
-            .iter()
-            .map(Stage::new)
-            .collect::<Result<_, _>>()
-            .map(OnlineCleaner)
+        let permit = self.reserve_stream(ctx)?;
+        let mut stages = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            ctx.check()?;
+            stages.push(Stage::new(step)?);
+        }
+        ctx.check()?;
+        Ok(OnlineCleaner {
+            ctx: ctx.clone(),
+            history: Some((stages, permit)),
+        })
     }
 
     /// 处理单个有序工况段。时间坐标使用同一单位的整数时间戳。
     pub fn run(
         &self,
+        ctx: &RunContext,
         times: Option<&[i64]>,
         mut values: Vec<Option<f64>>,
     ) -> Result<Cleaned, Error> {
-        if values.is_empty() || times.is_some_and(|t| t.len() != values.len()) {
+        ctx.check()?;
+        let rows = values.len();
+        if rows == 0 || times.is_some_and(|t| t.len() != rows) {
             return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
         }
-        let mut detections = Vec::new();
-        if self.mode == Mode::Online {
-            let mut stream = self.stream()?;
-            for value in &mut values {
-                *value = stream.update(*value)?;
-            }
-        } else {
-            if values.iter().flatten().any(|x| x.is_infinite()) {
-                return Err(invalid("value", "观测值不能为无穷"));
-            }
-            for (index, step) in self.steps.iter().enumerate() {
-                let shift = match step {
-                    CleanStep::SavitzkyGolay {
-                        window_length,
-                        polyorder,
-                        mode,
-                    } => {
-                        crate::savgol::apply(&mut values, *window_length, *polyorder, *mode);
-                        continue;
-                    }
-                    CleanStep::Loess { frac, .. } => {
-                        values = crate::smooth::loess(&values, *frac);
-                        continue;
-                    }
-                    CleanStep::GaussianKernel { bandwidth } => {
-                        values = crate::smooth::gaussian(values, *bandwidth);
-                        continue;
-                    }
-                    CleanStep::SmoothSpline {
-                        degree,
-                        smoothing_factor,
-                    } => {
-                        crate::spline::apply(&mut values, None, *degree, *smoothing_factor, false)?;
-                        continue;
-                    }
-                    CleanStep::ImputeSpline {
-                        missing_threshold,
-                        consider_trend,
-                        degree,
-                        smoothing_factor,
-                    } => {
-                        let times = impute::axis(*consider_trend, times)?;
-                        if impute::eligible(&values, *missing_threshold) {
-                            crate::spline::apply(
-                                &mut values,
-                                times,
-                                *degree,
-                                *smoothing_factor,
-                                true,
-                            )?;
-                        }
-                        continue;
-                    }
-                    CleanStep::Linear {
-                        missing_threshold,
-                        consider_trend,
-                        limit_direction,
-                        limit,
-                    } => {
-                        let axis = impute::axis(*consider_trend, times)?;
-                        if impute::eligible(&values, *missing_threshold) {
-                            impute::linear(&mut values, axis, *limit_direction, *limit);
-                        }
-                        continue;
-                    }
-                    CleanStep::Iqr { iqr_factor } => {
-                        detections.push(Detection::iqr(index, &values, *iqr_factor));
-                        continue;
-                    }
-                    CleanStep::ZScore { threshold } => {
-                        detections.push(Detection::zscore(index, &values, *threshold));
-                        continue;
-                    }
-                    CleanStep::Median {
-                        window_size,
-                        center: true,
-                        ..
-                    }
-                    | CleanStep::Quantile {
-                        window_size,
-                        center: true,
-                        ..
-                    } => (window_size - 1) / 2,
-                    _ => 0,
-                };
-                let mut stage = Stage::new(step)?;
-                for i in 0..values.len() {
-                    let next = stage.update(values[i])?;
-                    if i >= shift {
-                        values[i - shift] = next;
-                    }
-                }
-                let end = values.len().saturating_sub(shift);
-                values[end..].fill(None);
+        let (mut permit, detectors) = self.reserve_batch(ctx, rows, values.capacity(), times)?;
+        let mut detections = Vec::with_capacity(detectors);
+        let mut original_missing = Vec::with_capacity(rows);
+        let mut filled = vec![false; rows];
+        let causal_input = matches!(self.steps[0], CleanStep::Causal(_));
+        for chunk in values.chunks(1024) {
+            ctx.check()?;
+            for &value in chunk {
+                original_missing.push(input_missing(value, causal_input)?);
             }
         }
-        Ok(Cleaned { values, detections })
+
+        // 批处理一次只持有一个步骤的历史，因果步骤和逐点更新共用同一状态机。
+        for (index, step) in self.steps.iter().enumerate() {
+            ctx.check()?;
+            match step {
+                CleanStep::SavitzkyGolay {
+                    window_length,
+                    polyorder,
+                    mode,
+                } => crate::savgol::apply(ctx, &mut values, *window_length, *polyorder, *mode)?,
+                CleanStep::Loess { frac, .. } => {
+                    values = crate::smooth::loess(ctx, &values, *frac)?;
+                }
+                CleanStep::GaussianKernel { bandwidth } => {
+                    values = crate::smooth::gaussian(ctx, values, *bandwidth)?;
+                }
+                CleanStep::SmoothSpline {
+                    degree,
+                    smoothing_factor,
+                } => {
+                    crate::spline::apply(ctx, &mut values, None, *degree, *smoothing_factor, None)?;
+                }
+                CleanStep::ImputeSpline {
+                    missing_threshold,
+                    consider_trend,
+                    degree,
+                    smoothing_factor,
+                } => {
+                    let axis = impute::axis(*consider_trend, times)?;
+                    if impute::eligible(&values, *missing_threshold) {
+                        crate::spline::apply(
+                            ctx,
+                            &mut values,
+                            axis,
+                            *degree,
+                            *smoothing_factor,
+                            Some(&mut filled),
+                        )?;
+                    }
+                }
+                CleanStep::Linear {
+                    missing_threshold,
+                    consider_trend,
+                    limit_direction,
+                    limit,
+                } if self.mode == Mode::Offline => {
+                    let axis = impute::axis(*consider_trend, times)?;
+                    if impute::eligible(&values, *missing_threshold) {
+                        impute::linear(ctx, &mut values, axis, *limit_direction, *limit, &mut filled)?;
+                    }
+                }
+                CleanStep::Iqr { iqr_factor } => {
+                    detections.push(Detection::iqr(ctx, index, &values, *iqr_factor)?);
+                }
+                CleanStep::ZScore { threshold } => {
+                    detections.push(Detection::zscore(ctx, index, &values, *threshold)?);
+                }
+                _ => {
+                    let shift = match step {
+                        CleanStep::Median {
+                            window_size,
+                            center: true,
+                            ..
+                        }
+                        | CleanStep::Quantile {
+                            window_size,
+                            center: true,
+                            ..
+                        } => (window_size - 1) / 2,
+                        _ => 0,
+                    };
+                    let mut stage = Stage::new(step)?;
+                    for i in 0..rows {
+                        if i.is_multiple_of(1024) {
+                            ctx.check()?;
+                        }
+                        let next = stage.update(values[i], &mut filled[i])?;
+                        if i >= shift {
+                            values[i - shift] = next;
+                        }
+                    }
+                    values[rows.saturating_sub(shift)..].fill(None);
+                }
+            }
+        }
+        ctx.check()?;
+        let held = budget::result_bytes(rows, values.capacity(), detectors);
+        Ok(Cleaned {
+            values,
+            original_missing,
+            filled,
+            detections,
+            _permit: permit.split_off(held)?,
+        })
     }
 }
 
 /// 跨批次保留已验证计划的历史，不共享别的流的状态。
-pub struct OnlineCleaner(Vec<Stage>);
+pub struct OnlineCleaner {
+    ctx: RunContext,
+    history: Option<(Vec<Stage>, MemoryPermit)>,
+}
+
+fn input_missing(value: Option<f64>, causal: bool) -> Result<bool, Error> {
+    if value.is_some_and(|x| x.is_infinite() || causal && x.is_nan()) {
+        return Err(invalid("value", "观测值不是有限数"));
+    }
+    Ok(value.is_none_or(f64::is_nan))
+}
 
 impl OnlineCleaner {
-    pub fn update(&mut self, mut value: Option<f64>) -> Result<Option<f64>, Error> {
-        if value.is_some_and(f64::is_infinite) {
-            return Err(invalid("value", "观测值不能为无穷"));
+    pub fn update(&mut self, mut value: Option<f64>) -> Result<Point, Error> {
+        let result = self.ctx.check().and_then(|()| {
+            // 取消与超时不可逆；未停止的流始终持有自己的历史和许可。
+            let (stages, _) = self.history.as_mut().unwrap();
+            let original_missing = input_missing(value, matches!(stages[0], Stage::Causal(_)))?;
+            let mut filled = false;
+            for stage in stages {
+                self.ctx.check()?;
+                value = stage.update(value, &mut filled)?;
+            }
+            self.ctx.check()?;
+            Ok(Point {
+                value,
+                original_missing,
+                filled,
+            })
+        });
+        if result.is_err() && self.ctx.check().is_err() {
+            self.history = None;
         }
-        for stage in &mut self.0 {
-            value = stage.update(value)?;
-        }
-        Ok(value)
+        result
     }
 }
 
@@ -376,22 +441,24 @@ impl Stage {
         }
     }
 
-    fn update(&mut self, value: Option<f64>) -> Result<Option<f64>, Error> {
-        match self {
-            Self::Causal(state) => Ok(state.update(value)?.value),
+    fn update(&mut self, value: Option<f64>, filled: &mut bool) -> Result<Option<f64>, Error> {
+        let next = match self {
+            Self::Causal(state) => state.advance(value)?,
             Self::Forward {
                 last,
                 filled,
                 limit,
             } => {
                 let next = impute::forward(last, filled, *limit, value);
-                Ok(if limit.is_some() {
+                if limit.is_some() {
                     Some(next.unwrap_or(f64::NAN))
                 } else {
                     next
-                })
+                }
             }
-            Self::Rolling(window) => Ok(window.push(value)),
-        }
+            Self::Rolling(window) => return Ok(window.push(value)),
+        };
+        *filled |= value.is_none() && next.is_some_and(f64::is_finite);
+        Ok(next)
     }
 }

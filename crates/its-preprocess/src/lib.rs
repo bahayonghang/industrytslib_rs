@@ -253,7 +253,16 @@ impl ColumnState {
         if value.is_some_and(|v| !v.is_finite()) {
             return Err(invalid("value", "观测值不是有限数"));
         }
-        let original_missing = value.is_none();
+        let output = self.advance(value)?;
+        Ok(Point {
+            value: output,
+            original_missing: value.is_none(),
+            filled: value.is_none() && output.is_some(),
+        })
+    }
+
+    // 清洗内部还要传递前一步产生的浮点缺失；独立增量入口仍只接受有限观测和 null。
+    fn advance(&mut self, value: Option<f64>) -> Result<Option<f64>, Error> {
         let output = match (&self.0.transform, &mut self.0.history) {
             (Transform::Simple { window }, History::Simple(mean)) => mean.update(value, *window)?,
             (Transform::Weighted { weights }, History::Weighted(mean)) => {
@@ -274,10 +283,6 @@ impl ColumnState {
             }
             _ => unreachable!("构造和重载时已验证变换与历史匹配"),
         };
-        Ok(Point {
-            value: output,
-            original_missing,
-            filled: original_missing && output.is_some(),
-        })
+        Ok(output)
     }
 }

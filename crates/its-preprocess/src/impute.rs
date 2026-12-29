@@ -1,5 +1,5 @@
 use crate::invalid;
-use its_core::Error;
+use its_core::{Error, RunContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,16 +56,18 @@ pub(crate) fn axis(trend: bool, times: Option<&[i64]>) -> Result<Option<&[i64]>,
 }
 
 pub(crate) fn linear(
+    ctx: &RunContext,
     values: &mut [Option<f64>],
     times: Option<&[i64]>,
     direction: Direction,
     limit: Option<usize>,
-) {
+    filled: &mut [bool],
+) -> Result<(), Error> {
     let known = |v: &Option<f64>| v.is_some_and(|x| times.is_none() || x.is_finite());
     let first = values.iter().position(known);
     let last = values.iter().rposition(known);
     if times.is_some() && first == last {
-        return;
+        return Ok(());
     }
     // 时间插值的方向只决定区间外填充值，内部仍读取右锚点。
     let edge = match direction {
@@ -75,17 +77,26 @@ pub(crate) fn linear(
     };
     let mut start = 0;
     while start < values.len() {
+        if start.is_multiple_of(1024) {
+            ctx.check()?;
+        }
         if known(&values[start]) {
             start += 1;
             continue;
         }
         let mut end = start + 1;
         while end < values.len() && !known(&values[end]) {
+            if end.is_multiple_of(1024) {
+                ctx.check()?;
+            }
             end += 1;
         }
         let left = start.checked_sub(1).and_then(|i| values[i]);
         let right = values.get(end).copied().flatten();
         for i in start..end {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
             let value = match (times, direction, left, right) {
                 _ if limit.is_some_and(|n| i - start >= n) => None,
                 (None, Direction::Forward, _, _) => left,
@@ -95,11 +106,12 @@ pub(crate) fn linear(
                         Some(t) => t[j].abs_diff(t[start - 1]) as f64,
                         None => (j + 1 - start) as f64,
                     };
-                    Some(a + (b - a) / distance(end) * distance(i))
+                    Some(crate::rolling::interpolate(a, b, distance(i) / distance(end)))
                 }
                 (Some(_), _, _, _) => edge,
                 _ => None,
             };
+            filled[i] |= value.is_some_and(f64::is_finite);
             // NumPy 路径会把包括未填边界在内的 null 转成 NaN。
             values[i] = if times.is_some() || limit.is_some() {
                 Some(value.unwrap_or(f64::NAN))
@@ -109,4 +121,5 @@ pub(crate) fn linear(
         }
         start = end;
     }
+    Ok(())
 }
