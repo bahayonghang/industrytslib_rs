@@ -593,6 +593,56 @@ fn external_failure_rejects_foreign_ids_and_closes_the_whole_batch() -> Result<(
 }
 
 #[test]
+fn diagnostics_use_quota_while_published_and_while_preparing_the_next_batch() -> Result<()> {
+    #[derive(Clone)]
+    struct OneAtATime;
+    impl Solver for OneAtATime {
+        fn iteration(&self, _: &ProblemSpec) -> Result<Iteration<Self>> {
+            Ok(Iteration::Dynamic(|_, _| {
+                Ok(Some(BatchPlan {
+                    count: 1,
+                    population: 0,
+                }))
+            }))
+        }
+        fn propose(&mut self, _: Search<'_>, _: &mut Random) -> Result<Proposals> {
+            Ok(Proposals::new([vec![Gene::Integer(1)]]))
+        }
+    }
+    let mut problem = spec();
+    problem.g.push(Constraint::new("排放", "", 0., 1.));
+    let mut cfg = Config::new(257, 0);
+    cfg.infeasible_capacity = 256;
+    let ctx = ctx();
+    let mut session = OneAtATime.start(problem, cfg, ctx.clone())?;
+    for violation in (1..=256).rev() {
+        let batch = session.ask()?.unwrap();
+        session.tell(vec![batch[0].reply(Values::new(
+            vec![0.],
+            vec![violation as f64],
+            vec![],
+        ))])?;
+    }
+    assert_eq!(session.report().infeasible[0].cv, 1.);
+    assert_eq!(session.report().infeasible[255].cv, 256.);
+    let elsewhere = ctx.reserve((1 << 20) - ctx.used_bytes() - 4096)?;
+    assert_eq!(session.ask().unwrap_err().code, "resource_exhausted");
+    assert_eq!(session.report().stats.issued, 256);
+    drop(elsewhere);
+    let mut report = session.into_report();
+    let retained = ctx.used_bytes();
+    let view = report.infeasible.clone();
+    drop(std::mem::take(&mut report.infeasible));
+    assert_eq!(ctx.used_bytes(), retained);
+    assert_eq!(view[255].cv, 256.);
+    drop(view);
+    assert!(retained - ctx.used_bytes() >= 256 * size_of::<Individual>());
+    drop(report);
+    assert_eq!(ctx.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn diagnostic_rows_do_not_become_a_solution() -> Result<()> {
     let mut problem = spec();
     problem.g.push(Constraint::new("排放", "", 0., 1.));

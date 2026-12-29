@@ -24,6 +24,24 @@ pub struct MemoryPermit {
     bytes: usize,
 }
 
+impl MemoryPermit {
+    /// 把工作区中随结果保留的部分转交给结果，不释放再抢占同一份配额。
+    pub fn split_off(&mut self, bytes: usize) -> Result<Self, Error> {
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(|| {
+            Error::new(
+                "resource_exhausted",
+                "memory_bytes",
+                "context",
+                "结果超过预留空间",
+            )
+        })?;
+        Ok(Self {
+            limits: Arc::clone(&self.limits),
+            bytes,
+        })
+    }
+}
+
 impl Drop for MemoryPermit {
     fn drop(&mut self) {
         self.limits.used.fetch_sub(self.bytes, Ordering::Relaxed);

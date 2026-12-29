@@ -21,7 +21,7 @@ struct Pending<S> {
     // 分片暂存区不属于事件产物。整批通过停止检查后才一起发布。
     results: Vec<Option<Arc<Evaluation>>>,
     marks: ShardMarks,
-    _workspace: MemoryPermit,
+    workspace: MemoryPermit,
 }
 
 // 中断后只保留核账所需的行标记，不保留暂存评价、求解器或工作区。
@@ -73,7 +73,7 @@ pub struct AskTell<S> {
     rng: Random,
     report: Report,
     // 只有发生截断才另存完整前沿；代表集不能作为下一批的支配基准。
-    full_archive: Option<Vec<Individual>>,
+    full_archive: Option<Individuals>,
     pending: Option<Pending<S>>,
     late: Option<LateBatch>,
     unique: HashSet<ContentId>,
@@ -334,11 +334,7 @@ impl<S: Solver> AskTell<S> {
                         .ok_or_else(|| error("resource_exhausted", "batch", "批次字节数溢出"))?,
                 )?,
             );
-            let workspace = self.context.reserve(
-                (count + self.report.population.len() + self.archive_front().len()).saturating_mul(
-                    3 * size_of::<Individual>() + size_of::<Ranked>() + size_of::<Candidate>(),
-                ),
-            )?;
+            let workspace = Update::reserve(self, count)?;
             let marks = ShardMarks::new(count, &self.context)?;
             let proposals = solver.propose(
                 Search {
@@ -415,7 +411,7 @@ impl<S: Solver> AskTell<S> {
                 since: Instant::now(),
                 results,
                 marks,
-                _workspace: workspace,
+                workspace,
             });
             self.check()?;
             if !requested.is_empty() {
@@ -553,7 +549,14 @@ impl<S: Solver> AskTell<S> {
             .iter()
             .zip(&p.results)
             .map(|(e, r)| (e, r.as_deref().unwrap()));
-        let update = Update::prepare(self, batch, p.population, &mut p.solver, &mut p.rng);
+        let update = Update::prepare(
+            self,
+            batch,
+            p.population,
+            &mut p.solver,
+            &mut p.rng,
+            &mut p.workspace,
+        );
         self.check()?;
         let update = update.inspect_err(|_| self.report.stop = Some(Stop::Failed))?;
         for i in p.start..self.report.events.len() {

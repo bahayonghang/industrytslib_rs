@@ -374,6 +374,44 @@ impl Clone for Snapshot {
     }
 }
 
+/// 只读个体集合。独立保留或复制报告时，底层行缓冲和许可一起共享。
+#[derive(Debug, Clone, Default)]
+pub struct Individuals(Option<Arc<RetainedRows>>);
+
+#[derive(Debug)]
+struct RetainedRows {
+    rows: Vec<Individual>,
+    _permit: MemoryPermit,
+}
+
+impl Individuals {
+    pub(crate) fn retain(rows: Vec<Individual>, workspace: &mut MemoryPermit) -> Result<Self> {
+        if rows.is_empty() {
+            return Ok(Self::default());
+        }
+        let bytes = size_of::<RetainedRows>() + rows.capacity() * size_of::<Individual>();
+        Ok(Self(Some(Arc::new(RetainedRows {
+            rows,
+            _permit: workspace.split_off(bytes)?,
+        }))))
+    }
+}
+
+impl std::ops::Deref for Individuals {
+    type Target = [Individual];
+    fn deref(&self) -> &[Individual] {
+        self.0.as_ref().map_or(&[], |buffer| &buffer.rows)
+    }
+}
+
+impl<'a> IntoIterator for &'a Individuals {
+    type Item = &'a Individual;
+    type IntoIter = std::slice::Iter<'a, Individual>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Report {
     pub budget: usize,
@@ -381,9 +419,9 @@ pub struct Report {
     pub stats: Stats,
     pub events: Vec<Event>,
     pub snapshots: Vec<Snapshot>,
-    pub population: Vec<Individual>,
-    pub archive: Vec<Individual>,
-    pub infeasible: Vec<Individual>,
+    pub population: Individuals,
+    pub archive: Individuals,
+    pub infeasible: Individuals,
     pub stagnant_generations: usize,
 }
 impl Report {
@@ -394,9 +432,9 @@ impl Report {
             stats: Stats::default(),
             events: vec![],
             snapshots: vec![],
-            population: vec![],
-            archive: vec![],
-            infeasible: vec![],
+            population: Individuals::default(),
+            archive: Individuals::default(),
+            infeasible: Individuals::default(),
             stagnant_generations: 0,
         }
     }

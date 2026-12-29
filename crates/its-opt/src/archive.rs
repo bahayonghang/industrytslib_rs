@@ -1,14 +1,15 @@
 use crate::{
-    ArchiveDedup, AskTell, Event, Individual, Order, Outcome, ProblemSpec, Random, Ranked, Report,
-    Result, Snapshot, Solver, error,
+    ArchiveDedup, AskTell, Candidate, Event, Individual, Individuals, Order, Outcome, ProblemSpec,
+    Random, Ranked, Report, Result, Snapshot, Solver, error,
 };
+use its_core::MemoryPermit;
 use std::collections::HashSet;
 
 pub(crate) struct Update {
-    population: Vec<Individual>,
-    archive: Vec<Individual>,
-    full_archive: Option<Vec<Individual>>,
-    infeasible: Vec<Individual>,
+    population: Individuals,
+    archive: Individuals,
+    full_archive: Option<Individuals>,
+    infeasible: Individuals,
     snapshot: Snapshot,
 }
 
@@ -29,12 +30,29 @@ fn rank(spec: &ProblemSpec, pool: &mut [Individual]) -> Result<Vec<Ranked>> {
 }
 
 impl Update {
+    pub(crate) fn reserve<S: Solver>(session: &AskTell<S>, count: usize) -> Result<MemoryPermit> {
+        let report = session.report();
+        let rows = count + report.population.len() + session.archive_front().len();
+        // 联合池、幸存者、完整前沿和代表集可能同时存在。无种群时诊断集仍跨批累积。
+        let search = rows.saturating_mul(
+            4 * size_of::<Individual>() + 2 * size_of::<Ranked>() + size_of::<Candidate>(),
+        );
+        let diagnostics = report
+            .infeasible
+            .len()
+            .saturating_mul(size_of::<Individual>() + size_of::<&Individual>());
+        session
+            .context()
+            .reserve(search.saturating_add(diagnostics))
+    }
+
     pub(crate) fn prepare<'a, S: Solver>(
         session: &AskTell<S>,
         batch: impl Iterator<Item = (&'a Event, &'a crate::Evaluation)>,
         limit: usize,
         solver: &mut S,
         rng: &mut Random,
+        workspace: &mut MemoryPermit,
     ) -> Result<Self> {
         let spec = session.spec();
         let report = session.report();
@@ -92,16 +110,27 @@ impl Update {
                 population[row.row].rank = row.rank;
             }
         }
-        let mut infeasible = report.infeasible.clone();
-        let mut candidates = session.archive_front().to_vec();
+        let added = &pool[previous..];
+        let invalid = added.iter().filter(|p| p.cv > 0.).count();
+        let infeasible = if invalid == 0 || config.infeasible_capacity == 0 {
+            report.infeasible.clone()
+        } else {
+            // 只排序引用，按发出顺序打破平局。截断后只复制要发布的行。
+            let mut rows = Vec::with_capacity(report.infeasible.len() + invalid);
+            rows.extend(&report.infeasible);
+            rows.extend(added.iter().filter(|p| p.cv > 0.));
+            rows.sort_unstable_by(|a, b| {
+                let key = |p: &Individual| (p.candidate.id.batch, p.candidate.id.row);
+                a.cv.total_cmp(&b.cv).then_with(|| key(a).cmp(&key(b)))
+            });
+            rows.truncate(config.infeasible_capacity);
+            Individuals::retain(rows.into_iter().cloned().collect(), workspace)?
+        };
+        let old = session.archive_front();
+        let mut candidates = Vec::with_capacity(old.len() + (added.len() - invalid));
+        candidates.extend_from_slice(old);
         // 先按原始约束和目标支配关系筛选，再对同内容同目标去重；随机重评的更优结果不能被旧事件挡住。
-        for item in &pool[previous..] {
-            if item.cv > 0. {
-                if config.infeasible_capacity > 0 {
-                    infeasible.push(item.clone());
-                }
-                continue;
-            }
+        for item in added.iter().filter(|p| p.cv == 0.) {
             if candidates.iter().any(|other| {
                 let same = item.values.f == other.values.f
                     && (spec.objectives.len() == 1
@@ -119,8 +148,6 @@ impl Update {
             candidates.retain(|other| !spec.dominance(&item.values, &other.values).is_lt());
             candidates.push(item.clone());
         }
-        infeasible.sort_by(|a, b| a.cv.total_cmp(&b.cv));
-        infeasible.truncate(config.infeasible_capacity);
         let before = candidates.len();
         rank(spec, &mut candidates)?;
         let (archive, full_archive) =
@@ -155,14 +182,16 @@ impl Update {
             _permit: Some(snapshot_permit),
         };
         Ok(Self {
-            population,
-            archive,
-            full_archive,
+            population: Individuals::retain(population, workspace)?,
+            archive: Individuals::retain(archive, workspace)?,
+            full_archive: full_archive
+                .map(|v| Individuals::retain(v, workspace))
+                .transpose()?,
             infeasible,
             snapshot,
         })
     }
-    pub(crate) fn publish(self, report: &mut Report) -> Option<Vec<Individual>> {
+    pub(crate) fn publish(self, report: &mut Report) -> Option<Individuals> {
         let same = report
             .archive
             .iter()
