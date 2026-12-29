@@ -281,35 +281,40 @@ impl FileSpec {
     }
 }
 
-fn check_files(
+fn check_files<'a>(
     directory: &Path,
-    manifest: &Manifest,
+    manifest: &'a Manifest,
     ctx: Option<&RunContext>,
 ) -> Result<(), Error> {
-    let mut files = HashSet::from([directory.join(MANIFEST)]);
-    let mut dirs = HashSet::from([directory.to_owned()]);
-    let mut check = |field: &str, Object(spec): &Object<FileSpec>| {
+    // 前缀都借用清单中的相对路径，避免为深层目录保存每一级绝对路径副本。
+    let mut files = HashSet::from([Path::new(MANIFEST)]);
+    let mut dirs = HashSet::from([Path::new("")]);
+    let mut check = |field: &str, Object(spec): &'a Object<FileSpec>| {
         let key = format!("{field}.path");
-        let mut path = directory.to_owned();
-        let mut parts = spec.path.split('/').peekable();
-        while let Some(part) = parts.next() {
-            if part.is_empty() || part.contains(['\\', ':', '\0']) || part.ends_with([' ', '.']) {
-                return Err(invalid(key, "需要用 / 分隔的包内相对路径"));
+        if spec.path.split('/').any(|part| {
+            part.is_empty() || part.contains(['\\', ':', '\0']) || part.ends_with([' ', '.'])
+        }) {
+            return Err(invalid(key, "需要用 / 分隔的包内相对路径"));
+        }
+        for (end, _) in spec.path.match_indices('/') {
+            if let Some(ctx) = ctx {
+                ctx.check()?;
             }
-            path.push(part);
-            if parts.peek().is_some() && !dirs.contains(&path) {
-                if !metadata(&path, &key)?.is_dir() {
-                    return Err(invalid(key, "路径中存在链接或非目录项"));
-                }
-                dirs.insert(path.clone());
+            let prefix = Path::new(&spec.path[..end]);
+            if dirs.insert(prefix) && !metadata(&directory.join(prefix), &key)?.is_dir() {
+                return Err(invalid(key, "路径中存在链接或非目录项"));
             }
         }
-        if files.contains(&path) {
+        let path = Path::new(&spec.path);
+        if !files.insert(path) {
             return Err(invalid(key, "文件已被其他项占用"));
         }
-        spec.verify(open_file(&path, &key)?, Some(field), ctx, None)?;
-        files.insert(path);
-        Ok(())
+        spec.verify(
+            open_file(&directory.join(path), &key)?,
+            Some(field),
+            ctx,
+            None,
+        )
     };
     check("structure", &manifest.structure)?;
     for (group, items) in [
@@ -337,12 +342,12 @@ fn check_files(
     }
     let io_error = |e: std::io::Error| invalid("files", e.to_string());
     for dir in &dirs {
-        for entry in fs::read_dir(dir).map_err(io_error)? {
+        for entry in fs::read_dir(directory.join(dir)).map_err(io_error)? {
             if let Some(ctx) = ctx {
                 ctx.check()?;
             }
-            let path = entry.map_err(io_error)?.path();
-            if !files.remove(&path) && !dirs.contains(&path) {
+            let path = dir.join(entry.map_err(io_error)?.file_name());
+            if !files.remove(path.as_path()) && !dirs.contains(path.as_path()) {
                 return Err(invalid("files", "包中包含未声明的文件或目录"));
             }
         }
