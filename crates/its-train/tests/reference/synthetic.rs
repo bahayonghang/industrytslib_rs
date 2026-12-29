@@ -42,7 +42,14 @@ fn four_branches_match_approved_pytorch_outputs() {
         let case = &reference["items"][ID][branch];
         let request = json!({"id": ID, "branch": branch, "inputs": case["inputs"]});
         let mut bytes = Vec::new();
-        super::run(serde_json::to_vec(&request).unwrap().as_slice(), &mut bytes).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("updated");
+        super::run(
+            serde_json::to_vec(&request).unwrap().as_slice(),
+            &mut bytes,
+            &package,
+        )
+        .unwrap();
         let actual: Value = serde_json::from_slice(&bytes).unwrap();
         let expected = &case["outputs"];
         assert!(bindings.keys().eq(expected.as_object().unwrap().keys()));
@@ -71,5 +78,31 @@ fn four_branches_match_approved_pytorch_outputs() {
             );
         }
         assert_eq!(actual["updated_prediction"], actual["reloaded_prediction"]);
+        let mut input = json!({
+            "config": {"seq_len": case["inputs"]["config"]["seq_len"], "pred_len": 2,
+                       "moving_avg": 3, "channels": case["inputs"]["channels"],
+                       "individual": case["inputs"]["individual"]},
+            "x": case["inputs"]["x"],
+        });
+        let mut prediction = Vec::new();
+        super::predict(
+            serde_json::to_vec(&input).unwrap().as_slice(),
+            &mut prediction,
+            &package,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&prediction).unwrap(),
+            actual["updated_prediction"]
+        );
+        input["weights"] = case["inputs"]["weights"].clone();
+        assert!(
+            super::predict(
+                serde_json::to_vec(&input).unwrap().as_slice(),
+                &mut prediction,
+                &package
+            )
+            .is_err()
+        );
     }
 }

@@ -3,13 +3,14 @@
 import argparse
 import hashlib
 import json
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 from build import executable, receipts
 from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
                       load, preapproved, resolve_output, save, verify, verify_freeze)
-from measure import HOST, checksum, describe, measure, statistics
+from measure import HOST, checksum, describe, measure, run, statistics
 from native import TICKETS, evaluate, expected_records, workload
 from ridge_import import IMPORT, PACKAGE
 from rules import VERSION
@@ -17,6 +18,23 @@ from rules import VERSION
 
 def current_time():
     return datetime.now(UTC).isoformat()
+
+
+def reload_dlinear(program, request, inputs, expected, scratch):
+    config = {key: inputs['config'][key] for key in ('seq_len', 'pred_len', 'moving_avg')}
+    config.update(channels=inputs['channels'], individual=inputs['individual'])
+    features = encode(dict(config=config, x=inputs['x'])).encode()
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        package = Path(folder) / 'updated'
+        saved, _, _ = run([program, '--export', package], request, scratch=scratch)
+        data, sample = measure(program, features, '--predict', package, scratch=scratch)
+    result = json.loads(data, parse_constant=_reject_number)
+    if (digest(result) != digest(expected['updated_prediction'])
+            or digest(result) != digest(expected['reloaded_prediction'])
+            or digest(json.loads(saved, object_pairs_hook=_unique, parse_constant=_reject_number)) != digest(expected)):
+        raise ValueError('独立重载与更新后的预测不一致')
+    return dict(**sample, **statistics(sample['wall_ns'], len(inputs['x']), 'windows'),
+                prediction_sha256=digest(result))
 
 
 def run_case(program, request, case, build, number, branch, *, scratch=None, args=()):
@@ -29,6 +47,9 @@ def run_case(program, request, case, build, number, branch, *, scratch=None, arg
             raise ValueError('原生结果不是非空对象')
         digest(outputs)
         cost.update(statistics(cost['wall_ns'], *workload(branch, case['inputs'])))
+        if number == 11:
+            stage = 'reload'
+            cost['reload'] = reload_dlinear(program, request, case['inputs'], outputs, scratch)
         if number == 14:
             cost['lengths'] = {}
             for length in (7, 128, 1024, 4096):

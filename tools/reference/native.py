@@ -206,6 +206,11 @@ def validate_index(root, number, records, book):
         if (build['source_sha256'], build['lock_sha256']) != committed(build['commit']):
             raise ValueError('源码或锁文件与声明的提交不符')
         _validate_cost(perf, perf.get('units'), perf.get('unit'))
+        if number == 11:
+            sample = perf.get('reload')
+            if not isinstance(sample, dict) or not re.fullmatch('[0-9a-f]{64}', sample.get('prediction_sha256', '')):
+                raise ValueError('缺少 DLinear 独立重载的预测摘要')
+            _validate_cost(sample, perf['units'], 'windows')
         if number == 14:
             if set(perf.get('lengths', {})) != {'7', '128', '1024', '4096'}:
                 raise ValueError('缺少扫描长度与峰值内存对照')
@@ -226,6 +231,10 @@ def _validate_cost(sample, units, unit):
 
 
 def validate_measurement(book, row, reference, result):
+    if row['id'] == DL:
+        checksum = row['performance']['reload']['prediction_sha256']
+        if any(digest(result['outputs'][key]) != checksum for key in ('updated_prediction', 'reloaded_prediction')):
+            raise ValueError('DLinear 独立重载预测与实测不符')
     status, errors = evaluate(book, row['id'], row['branch'], row['scenario'], reference,
                               result['outputs'], row['comparison_at'])
     if (workload(row['branch'], reference['inputs']) != (row['performance']['units'], row['performance']['unit'])

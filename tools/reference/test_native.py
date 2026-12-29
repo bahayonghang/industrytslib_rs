@@ -291,6 +291,14 @@ class NativeComparisonTest(unittest.TestCase):
             private = base / 'work/../private'
             self.assertEqual(resolve_output(base / 'work/out', private)[1], (base / 'private').resolve())
 
+    def test_dlinear_in_process_reload_alone_is_not_cross_process_evidence(self):
+        from native import validate_index
+        sources = ROOT / 'evidence'
+        rows = load(sources / 'issues/11.json')['records']
+        rows[0]['performance'].pop('reload', None)
+        with self.assertRaisesRegex(ValueError, '独立重载'):
+            validate_index(sources, 11, rows, self.book)
+
     def test_scan_receipt_cannot_relabel_the_binary_or_omit_a_peak(self):
         from native import validate_index
         sources = ROOT / 'evidence'

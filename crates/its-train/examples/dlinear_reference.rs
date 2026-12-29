@@ -7,6 +7,7 @@ mod synthetic;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{self, Read, Write};
+use std::path::Path;
 
 use candle_core::{Device, Tensor};
 use its_core::RunContext;
@@ -82,7 +83,7 @@ fn named(values: &Named) -> candle_core::Result<Value> {
     Ok(Value::Object(out))
 }
 
-fn run(reader: impl Read, writer: impl Write) -> Result<(), Box<dyn Error>> {
+fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<dyn Error>> {
     let Request { id, branch, inputs } = serde_json::from_reader(reader)?;
     let cfg = inputs.config;
     let projection = if inputs.individual {
@@ -147,10 +148,8 @@ fn run(reader: impl Read, writer: impl Write) -> Result<(), Box<dyn Error>> {
         &target,
     )?;
     let updated = model.forward(&x)?.prediction;
-    let temporary = tempfile::tempdir()?;
-    let package = temporary.path().join("updated");
-    model.save_inference(&package)?;
-    let restored = DLinear::load_inference(&package, &config)?;
+    model.save_inference(package)?;
+    let restored = DLinear::load_inference(package, &config)?;
     let reloaded = restored.forward(&x)?.prediction;
     let trace = step.forward;
     let output = json!({
@@ -171,6 +170,45 @@ fn run(reader: impl Read, writer: impl Write) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// 加载进程只收到结构和输入，不接收训练标签、初值或优化器。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prediction {
+    config: Config,
+    x: [Vec<[f32; 2]>; 1],
+}
+
+fn predict(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<dyn Error>> {
+    let Prediction { config, x: [x] } = serde_json::from_reader(reader)?;
+    if !matches!(config.seq_len, 7 | 8)
+        || x.len() != config.seq_len
+        || config.channels != ["lag_1", "current"]
+        || (config.pred_len, config.moving_avg) != (2, 3)
+    {
+        return Err("独立重载的结构或输入不符".into());
+    }
+    let model = DLinear::load_inference(package, &config)?;
+    let x = Tensor::from_vec(x.into_flattened(), (1, config.seq_len, 2), &Device::Cpu)?;
+    let prediction = model.forward(&x)?.prediction.to_vec3::<f32>()?;
+    // 与训练轨迹一样先构造 JSON 数值，避免同一 f32 在两条输出路径上采用不同的小数位。
+    serde_json::to_writer(writer, &json!(prediction))?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-    run(io::stdin().lock(), io::stdout().lock())
+    let mut args = std::env::args_os().skip(1);
+    let (reader, writer) = (io::stdin().lock(), io::stdout().lock());
+    match (args.next(), args.next(), args.next()) {
+        (None, None, None) => {
+            let temporary = tempfile::tempdir()?;
+            run(reader, writer, &temporary.path().join("updated"))
+        }
+        (Some(mode), Some(path), None) if mode == "--export" => {
+            run(reader, writer, Path::new(&path))
+        }
+        (Some(mode), Some(path), None) if mode == "--predict" => {
+            predict(reader, writer, Path::new(&path))
+        }
+        _ => Err("用法：dlinear_reference [--export 目录 | --predict 目录]".into()),
+    }
 }
