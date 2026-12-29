@@ -1,4 +1,5 @@
-use its_runtime::Registry;
+use its_models::{Descriptor, Predictor};
+use its_runtime::{Error, Registry};
 use serde_json::{Value, json};
 use std::fs;
 use std::process::Command;
@@ -27,7 +28,7 @@ partitions = ["main"]
         fs::write(package.join(path), b"abc").unwrap();
         json!({"path":path, "length":3, "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
     };
-    let manifest = json!({
+    let mut manifest = json!({
         "schema_version":1, "package_id":"fixture", "kind":"inference",
         "id":"time_series:soft_sensor:VanillaLSTM", "task":"soft_sensor",
         "implementation_version":"1", "structure_version":1, "columns":["x","y"],
@@ -54,5 +55,41 @@ partitions = ["main"]
     assert!(failed.stdout.is_empty());
     let cli_error: Value = serde_json::from_slice(&failed.stderr).unwrap();
     assert_eq!(cli_error, serde_json::to_value(err).unwrap());
+    struct First;
+    impl Predictor for First {
+        fn predict(&self, input: &[f64]) -> Result<f64, Error> {
+            input
+                .first()
+                .copied()
+                .ok_or_else(|| Error::new("shape", "input", "first", "需要一个输入"))
+        }
+    }
+    let mut registry = Registry::builtin();
+    let id = "vendor.plant:soft_sensor:First";
+    registry
+        .register_predictor(
+            Descriptor {
+                id,
+                implementation_version: "1",
+                aliases: &[],
+            },
+            || First,
+        )
+        .unwrap();
+    let runtime = registry.freeze();
+    fs::write(&project, config.replace("LSTM", id)).unwrap();
+    manifest["id"] = json!(id);
+    fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
+    assert_eq!(
+        runtime.check(&project).unwrap_err().field,
+        "partitions[0].file.sha256"
+    );
+    fs::write(package.join("weight"), b"abc").unwrap();
+    let err = runtime.check(&project).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("unsupported_package", "package.path")
+    );
+    assert_eq!(runtime.build(&project).err().unwrap().code, err.code);
     fs::remove_dir_all(dir).unwrap();
 }

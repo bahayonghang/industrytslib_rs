@@ -1,18 +1,8 @@
 use crate::Error;
+use its_models::{Descriptor, Predictor};
 use serde::Serialize;
 
-/// 规范 ID 的三个分段分别为领域、任务和名称。版本不参与名称解析。
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct Descriptor {
-    pub id: &'static str,
-    pub implementation_version: &'static str,
-    pub aliases: &'static [&'static str],
-}
-
-/// 单行数值预测扩展。声明目录项本身不会获得此能力。
-pub trait Predictor {
-    fn predict(&self, input: &[f64]) -> Result<f64, Error>;
-}
+pub(crate) const PREDICT: &str = "predict";
 
 #[derive(Debug, Serialize)]
 pub struct Capability {
@@ -26,7 +16,7 @@ pub struct Capability {
     pub unavailable: Option<&'static str>,
 }
 
-type Factory<'a> = Box<dyn Fn() -> Result<Box<dyn Predictor>, Error> + 'a>;
+type Factory<'a> = Box<dyn Fn() -> Box<dyn Predictor> + 'a>;
 
 pub(crate) struct Entry<'a> {
     pub descriptor: Descriptor,
@@ -43,7 +33,7 @@ impl Entry<'_> {
             task: self.task,
             implementation_version: self.descriptor.implementation_version,
             aliases: self.descriptor.aliases,
-            capabilities: &["predict"],
+            capabilities: &[PREDICT],
             callable: self.factory.is_some(),
             unavailable: self.factory.is_none().then_some("not_implemented"),
         }
@@ -89,12 +79,23 @@ impl<'a> Registry<'a> {
     }
 
     /// 只能为第三方命名空间添加带实际构造器的能力，不能注入可用性标记。
+    /// 工厂必须直接产出预测器，不能注册一个仅返回错误的函数。
+    ///
+    /// ```compile_fail,E0277
+    /// use its_models::Descriptor;
+    /// use its_runtime::{Error, Registry};
+    /// let desc = Descriptor { id: "vendor.example:forecasting:Empty",
+    ///     implementation_version: "1", aliases: &[] };
+    /// Registry::builtin().register_predictor(desc, || {
+    ///     Err::<(), _>(Error::new("not_implemented", "model.id", "example", "不可用"))
+    /// }).unwrap();
+    /// ```
     pub fn register_predictor<P: Predictor + 'static>(
         &mut self,
         descriptor: Descriptor,
-        factory: impl Fn() -> Result<P, Error> + 'a,
+        factory: impl Fn() -> P + 'a,
     ) -> Result<(), Error> {
-        self.insert(descriptor, Some(Box::new(move || Ok(Box::new(factory()?)))))
+        self.insert(descriptor, Some(Box::new(move || Box::new(factory()))))
     }
 
     fn insert(

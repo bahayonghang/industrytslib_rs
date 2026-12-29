@@ -3,8 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use its_core::Error;
-use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use its_core::{Error, Object};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
@@ -28,27 +27,17 @@ pub struct Expected<'a> {
     pub partitions: &'a [String],
 }
 
-// serde 默认还接受按字段位置排列的数组。清单必须显式写出每个键。
-struct Object<T>(T);
+/// 规范 ID 的三个分段分别为领域、任务和名称。
+#[derive(Debug, Clone, Copy)]
+pub struct Descriptor {
+    pub id: &'static str,
+    pub implementation_version: &'static str,
+    pub aliases: &'static [&'static str],
+}
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        struct Keys<T>(std::marker::PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for Keys<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON 对象")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        input.deserialize_map(Keys(std::marker::PhantomData))
-    }
+/// 单行数值预测扩展。声明目录项本身不会获得此能力。
+pub trait Predictor {
+    fn predict(&self, input: &[f64]) -> Result<f64, Error>;
 }
 
 #[derive(Deserialize)]

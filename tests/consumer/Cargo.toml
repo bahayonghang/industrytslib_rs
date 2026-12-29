@@ -9,5 +9,6 @@ rust-version = "1.95.0"
 publish = false
 
 [dependencies]
+its-models = { path = "../../crates/its-models", default-features = false }
 its-runtime = { path = "../../crates/its-runtime", default-features = false }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }

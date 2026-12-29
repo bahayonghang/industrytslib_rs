@@ -1,6 +1,7 @@
-use crate::registry::Entry;
-use crate::{Capability, Error, Predictor, Runtime};
-use its_models::{Expected, PackageKind, check_package};
+use crate::registry::{Entry, PREDICT};
+use crate::{Capability, Error, Runtime};
+use its_core::Object;
+use its_models::{Expected, PackageKind, Predictor, check_package};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +9,10 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 struct Project {
     schema_version: u32,
-    model: Model,
+    model: Object<Model>,
     #[serde(default)]
-    runtime: Resources,
-    package: Option<Package>,
+    runtime: Object<Resources>,
+    package: Option<Object<Package>>,
 }
 
 #[derive(Deserialize)]
@@ -40,33 +41,74 @@ struct Package {
     partitions: Vec<String>,
 }
 
-fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
-    let de = toml::de::Deserializer::parse(text).map_err(|error| {
-        let offset = error.span().map_or(0, |s| s.start);
-        let prefix = &text[..offset];
-        let line = prefix.lines().count() + usize::from(prefix.ends_with('\n'));
-        let key = text[prefix.rfind('\n').map_or(0, |n| n + 1)..]
+impl Package {
+    fn validate(&self, origin: &Path) -> Result<(), Error> {
+        let bad = |field, reason| {
+            Error::new(
+                "invalid_package_config",
+                field,
+                origin.display().to_string(),
+                reason,
+            )
+        };
+        let raw = self.path.as_os_str().as_encoded_bytes();
+        if raw.is_empty()
+            || (!self.path.is_absolute() && (self.path.has_root() || raw.get(1) == Some(&b':')))
+        {
+            return Err(bad("package.path", "需要绝对路径或相对项目文件的路径"));
+        }
+        for (field, names, required) in [
+            ("package.columns", &self.columns, true),
+            ("package.transforms", &self.transforms, false),
+            ("package.partitions", &self.partitions, true),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            if (required && names.is_empty())
+                || names
+                    .iter()
+                    .any(|name| name.trim().is_empty() || !seen.insert(name))
+            {
+                return Err(bad(field, "名称缺失、为空或重复"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// 重复键只从解析成功的前文查找。注释、多行字符串和其他语法错误不回显。
+fn syntax_field(text: &str, error: &toml::de::Error) -> String {
+    let offset = error.span().map_or(0, |span| span.start);
+    let prefix = &text[..offset];
+    let start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    if error.message().starts_with("duplicate key")
+        && let Some((key, _)) = text[start..]
             .lines()
             .next()
-            .and_then(|s| s.split_once('='))
-            .map(|(k, _)| k.trim())
-            .filter(|k| {
-                !k.is_empty()
-                    && k.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "_- .".contains(c))
-            });
-        let section = prefix
-            .lines()
-            .rev()
-            .find_map(|s| s.trim().strip_prefix('[')?.strip_suffix(']'));
-        let field = match (section, key) {
-            (Some(table), Some(k)) => format!("{table}.{k}"),
-            (None, Some(k)) => k.to_owned(),
-            _ => format!("line {}", line.max(1)),
-        };
+            .and_then(|line| line.split_once('='))
+        && let Ok(table) = toml::from_str::<toml::Table>(&text[..start])
+    {
+        let key = key.trim();
+        if table.contains_key(key) {
+            return key.to_owned();
+        }
+        for section in ["model", "runtime", "package"] {
+            if table.get(section).and_then(|s| s.get(key)).is_some() {
+                return format!("{section}.{key}");
+            }
+        }
+    }
+    format!(
+        "line {} column {}",
+        text[..start].lines().count() + 1,
+        text[start..offset].chars().count() + 1
+    )
+}
+
+fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
+    let de = toml::de::Deserializer::parse(text).map_err(|error| {
         Error::new(
             "invalid_toml",
-            field,
+            syntax_field(text, &error),
             origin.display().to_string(),
             "TOML 语法错误或重复键",
         )
@@ -104,33 +146,26 @@ impl<'a> Runtime<'a> {
 
     /// origin 指向声明项目的文件，包路径相对此文件解析。
     pub fn check_str(&self, text: &str, origin: &Path) -> Result<Capability, Error> {
-        Ok(self.resolve(text, origin)?.0.describe())
+        let (entry, _) = self.resolve(text, origin)?;
+        Ok(entry.describe())
     }
 
     /// 只构造无包的第三方预测器，包清单预验不能代替加载器。
     pub fn build(&self, path: impl AsRef<Path>) -> Result<Box<dyn Predictor>, Error> {
         let path = path.as_ref();
-        let (entry, has_package) = self.resolve(&read_project(path)?, path)?;
+        let (entry, key) = self.resolve(&read_project(path)?, path)?;
         let factory = entry.factory.as_ref().ok_or_else(|| {
             Error::new(
                 "not_implemented",
-                "model.id",
+                key,
                 path.display().to_string(),
                 "只有目录说明，没有预测工厂",
             )
         })?;
-        if has_package {
-            return Err(Error::new(
-                "unsupported_package",
-                "package.path",
-                path.display().to_string(),
-                "该工厂不支持加载模型包",
-            ));
-        }
-        factory()
+        Ok(factory())
     }
 
-    fn resolve(&self, text: &str, origin: &Path) -> Result<(&Entry<'a>, bool), Error> {
+    fn resolve(&self, text: &str, origin: &Path) -> Result<(&Entry<'a>, &'static str), Error> {
         let project = parse(text, origin)?;
         let err =
             |code, field, reason| Error::new(code, field, origin.display().to_string(), reason);
@@ -141,7 +176,7 @@ impl<'a> Runtime<'a> {
                 "仅支持项目格式 1",
             ));
         }
-        let model = project.model;
+        let Object(model) = project.model;
         let (id, key) = match (model.id.as_deref(), model.name.as_deref()) {
             (Some(id), None) => (id, "model.id"),
             (None, Some(name)) => (name, "model.name"),
@@ -173,14 +208,14 @@ impl<'a> Runtime<'a> {
                     "未注册该实现版本",
                 )
             })?;
-        if model.capability != "predict" {
+        if model.capability != PREDICT {
             return Err(err(
                 "unsupported_capability",
                 "model.capability",
                 "该目录项没有所请求的能力",
             ));
         }
-        match project.runtime.device.as_deref() {
+        match project.runtime.0.device.as_deref() {
             None | Some("cpu") => (),
             Some("cuda") => {
                 return Err(err(
@@ -191,10 +226,8 @@ impl<'a> Runtime<'a> {
             }
             _ => return Err(err("invalid_device", "runtime.device", "未知设备")),
         }
-        if let Some(package) = &project.package {
-            if package.path.as_os_str().is_empty() {
-                return Err(err("missing_field", "package.path", "包目录不能为空"));
-            }
+        if let Some(Object(package)) = project.package {
+            package.validate(origin)?;
             let directory = origin.parent().unwrap_or(Path::new("")).join(&package.path);
             check_package(
                 &directory,
@@ -208,8 +241,15 @@ impl<'a> Runtime<'a> {
                     partitions: &package.partitions,
                 },
             )?;
+            if entry.factory.is_some() {
+                return Err(err(
+                    "unsupported_package",
+                    "package.path",
+                    "该工厂不支持加载模型包",
+                ));
+            }
         }
-        Ok((entry, project.package.is_some()))
+        Ok((entry, key))
     }
 }
 

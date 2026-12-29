@@ -4,4 +4,4 @@ mod config;
 mod registry;
 
 pub use its_core::Error;
-pub use registry::{Capability, Descriptor, Predictor, Registry, Runtime};
+pub use registry::{Capability, Registry, Runtime};

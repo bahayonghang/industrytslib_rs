@@ -1,6 +1,7 @@
 //! SDK 与命令行共享的结构化诊断。原因不包含输入值或配置原文。
 
-use serde::Serialize;
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
 #[derive(Debug, Serialize)]
@@ -38,3 +39,27 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// 共享配置与清单都要求具名字段，禁止 serde 把位置数组当成结构体。
+#[derive(Default)]
+pub struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Keys<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Keys<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("具名字段")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        input.deserialize_map(Keys(std::marker::PhantomData))
+    }
+}

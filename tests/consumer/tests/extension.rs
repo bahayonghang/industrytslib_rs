@@ -1,4 +1,5 @@
-use its_runtime::{Descriptor, Error, Predictor, Registry};
+use its_models::{Descriptor, Predictor};
+use its_runtime::{Error, Registry};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -26,7 +27,7 @@ fn extension_dispatches_by_task_and_constructs_only_after_preflight() {
     registry
         .register_predictor(FORECAST, || {
             builds.fetch_add(1, Ordering::SeqCst);
-            Ok(Offset(4.0))
+            Offset(4.0)
         })
         .unwrap();
     registry
@@ -36,7 +37,7 @@ fn extension_dispatches_by_task_and_constructs_only_after_preflight() {
                 aliases: &[],
                 ..FORECAST
             },
-            || Ok(Offset(-4.0)),
+            || Offset(-4.0),
         )
         .unwrap();
     let runtime = registry.freeze();
@@ -70,6 +71,12 @@ capability = "predict"
     fs::write(&file, format!("{config}task = 'soft_sensor'")).unwrap();
     assert_eq!(runtime.build(&file).unwrap().predict(&[3.0]).unwrap(), -1.0);
     assert_eq!(builds.load(Ordering::SeqCst), 1);
+    fs::write(
+        &file,
+        include_str!("../project.toml").replace("id =", "name ="),
+    )
+    .unwrap();
+    assert_eq!(runtime.build(&file).err().unwrap().field, "model.name");
     fs::remove_file(file).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -77,7 +84,7 @@ capability = "predict"
 #[test]
 fn extension_cannot_overwrite_or_capture_an_alias() {
     let mut registry = Registry::builtin();
-    let factory = || Ok(Offset(1.0));
+    let factory = || Offset(1.0);
     registry.register_predictor(FORECAST, factory).unwrap();
     assert_eq!(
         registry
