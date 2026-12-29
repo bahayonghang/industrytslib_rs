@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "upstream": "6e4c6938bb58fdf5f7d747aea1da39b2f36c7254",
+  "date": "2026-12-29",
+  "files": {
+    "issues/2.json": "d28fc11af7b6850bfbc5c34fe00500e3dcb5451f52f97ff5cb82377342ba7633",
+    "issues/3.json": "885e197385671188f8b82d83ac209f42115d976837155089f7f8f3feb7f00b22",
+    "references/catalog-core.json": "77db1f2c5ef64b479a073acb794618367a0766af0109d398ca0ba5c252aadef7",
+    "references/catalog-optional.json": "69ddbd2bea59b8d534336e74af95a3469525c7d3e2995f7c1b086f9293ebea4b",
+    "references/extra-sources.json": "a347004c4f45cd82b51b22b26072a0bdd3c65a3d8a8d1d3d0b1918b0c1a497a4",
+    "references/native-config.json": "ed728599e3090ccd1798d9d70e188149e8d089c702d35922ae3cdf84345645ab",
+    "references/synthetic.json": "44e8834ef95c645727bff2150132d595033f2a6f4c67cc3a4e0af2d187e41f6a",
+    "rules/4.0.1-p1-candidate-1.json": "6a73c8b8414c4c2188cfd4ee3e53b2e2c54c180fb17aab2d4816ca6293e69817"
+  },
+  "replay": {
+    "runs": 2,
+    "result": "byte_identical",
+    "artifacts": [
+      "synthetic.joblib",
+      "yangquan.json",
+      "synthetic.json",
+      "3.json"
+    ]
+  }
+}
