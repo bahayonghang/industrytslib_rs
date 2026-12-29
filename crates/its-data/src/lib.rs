@@ -1,5 +1,6 @@
 //! 数据源的能力声明不随读请求、文件后缀或凭据自动升级。
 use its_core::{Error, RunContext};
+pub mod live;
 mod snapshot;
 pub use snapshot::{Observation, Reading, Scan, Signal, Snapshot, SnapshotBuilder};
 

@@ -38,7 +38,7 @@ pub enum Reading {
 }
 
 /// 一个版本是一组同时发布的测点。不同发布时间的化验用独立源。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Observation {
     pub sample_id: u64,
     pub revision_id: u64,
