@@ -1,0 +1,230 @@
+//! 按采样顺序处理单列数据。每个实体、测点和连续工况段单独维护状态。
+
+use its_core::Error;
+use serde::{Deserialize, Serialize};
+
+mod average;
+use average::{Exponential, Simple, Weighted};
+mod difference;
+use difference::Difference;
+pub use difference::DifferenceInfo;
+
+/// 只使用当前行及历史行。每列独立选择变换，未选列不经过变换。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Transform {
+    /// 连续填补最多 `limit` 个采样点；`None` 不限制长度。
+    ForwardFill { limit: Option<usize> },
+    /// 逐次普通差分后，若指定大于 1 的周期，再做一次季节差分。
+    Difference {
+        order: usize,
+        seasonal_periods: Option<usize>,
+    },
+    /// 自动定阶需要平稳性检验，不允许当作普通一阶差分。
+    AutoDifference,
+    /// 非居中简单移动平均，窗口不完整时输出缺失。
+    Simple { window: usize },
+    /// 窗宽就是权重个数，从最早的观测到当前行排列。
+    Weighted { weights: Vec<f64> },
+    /// 指数平均，`adjust` 指定是否按累计有效权重归一化。
+    Exponential { alpha: f64, adjust: bool },
+}
+
+/// 原始缺失、实际填补和输出可用性是三个独立的判断。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub value: Option<f64>,
+    pub original_missing: bool,
+    pub filled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum History {
+    Forward { last: Option<f64>, filled: usize },
+    Difference(Difference),
+    Simple(Simple),
+    Weighted(Weighted),
+    Exponential(Exponential),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    version: u32,
+    transform: Transform,
+    history: History,
+}
+
+/// 流独占的增量状态。用 serde 保存及重载，恢复时核对版本、配置与历史。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Checkpoint")]
+pub struct ColumnState(Checkpoint);
+
+const VERSION: u32 = 1;
+
+fn invalid(field: &'static str, reason: &'static str) -> Error {
+    Error::new("invalid_preprocess", field, "its-preprocess", reason)
+}
+
+impl Transform {
+    /// 对齐显式窗宽与权重个数。未指定权重时，按从旧到新 1 到窗宽的线性权重计算。
+    pub fn weighted(window: usize, weights: Option<Vec<f64>>) -> Result<Self, Error> {
+        let weights = match weights {
+            Some(weights) if weights.len() != window => {
+                return Err(invalid("weights", "权重个数与窗口长度不匹配"));
+            }
+            Some(weights) => weights,
+            None => {
+                let mut weights = Vec::new();
+                weights
+                    .try_reserve_exact(window)
+                    .map_err(|_| invalid("window", "无法分配窗口权重"))?;
+                weights.extend((1..=window).map(|n| n as f64));
+                weights
+            }
+        };
+        Ok(Self::Weighted { weights })
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Difference {
+                seasonal_periods: Some(0),
+                ..
+            } => Err(invalid("seasonal_periods", "季节周期必须大于零")),
+            Self::Simple { window: 0 } => Err(invalid("window", "窗口长度必须大于零")),
+            Self::Exponential { alpha, .. } if !(*alpha > 0. && *alpha <= 1.) => {
+                Err(invalid("alpha", "指数平滑系数必须在 (0,1] 内"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl TryFrom<Checkpoint> for ColumnState {
+    type Error = Error;
+
+    fn try_from(checkpoint: Checkpoint) -> Result<Self, Error> {
+        if checkpoint.version != VERSION {
+            return Err(invalid("version", "不支持此增量状态版本"));
+        }
+        checkpoint.transform.validate()?;
+        let valid = match (&checkpoint.transform, &checkpoint.history) {
+            (Transform::Simple { window }, History::Simple(mean)) => mean.matches(*window),
+            (Transform::Weighted { weights }, History::Weighted(mean)) => mean.matches(weights),
+            (Transform::Exponential { adjust, .. }, History::Exponential(mean)) => {
+                mean.matches(*adjust)
+            }
+            (
+                Transform::Difference {
+                    order,
+                    seasonal_periods,
+                },
+                History::Difference(diff),
+            ) => diff.matches(*order, *seasonal_periods),
+            (Transform::ForwardFill { limit }, History::Forward { last, filled }) => {
+                last.is_none_or(f64::is_finite)
+                    && (*filled == 0 || last.is_some() && limit.is_some_and(|n| *filled <= n))
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid("history", "历史状态与变换配置不符"));
+        }
+        Ok(Self(checkpoint))
+    }
+}
+
+impl ColumnState {
+    /// 新工况段从空历史开始；分块边界不应重建状态。
+    pub fn new(transform: Transform) -> Result<Self, Error> {
+        transform.validate()?;
+        let history = match &transform {
+            Transform::Simple { .. } => History::Simple(Simple::default()),
+            Transform::Weighted { weights } => History::Weighted(Weighted::new(weights)?),
+            Transform::Exponential { .. } => History::Exponential(Exponential::default()),
+            Transform::Difference { .. } => History::Difference(Difference::default()),
+            Transform::AutoDifference => {
+                return Err(Error::new(
+                    "unsupported_preprocess",
+                    "order",
+                    "its-preprocess",
+                    "不支持自动定阶",
+                ));
+            }
+            Transform::ForwardFill { .. } => History::Forward {
+                last: None,
+                filled: 0,
+            },
+        };
+        Ok(Self(Checkpoint {
+            version: VERSION,
+            transform,
+            history,
+        }))
+    }
+
+    pub fn transform(&self) -> &Transform {
+        &self.0.transform
+    }
+
+    /// 返回截至当前行的实际有效长度及损失行数，包含前面已处理的分块。
+    pub fn difference_info(&self, column: &str) -> Option<DifferenceInfo> {
+        match (self.transform(), &self.0.history) {
+            (
+                Transform::Difference {
+                    order,
+                    seasonal_periods,
+                },
+                History::Difference(diff),
+            ) => Some(diff.info(column, *order, *seasonal_periods)),
+            _ => None,
+        }
+    }
+
+    /// `None` 表示未观测，非有限值不是缺失标记。
+    pub fn update(&mut self, value: Option<f64>) -> Result<Point, Error> {
+        if value.is_some_and(|v| !v.is_finite()) {
+            return Err(invalid("value", "观测值不是有限数"));
+        }
+        let original_missing = value.is_none();
+        let output = match (&self.0.transform, &mut self.0.history) {
+            (Transform::Simple { window }, History::Simple(mean)) => mean.update(value, *window)?,
+            (Transform::Weighted { weights }, History::Weighted(mean)) => {
+                mean.update(value, weights)?
+            }
+            (Transform::Exponential { alpha, adjust }, History::Exponential(mean)) => {
+                mean.update(value, *alpha, *adjust)?
+            }
+            (
+                Transform::Difference {
+                    order,
+                    seasonal_periods,
+                },
+                History::Difference(diff),
+            ) => diff.update(value, *order, *seasonal_periods)?,
+            (Transform::ForwardFill { limit }, History::Forward { last, filled }) => {
+                if value.is_some() {
+                    *last = value;
+                    *filled = 0;
+                    value
+                } else if last.is_none() || limit.is_some_and(|n| *filled >= n) {
+                    None
+                } else {
+                    // 无上限时不需要维护可能无限增长的计数。
+                    if limit.is_some() {
+                        *filled += 1;
+                    }
+                    *last
+                }
+            }
+            _ => unreachable!("构造和重载时已验证变换与历史匹配"),
+        };
+        Ok(Point {
+            value: output,
+            original_missing,
+            filled: original_missing && output.is_some(),
+        })
+    }
+}
