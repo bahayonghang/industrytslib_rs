@@ -53,6 +53,20 @@ class NativeComparisonTest(unittest.TestCase):
             self.assertEqual(resolve_output(base / 'public', base / 'private'),
                              ((base / 'public').resolve(), (base / 'private').resolve()))
 
+    def test_scan_receipt_cannot_relabel_the_binary_or_omit_a_peak(self):
+        from native import validate_index
+        sources = ROOT / 'evidence'
+        receipt = load(sources / 'issues/14.json')['records']
+        for change in (lambda r: r.update(features=['cuda']),
+                       lambda r: r.update(implementation_version='4.0.1'),
+                       lambda r: r.update(platform='linux-x86_64' if r['platform'].startswith('win') else 'win32-AMD64'),
+                       lambda r: r['performance'].pop('binary_sha256'),
+                       lambda r: r['performance']['lengths']['128']['peak_bytes'].pop()):
+            records = copy.deepcopy(receipt)
+            change(records[0])
+            with self.subTest(receipt=records[0]['platform']), self.assertRaises(ValueError):
+                validate_index(sources, 14, records, self.book)
+
     def test_report_cannot_claim_a_pass_by_resealing_a_changed_native_value(self):
         sources = ROOT / 'evidence'
         with tempfile.TemporaryDirectory() as temp:

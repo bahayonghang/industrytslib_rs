@@ -10,7 +10,7 @@ from pathlib import Path
 from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
                       load, preapproved, resolve_output, save, verify, verify_freeze)
 from measure import describe, measure
-from native import CAPABILITIES, EXAMPLES, TICKETS, evaluate, expected_records
+from native import CAPABILITIES, EXAMPLES, SDK_VERSION, TICKETS, evaluate, expected_records
 from rules import VERSION
 
 
@@ -51,8 +51,7 @@ def collect(root, binary, public, private, number, book):
         cmd = f'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue {number}'
         if controlled:
             cmd += ' --controlled "$PRIVATE"'
-        records.append({**source, **metadata, 'capability': capability, 'implementation_version': '0.1.0',
-                        'applicability': 'CPU 短序列扫描，不含整模型' if number == 14 else f'{scenario}/{branch}',
+        records.append({**source, **metadata, 'capability': capability, 'implementation_version': SDK_VERSION,
                         'features': [], 'approval': book['approval'], 'command': cmd,
                         'status': status, 'error': errors, 'reason': None if status == 'passed' else '未通过预批判定',
                         'result': f'controlled:{private_name}' if controlled else f'runs/{number}.json',
