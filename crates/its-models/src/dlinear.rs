@@ -1,6 +1,7 @@
 //! DLinear 的 CPU float32 预测与可微前向。参数行是预测步，列是历史步。
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 use std::sync::Arc;
 
 use candle_core::{CpuStorage, Device, Module, Result, Storage, Tensor, Var};
@@ -17,6 +18,10 @@ pub use prediction::{Backward, Pending, Prediction};
 
 pub const ID: &str = "time_series:forecasting:DLinear";
 pub type Named = BTreeMap<String, Tensor>;
+
+const SEASONAL: &str = "Linear_Seasonal";
+const TREND: &str = "Linear_Trend";
+const KEY_CAPACITY: usize = SEASONAL.len() + ".0.weight".len() + usize::MAX.ilog10() as usize;
 
 /// 借用张量，不交出可通过 Candle 原地写入的句柄。数值按逻辑维度拷出。
 #[derive(Clone, Copy)]
@@ -102,9 +107,9 @@ struct Forward {
 #[derive(Clone)]
 pub struct DLinear {
     config: Arc<Config>,
-    parameters: Named,
-    seasonal: Vec<Linear>,
-    trend: Vec<Linear>,
+    // 选优和回滚只保留引用；映射、键和投影数组随最后一个模型引用一起释放。
+    parameters: Arc<Named>,
+    layers: Arc<[Vec<Linear>; 2]>,
 }
 
 impl DLinear {
@@ -138,41 +143,40 @@ impl DLinear {
         if parameters.len() != 4 * count {
             candle_core::bail!("DLinear 具名参数数量与投影配置不符")
         }
-        let mut parameter = |name: String, shape: &[usize]| -> Result<Tensor> {
-            let Some(value) = parameters.get_mut(&name) else {
-                candle_core::bail!("缺少参数 {name}")
+        let mut name = String::with_capacity(KEY_CAPACITY);
+        let mut parameter =
+            |branch: &str, i: usize, suffix: &str, shape: &[usize]| -> Result<Tensor> {
+                name.clear();
+                name.push_str(branch);
+                if config.individual {
+                    write!(name, ".{i}").unwrap();
+                }
+                name.push_str(suffix);
+                let Some(value) = parameters.get_mut(&name) else {
+                    candle_core::bail!("缺少参数 {name}")
+                };
+                if value.dims() != shape {
+                    candle_core::bail!("参数 {name} 的维度不符")
+                }
+                check_finite(value)?;
+                *value = Var::from_tensor(&value.detach())?.into_inner();
+                Ok(value.clone())
             };
-            if value.dims() != shape {
-                candle_core::bail!("参数 {name} 的维度不符")
-            }
-            check_finite(value)?;
-            *value = Var::from_tensor(&value.detach())?.into_inner();
-            Ok(value.clone())
-        };
         let mut layers = |branch: &str| -> Result<Vec<Linear>> {
-            (0..count)
-                .map(|i| {
-                    let prefix = if config.individual {
-                        format!("{branch}.{i}")
-                    } else {
-                        branch.into()
-                    };
-                    let weight = parameter(
-                        format!("{prefix}.weight"),
-                        &[config.pred_len, config.seq_len],
-                    )?;
-                    let bias = parameter(format!("{prefix}.bias"), &[config.pred_len])?;
-                    Ok(Linear::new(weight, Some(bias)))
-                })
-                .collect()
+            let mut layers = Vec::with_capacity(count);
+            for i in 0..count {
+                let weight = parameter(branch, i, ".weight", &[config.pred_len, config.seq_len])?;
+                let bias = parameter(branch, i, ".bias", &[config.pred_len])?;
+                layers.push(Linear::new(weight, Some(bias)));
+            }
+            Ok(layers)
         };
-        let seasonal = layers("Linear_Seasonal")?;
-        let trend = layers("Linear_Trend")?;
+        let seasonal = layers(SEASONAL)?;
+        let trend = layers(TREND)?;
         Ok(Self {
             config,
-            parameters,
-            seasonal,
-            trend,
+            parameters: Arc::new(parameters),
+            layers: Arc::new([seasonal, trend]),
         })
     }
 
@@ -218,7 +222,7 @@ impl DLinear {
 
     /// 仅为具名权重分区；不含优化器和训练进度。
     pub fn encode(&self) -> Result<Vec<u8>> {
-        Ok(safetensors::serialize(&self.parameters, None)?)
+        Ok(safetensors::serialize(self.parameters.as_ref(), None)?)
     }
 
     pub fn decode(config: Config, bytes: &[u8]) -> Result<Self> {
@@ -242,11 +246,10 @@ impl DLinear {
                 .reshape((batch, channels, self.config.pred_len))?
                 .t();
         }
-        let columns = layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| apply(layer, &x.narrow(2, i, 1)?.squeeze(2)?.contiguous()?))
-            .collect::<Result<Vec<_>>>()?;
+        let mut columns = Vec::with_capacity(channels);
+        for (i, layer) in layers.iter().enumerate() {
+            columns.push(apply(layer, &x.narrow(2, i, 1)?.squeeze(2)?.contiguous()?)?);
+        }
         Tensor::stack(&columns, 2)
     }
 
@@ -257,8 +260,9 @@ impl DLinear {
         }
         check_finite(input)?;
         let parts = moving_average(input, self.config.moving_avg)?;
-        let seasonal_projection = self.project(&parts.residual, &self.seasonal, train)?;
-        let trend_projection = self.project(&parts.trend, &self.trend, train)?;
+        let [seasonal, trend] = self.layers.as_ref();
+        let seasonal_projection = self.project(&parts.residual, seasonal, train)?;
+        let trend_projection = self.project(&parts.trend, trend, train)?;
         let prediction = seasonal_projection.add(&trend_projection)?;
         check_finite(&prediction)?;
         Ok(Forward {
@@ -289,7 +293,7 @@ impl DLinear {
         };
         let input_gradient = gradient(&x)?;
         let mut gradients = Named::new();
-        for (name, value) in &self.parameters {
+        for (name, value) in self.parameters.iter() {
             gradients.insert(name.clone(), gradient(value)?);
         }
         forward.parts.padded = forward.parts.padded.detach();

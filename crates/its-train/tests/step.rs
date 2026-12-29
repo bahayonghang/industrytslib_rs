@@ -53,6 +53,54 @@ fn scalar_batch_fits_but_its_padded_window_exceeds_the_request()
 }
 
 #[test]
+fn individual_momentum_reserves_named_parameters_before_updating()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut config = scalar_model(1)?.config().clone();
+    config.individual = true;
+    config.channels = (0..1024).map(|i| format!("ch{i}")).collect();
+    let mut weights = Named::new();
+    for i in 0..1024 {
+        for branch in ["Linear_Trend", "Linear_Seasonal"] {
+            weights.insert(
+                format!("{branch}.{i}.weight"),
+                Tensor::new(&[[1f32]], &Device::Cpu)?,
+            );
+            weights.insert(
+                format!("{branch}.{i}.bias"),
+                Tensor::new(&[0f32], &Device::Cpu)?,
+            );
+        }
+    }
+    let mut model = DLinear::from_named(config, weights)?;
+    let initial = model.clone();
+    let mut optimizer = Sgd::new(0.1, 0.8)?;
+    let x = Tensor::from_vec(vec![1f32; 1024], (1, 1, 1024), &Device::Cpu)?;
+    let target = Tensor::from_vec(vec![0f32; 1024], (1, 1, 1024), &Device::Cpu)?;
+    let limited = RunContext::new(200 * 1024, None);
+    let error = optimizer
+        .step(&limited, &mut model, &x, &target)
+        .err()
+        .expect("逐列参数和动量超限");
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(limited.peak_bytes(), 0);
+    assert!(initial.same_parameters(&model));
+    let run = RunContext::new(1 << 26, None);
+    let result = optimizer.step(&run, &mut model, &x, &target)?;
+    assert_eq!(
+        result
+            .gradient("Linear_Trend.1023.bias")
+            .unwrap()
+            .to_vec1()?,
+        [2. / 1024.]
+    );
+    let keys = result.gradients().map(|(k, _)| k.len()).sum::<usize>();
+    assert!(run.used_bytes() >= keys + 4096 * size_of::<Tensor>() + 1024 * 11 * size_of::<f32>());
+    drop(result);
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn updating_does_not_duplicate_large_channel_names() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = scalar_model(1)?.config().clone();
     config.channels = vec!["x".repeat(1 << 20)];
@@ -103,8 +151,11 @@ fn step_reserves_backprop_before_mutation_and_charges_the_result()
         assert_eq!(model.encode()?, before);
     }
     let actual = optimizer.step(&run, &mut model, &x, &target)?;
-    assert_eq!(run.used_bytes(), result_bytes);
-    assert!(run.peak_bytes() > result_bytes);
+    // 数值外还保留按名查询梯度的映射和键。
+    assert!(
+        run.used_bytes() >= result_bytes + actual.gradients().map(|(k, _)| k.len()).sum::<usize>()
+    );
+    assert!(run.peak_bytes() > run.used_bytes());
     let expected = control.step(&RunContext::new(1 << 20, None), &mut reference, &x, &target)?;
     assert_eq!(actual.loss(), expected.loss());
     assert_eq!(model.encode()?, reference.encode()?);

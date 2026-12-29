@@ -188,7 +188,7 @@ impl Trainer {
         settings: Settings,
     ) -> Result<Self, Error> {
         run.check()?;
-        let _snapshot = run.reserve(workspace::snapshot(&data, Some(model.config()))?)?;
+        let _snapshot = run.reserve(workspace::snapshot(&data, Some(&model))?)?;
         Self::initialize(run, model, data, settings)
     }
 
@@ -236,7 +236,7 @@ impl Trainer {
     /// }
     /// ```
     pub fn velocity(&self) -> NamedView<'_> {
-        NamedView::from(&self.optimizer.velocity)
+        NamedView::from(self.optimizer.velocity.as_ref())
     }
 
     fn samples(&self) -> usize {
@@ -265,11 +265,14 @@ impl Trainer {
         let number = self.completed + 1;
         self.checked_position(number)?;
         let plan = workspace::epoch(
-            self.model.config(),
+            &self.model,
             &self.data,
             self.settings,
-            !self.optimizer.velocity.is_empty(),
-            self.best.as_ref().is_some_and(|b| b.epoch < self.completed),
+            &self.optimizer.velocity,
+            self.best
+                .as_ref()
+                .filter(|b| b.epoch < self.completed)
+                .map(|b| &b.model),
         )?;
         let mut workspace = Workspace::reserve(run, plan.peak)?;
         let permit = workspace.split_off(plan.result)?;

@@ -4,7 +4,7 @@ use std::path::Path;
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use serde_json::{Value, json};
 
-use super::{Config, DLinear, ID, Named};
+use super::{Config, DLinear, ID, Named, workspace};
 use crate::{
     Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
     payload::{encode, payload, read_object, write},
@@ -20,9 +20,24 @@ fn io(error: std::io::Error) -> Error {
 }
 
 // 解析具名字段和字符串列表时，原文、解码暂存和未填满的数组同时存在。
-fn structure(directory: &Path, file: &FileSpec, ctx: &RunContext) -> Result<Config, Error> {
-    let _permit = ctx.reserve((file.length as usize).saturating_mul(2 * size_of::<String>()))?;
-    read_object(directory, file, "structure", ctx)
+fn structure(
+    directory: &Path,
+    file: &FileSpec,
+    ctx: &RunContext,
+) -> Result<(Config, MemoryPermit), Error> {
+    let mut permit = ctx.reserve((file.length as usize).saturating_mul(2 * size_of::<String>()))?;
+    let config: Config = read_object(directory, file, "structure", ctx)?;
+    // 当前模型和最佳模型只持有同一份结构。
+    let bytes = size_of::<Config>()
+        + 2 * size_of::<usize>()
+        + config.channels.capacity() * size_of::<String>()
+        + config.channels.iter().map(String::capacity).sum::<usize>();
+    Ok((config, permit.split_off(bytes)?))
+}
+
+struct Partition {
+    _data: MemoryPermit,
+    _index: MemoryPermit,
 }
 
 fn tensors<T>(
@@ -31,7 +46,8 @@ fn tensors<T>(
     field: &str,
     ctx: &RunContext,
     decode: impl FnOnce(&[u8]) -> candle_core::Result<T>,
-) -> Result<(T, MemoryPermit), Error> {
+    index: impl FnOnce(&T) -> std::num::Saturating<usize>,
+) -> Result<(T, Partition), Error> {
     let error = || {
         Error::new(
             "invalid_package",
@@ -49,12 +65,15 @@ fn tensors<T>(
     if header > file.length - 8 {
         return Err(error());
     }
-    let _metadata = ctx.reserve((header as usize).saturating_mul(2 * size_of::<String>()))?;
+    let mut metadata = ctx.reserve((header as usize).saturating_mul(2 * size_of::<String>()))?;
     let result = decode(&bytes).map_err(|_| error())?;
     ctx.check()?;
-    // 分区已经解码但后续分区尚未开始，交接底层数值区许可而不释放后重抢。
-    let data = size - 8 - header as usize;
-    Ok((result, buffer.split_off(data)?))
+    // 后续分区解码时，数值、键、映射和列投影仍由本分区持有。
+    let retained = Partition {
+        _data: buffer.split_off(size - 8 - header as usize)?,
+        _index: metadata.split_off(workspace::bytes(index(&result))?)?,
+    };
+    Ok((result, retained))
 }
 
 fn identity(directory: &Path) -> Result<&str, Error> {
@@ -70,7 +89,9 @@ pub struct TrainingPackage {
     best: DLinear,
     velocity: Named,
     state: Value,
-    _reservation: [MemoryPermit; 4],
+    _partitions: [Partition; 3],
+    _structure: MemoryPermit,
+    _state: MemoryPermit,
 }
 
 impl TrainingPackage {
@@ -88,7 +109,8 @@ struct Bundle {
     model: DLinear,
     manifest: Manifest,
     _manifest: Option<MemoryPermit>,
-    weights: MemoryPermit,
+    weights: Partition,
+    _structure: MemoryPermit,
 }
 
 struct Training<'a> {
@@ -222,6 +244,7 @@ impl DLinear {
             manifest,
             _manifest,
             weights,
+            _structure,
         } = Self::load_bundle(
             directory,
             &expected(
@@ -242,12 +265,17 @@ impl DLinear {
                     candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?;
                 model.with_parameters(weights.into_iter().collect())
             },
+            workspace::model_index,
         )?;
         let files = manifest
             .training_state
             .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
-        let (velocity, velocity_permit) =
-            tensors(directory, &files.optimizer.0, "optimizer", ctx, |bytes| {
+        let (velocity, velocity_permit) = tensors(
+            directory,
+            &files.optimizer.0,
+            "optimizer",
+            ctx,
+            |bytes| {
                 let velocity: Named =
                     candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?
                         .into_iter()
@@ -263,7 +291,9 @@ impl DLinear {
                     super::check_finite(value)?;
                 }
                 Ok(velocity)
-            })?;
+            },
+            workspace::named_index,
+        )?;
         let sections = [
             ("scheduler", files.scheduler),
             ("scaler", files.scaler),
@@ -299,7 +329,9 @@ impl DLinear {
             best,
             velocity,
             state,
-            _reservation: [weights, best_permit, velocity_permit, state_permit],
+            _partitions: [weights, best_permit, velocity_permit],
+            _structure,
+            _state: state_permit,
         })
     }
 
@@ -316,7 +348,7 @@ impl DLinear {
         if manifest.package_id != identity(directory)? {
             return Err(invalid("package_id", "包目录与发布标识不符"));
         }
-        let structure = structure(directory, &manifest.structure.0, ctx)?;
+        let (structure, _structure) = structure(directory, &manifest.structure.0, ctx)?;
         if structure != *config {
             return Err(Error::new(
                 "invalid_package",
@@ -331,12 +363,14 @@ impl DLinear {
             "weights",
             ctx,
             |bytes| Self::decode(structure, bytes),
+            workspace::model_index,
         )?;
         Ok(Bundle {
             model,
             manifest,
             _manifest: permit,
             weights,
+            _structure,
         })
     }
 }

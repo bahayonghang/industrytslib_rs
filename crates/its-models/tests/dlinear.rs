@@ -189,7 +189,9 @@ fn independent_backward_reserves_before_computing_and_returns_only_values()
         result.gradient("Linear_Trend.bias").unwrap().to_vec1()?,
         [3.]
     );
-    assert_eq!(run.used_bytes(), (8 + 8 + 6 + 4 + 6) * size_of::<f32>());
+    let retained = run.used_bytes();
+    let keys = result.gradients().map(|(k, _)| k.len()).sum::<usize>();
+    assert!(retained >= (8 + 8 + 6 + 4 + 6) * size_of::<f32>() + keys);
     drop(result);
     assert_eq!(run.used_bytes(), 0);
     // 优化器借用的工作区仍须校验整块数据，且扣除已导出结果后不能继续按原峰值复用。
@@ -205,7 +207,7 @@ fn independent_backward_reserves_before_computing_and_returns_only_values()
     );
     drop(workspace);
     assert_eq!(result.input_gradient().to_vec3()?, [[[1., 2.], [0., 0.]]]);
-    assert_eq!(run.used_bytes(), (8 + 8 + 6 + 4 + 6) * size_of::<f32>());
+    assert_eq!(run.used_bytes(), retained);
     drop(result);
     run.cancel();
     assert_eq!(
@@ -213,6 +215,32 @@ fn independent_backward_reserves_before_computing_and_returns_only_values()
         "cancelled"
     );
     assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn prediction_counts_retained_key_capacity_not_just_name_length()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut weights = Named::new();
+    for branch in ["Linear_Trend", "Linear_Seasonal"] {
+        let mut name = String::with_capacity(1 << 16);
+        write!(name, "{branch}.weight")?;
+        weights.insert(name, Tensor::new(&[[1f32]], &Device::Cpu)?);
+        weights.insert(
+            format!("{branch}.bias"),
+            Tensor::new(&[0f32], &Device::Cpu)?,
+        );
+    }
+    let model = DLinear::from_named(shared_model([1.])?.config().clone(), weights)?;
+    let x = Tensor::new(&[[[1f32, 2.]]], &Device::Cpu)?;
+    let limited = RunContext::new(1 << 16, None);
+    assert_eq!(
+        model.forward(&x, &limited).err().unwrap().code,
+        "resource_exhausted"
+    );
+    assert_eq!(limited.peak_bytes(), 0);
+    let run = RunContext::new(1 << 20, None);
+    assert_eq!(model.forward(&x, &run)?.values().to_vec3()?, [[[1., 2.]]]);
     Ok(())
 }
 

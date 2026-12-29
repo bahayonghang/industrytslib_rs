@@ -4,10 +4,13 @@ use std::num::Saturating as Count;
 use std::path::Path;
 
 use candle_core::{CpuStorage, Storage, Tensor, TensorId};
+use candle_nn::Linear;
 use its_core::{Error, MemoryPermit, RunContext};
 use serde_json::Value;
 
-use super::{Config, DLinear, ID, Named, check_finite, prediction::backend};
+use super::{
+    Config, DLinear, ID, KEY_CAPACITY, Named, SEASONAL, TREND, check_finite, prediction::backend,
+};
 
 // 张量元素和采样索引都是 4 字节。溢出饱和后必须拒绝，不能按截断后的容量放行。
 type Words = Count<usize>;
@@ -60,12 +63,61 @@ pub fn parameters(config: &Config) -> Words {
     (Count(config.seq_len) + Count(1)) * Count(config.pred_len) * Count(groups) * Count(2)
 }
 
+fn words(bytes: Words) -> Words {
+    Count(bytes.0.div_ceil(size_of::<f32>()))
+}
+
+// 每个非根节点至少有 5 个键。按内部节点上界计入 11 个键值槽、12 个子指针和头部。
+// 另计每个参数的形状和步幅；每个投影含一个矩阵和一个向量。
+fn index(entries: usize, keys: Words) -> Words {
+    if entries == 0 {
+        return Count(0);
+    }
+    let nodes = 1 + (entries - 1) / 5;
+    let node = 11 * size_of::<(String, Tensor)>() + 14 * size_of::<usize>();
+    words(Count(nodes) * Count(node) + keys + Count(entries) * Count(3 * size_of::<usize>()))
+}
+
+fn shared<T>() -> Words {
+    words(Count(size_of::<T>() + 2 * size_of::<usize>()))
+}
+
+fn layers(entries: usize) -> Words {
+    shared::<[Vec<Linear>; 2]>() + words(Count(entries / 2) * Count(size_of::<Linear>()))
+}
+
+pub(super) fn named_index(named: &Named) -> Words {
+    let keys = named
+        .keys()
+        .fold(Count(0), |n, key| n + Count(key.capacity()));
+    index(named.len(), keys)
+}
+
+pub(super) fn model_index(model: &DLinear) -> Words {
+    shared::<Named>() + named_index(&model.parameters) + layers(model.parameters.len())
+}
+
+/// 输入模型可能含有超出键长的字符串容量，不能套用新梯度的紧凑键长。
+pub fn resident(model: &DLinear) -> Words {
+    parameters(model.config()) + model_index(model)
+}
+
+/// 已有动量独立于模型和新方向；空映射仍有共享句柄的分配。
+pub fn velocity(named: &Named) -> Words {
+    let values = named
+        .values()
+        .fold(Count(0), |n, tensor| n + Count(tensor.elem_count()));
+    shared::<Named>() + named_index(named) + values
+}
+
 /// 单批张量规模，单位为 float32 元素；不含调用方持有的输入、监督或动量。
 pub struct Shapes {
     pub history: Words,
     pub future: Words,
     pub parameters: Words,
     pub matrix: Words,
+    named_index: Words,
+    layers: Words,
     padded: Words,
     trace: Words,
     projections: Words,
@@ -88,15 +140,39 @@ impl Shapes {
         } else {
             Count(0)
         };
+        let groups = if config.individual {
+            config.channels.len()
+        } else {
+            1
+        };
+        let entries = groups.saturating_mul(4);
+        // 梯度、更新和新动量分别拥有一份紧凑的具名键。列号按最长十进制下标预留。
+        let suffix = if config.individual {
+            2 + groups.saturating_sub(1).max(1).ilog10() as usize
+        } else {
+            0
+        };
+        let keys = Count(groups)
+            * Count(
+                2 * (SEASONAL.len() + TREND.len() + ".weight".len() + ".bias".len()) + 4 * suffix,
+            );
+        let stack = if config.individual {
+            // 逐列结果和 stack 升维后的视图同时存活，但数值存储共享。
+            words(Count(groups) * Count(2 * size_of::<Tensor>()))
+        } else {
+            Count(0)
+        };
         Self {
             history,
+            named_index: index(entries, keys),
+            layers: layers(entries),
             future,
             padded,
             trace,
             projections,
             parameters: parameters(config),
             matrix: Count(config.seq_len) * Count(config.pred_len),
-            linear: history + history + projections + columns,
+            linear: history + history + projections + columns + stack,
             sums: history * extra,
         }
     }
@@ -137,9 +213,23 @@ impl Shapes {
         self.inference().max(self.future + self.mse())
     }
 
+    /// 训练峰值和待提交的模型、动量。入口参数与旧动量由调用方按实际容量另计。
+    pub fn training(&self, momentum: bool) -> (Words, Words) {
+        let named = self.parameters + self.named_index + shared::<Named>();
+        let candidate = named + self.layers + if momentum { named } else { Count(0) };
+        let (backward, result) = self.backward();
+        // 反传结果仍在；构造新变量时额外保留一个权重矩阵和一个复用的键名缓冲。
+        let update = result + candidate + self.matrix + words(Count(KEY_CAPACITY));
+        (backward.max(update), candidate)
+    }
+
     /// 反传峰值及导出结果；调用方另计参数和优化器。
     pub fn backward(&self) -> (Words, Words) {
-        let result = self.trace + self.history + self.parameters;
+        let result = self.trace + self.history + self.parameters + self.named_index;
+        (self.backprop() + self.named_index, result)
+    }
+
+    pub(super) fn backprop(&self) -> Words {
         // 窗口为 1 时补边就是输入变量。其余窗口的逐次加法均由求导图保留。
         let variable = if self.sums.0 == 0 {
             Count(0)
@@ -156,10 +246,7 @@ impl Shapes {
         let matmul = self.history + self.matrix + self.matrix; // 两侧导数、权重累加
         let division = self.history + self.history + self.history; // 乘积、分母平方、商
         let square = self.future + self.future; // 残差乘积及缩放
-        (
-            graph + gradients + narrow.max(matmul).max(division).max(square),
-            result,
-        )
+        graph + gradients + narrow.max(matmul).max(division).max(square)
     }
 }
 
@@ -255,7 +342,7 @@ impl Validation<'_> {
             .prepaid
             .is_some_and(|ids| ids.contains(&identity(model)))
         {
-            need += shape.parameters;
+            need += resident(model);
         }
         if bytes(need)? > self.capacity() {
             return Err(exhausted());

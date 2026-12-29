@@ -1,7 +1,7 @@
 use candle_core::{Tensor, Var};
 use its_core::{Error, MemoryPermit, RunContext};
 
-use super::workspace::{Shapes, Workspace, bytes, storage};
+use super::workspace::{Shapes, Workspace, bytes, resident, storage};
 use super::{DLinear, Forward, ID, Named, NamedView, TensorView, check_finite};
 
 pub(super) fn backend(error: candle_core::Error) -> Error {
@@ -84,7 +84,7 @@ impl DLinear {
     pub fn forward(&self, input: &Tensor, run: &RunContext) -> Result<Prediction, Error> {
         run.check()?;
         let shape = Shapes::batch(self, input, None)?;
-        let peak = storage([input])? + shape.parameters + shape.inference();
+        let peak = storage([input])? + resident(self) + shape.inference();
         let mut permit = run.reserve(bytes(peak)?)?;
         let values = self
             .evaluate(&input.detach(), false)
@@ -107,7 +107,7 @@ impl DLinear {
     ) -> Result<Prediction, Error> {
         run.check()?;
         let shape = Shapes::batch(self, input, Some(upstream))?;
-        let peak = storage([input, upstream])? + shape.parameters + shape.backward().0;
+        let peak = storage([input, upstream])? + resident(self) + shape.backprop();
         let mut permit = run.reserve(bytes(peak)?)?;
         let compute = || -> candle_core::Result<Tensor> {
             check_finite(upstream)?;
@@ -156,7 +156,7 @@ fn backward_plan(
     let shape = Shapes::batch(model, input, Some(target))?;
     let (peak, result) = shape.backward();
     Ok((
-        bytes(storage([input, target])? + shape.parameters + peak)?,
+        bytes(storage([input, target])? + resident(model) + peak)?,
         bytes(result)?,
     ))
 }

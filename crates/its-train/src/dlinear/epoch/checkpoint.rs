@@ -106,7 +106,7 @@ impl Trainer {
                 }
                 run.check()?;
                 trainer.best = Some(best);
-                trainer.optimizer.velocity = velocity;
+                trainer.optimizer.velocity = velocity.into();
                 Ok(trainer)
             },
         )

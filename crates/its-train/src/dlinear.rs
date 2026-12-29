@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use candle_core::Tensor;
 use its_core::{Error, RunContext};
 use its_models::dlinear::workspace::Workspace;
@@ -43,7 +45,7 @@ impl std::ops::Deref for Step {
 
 struct Update<'a> {
     model: DLinear,
-    velocity: Named,
+    velocity: Arc<Named>,
     backward: Backward<Pending<'a>>,
 }
 
@@ -51,7 +53,7 @@ struct Update<'a> {
 pub struct Sgd {
     lr: f32,
     momentum: f32,
-    velocity: Named,
+    velocity: Arc<Named>,
 }
 
 fn invalid(field: &str, reason: &str) -> Error {
@@ -73,7 +75,7 @@ impl Sgd {
         Ok(Self {
             lr,
             momentum,
-            velocity: Named::new(),
+            velocity: Arc::default(),
         })
     }
 
@@ -89,7 +91,7 @@ impl Sgd {
         if !self.velocity.is_empty()
             && !model
                 .parameters()
-                .same_shapes(NamedView::from(&self.velocity))
+                .same_shapes(NamedView::from(self.velocity.as_ref()))
         {
             return Err(invalid("optimizer", "已有动量的参数名或形状与模型不符"));
         }
@@ -133,7 +135,11 @@ impl Sgd {
         }
         Ok(Update {
             model: model.with_parameters(weights).map_err(backend)?,
-            velocity,
+            velocity: if self.momentum == 0. {
+                Arc::clone(&self.velocity)
+            } else {
+                Arc::new(velocity)
+            },
             backward,
         })
     }
