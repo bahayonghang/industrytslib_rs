@@ -621,6 +621,27 @@ fn time_interpolators() -> [CleanStep; 2] {
 }
 
 #[test]
+fn interior_ticks_near_a_finite_extreme_do_not_overflow_when_the_span_rounds() {
+    let r = 3_i64 << 54;
+    let [_, spline] = time_interpolators();
+    let plan = CleanPlan::new(Mode::Offline, vec![spline]).unwrap();
+    for sign in [1., -1.] {
+        let near = sign * f64::MAX;
+        let mut times = [-r, -4, -3, r];
+        let mut values = vec![Some(near), Some(near), None, Some(-sign)];
+        for index in [2, 1] {
+            // 间距 r+4 舍入到 r，但一格权重不足以使结果离开最近的有限端点。
+            let out = plan.run(&context(), Some(&times), values.clone()).unwrap();
+            assert_eq!(out.values()[index], Some(near));
+            assert!(out.filled()[index]);
+            times = times.map(|t| -t);
+            times.reverse();
+            values.reverse();
+        }
+    }
+}
+
+#[test]
 fn spline_keeps_adjacent_extrapolations_when_both_distances_round() {
     // 两点确定 y = s - 1 - t，最后两刻须分开。
     let s = 1_i64 << 54;

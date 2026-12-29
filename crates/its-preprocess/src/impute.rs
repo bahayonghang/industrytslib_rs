@@ -65,36 +65,58 @@ pub(crate) fn offset(time: i64, origin: i64) -> Result<f64, Error> {
     Ok(value)
 }
 
-// 四个乘积各拆成高、低两项。用 FastTwoSum 从小到大合并，保留每次相加的
-// 舍入余量，直到全部抵消结束。每项至多增加一个分量，整个过程只用栈空间。
-fn sum_products(terms: [(f64, f64); 4]) -> f64 {
-    let mut parts = [0_f64; 8];
-    let mut len = 0;
-    for (x, y) in terms {
+// 分子四个乘积，商的残差再加两个乘积。每个乘积拆成高、低两项，全部在栈上。
+#[derive(Default)]
+struct ProductSum {
+    parts: [f64; 12],
+    len: usize,
+}
+
+impl ProductSum {
+    fn add(&mut self, x: f64, y: f64) {
         let product = x * y;
         for mut high in [product, x.mul_add(y, -product)] {
             if high == 0. {
                 continue;
             }
+            // FastTwoSum 从小到大合并，保留每次相加的余量，直到全部抵消结束。
             let mut kept = 0;
-            for i in 0..len {
-                let mut part = parts[i];
+            for i in 0..self.len {
+                let mut part = self.parts[i];
                 if high.abs() < part.abs() {
                     std::mem::swap(&mut high, &mut part);
                 }
                 let sum = high + part;
                 let low = part - (sum - high);
                 if low != 0. {
-                    parts[kept] = low;
+                    self.parts[kept] = low;
                     kept += 1;
                 }
                 high = sum;
             }
-            parts[kept] = high;
-            len = kept + 1;
+            self.parts[kept] = high;
+            self.len = kept + 1;
         }
     }
-    parts[..len].iter().sum()
+
+    fn value(&self) -> f64 {
+        self.parts[..self.len].iter().sum()
+    }
+
+    fn normalized(mut self, left: f64, right: f64) -> f64 {
+        let span = right - left;
+        let tail = if right.abs() >= left.abs() {
+            (right - span) - left
+        } else {
+            (-left - span) + right
+        };
+        // 在原展开式内计算分子减去初商乘精确跨度的残差，避免分母舍入
+        // 使区间内的有限值越过上界。修正完成后才能撤销缩放。
+        let quotient = self.value() / span;
+        self.add(-quotient, span);
+        self.add(-quotient, tail);
+        quotient + self.value() / span
+    }
 }
 
 // 线性插补和 de Boor 递推共用两端的直接距离，不从已舍入的比例反推另一端。
@@ -105,9 +127,9 @@ pub(crate) fn blend(left: f64, right: f64, x: f64, a: f64, b: f64) -> f64 {
     if x == right {
         return b;
     }
-    let span = right - left;
     if x > left && x < right && a.is_sign_negative() == b.is_sign_negative() {
         // 同号内插从较近的端点起算，不形成两个接近浮点上限的乘积之和。
+        let span = right - left;
         return if x - left <= right - x {
             (b - a).mul_add((x - left) / span, a)
         } else {
@@ -125,7 +147,12 @@ pub(crate) fn blend(left: f64, right: f64, x: f64, a: f64, b: f64) -> f64 {
     // 不先把两端距离各自舍入为一个浮点数。
     let a = a * scale;
     let b = b * scale;
-    sum_products([(a, right), (-a, x), (b, x), (-b, left)]) / (span * scale)
+    let mut numerator = ProductSum::default();
+    numerator.add(a, right);
+    numerator.add(-a, x);
+    numerator.add(b, x);
+    numerator.add(-b, left);
+    numerator.normalized(left, right) / scale
 }
 
 pub(crate) fn linear(
