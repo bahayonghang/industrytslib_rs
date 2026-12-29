@@ -2,7 +2,22 @@
 
 本项目以 [IndustryTSLib 4.0.1](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为功能目标，计划将全部算法迁移到 Rust。Rust 要能在没有 Python 的环境中独立完成工业时序数据读取、预处理、模型训练、推理和决策优化。Python 通过 PyO3 调用同一套实现。
 
-**当前处于设计阶段。** 仓库还没有可构建的 Rust 包。先看[总体架构与核心接口](docs/架构与接口.md)、[分阶段实施计划](.trellis/work/12-28-industrytslib-rust/task_plan.md)和[领域术语](GLOSSARY.md)。[迁移规格和子任务 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 跟踪每项交付、验收条件和阻塞关系。
+**当前可构建 Rust CPU 工作区，查询目录、检查项目配置和模型包清单。** 内置目录只声明接口，尚未迁移模型计算。[迁移规格和子任务 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 跟踪每项交付、验收条件和阻塞关系。设计见[总体架构与核心接口](docs/架构与接口.md)、[分阶段实施计划](.trellis/work/12-28-industrytslib-rust/task_plan.md)和[领域术语](GLOSSARY.md)。
+
+## 检查项目
+
+在仓库根目录用 Rust 1.95.0 或当前稳定版运行，无需 Python、数据库或 GPU：
+
+```sh
+cargo build --release --locked --no-default-features
+cargo run --release --locked --no-default-features -p its-cli -- list
+cargo run --release --locked --no-default-features -p its-cli -- check tests/consumer/project.toml
+cargo run --release --locked --no-default-features --manifest-path tests/consumer/Cargo.toml -- tests/consumer/project.toml
+```
+
+[独立消费者](tests/consumer/src/main.rs)和 CLI 都把示例中的 `LSTM` 解析为 `time_series:soft_sensor:VanillaLSTM`。`capabilities` 表示声明的能力。`callable: false` 和 `unavailable: "not_implemented"` 表示没有对应工厂。配置错误时，CLI 以状态码 2 退出，在标准错误输出带字段路径的 JSON。
+
+第三方 crate 可以实现 `Predictor`，用 `Registry::register_predictor` 注册构造器，冻结目录后再构造实例。见[扩展示例](tests/consumer/tests/extension.rs)和[配置与包清单](docs/模型与实验.md)。[CPU 验证脚本](ci/cpu.sh)另验独立消费者的依赖和运行结果。
 
 | 查阅内容 | 设计和验收入口 |
 |---|---|
