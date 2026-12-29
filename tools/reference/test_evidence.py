@@ -22,6 +22,7 @@ class EvidenceTest(unittest.TestCase):
                            scenario='synthetic', related_ids=[], applicability='适用', status='reference',
                            approval=None, command='python example.py', error=None, performance=None,
                            reason=None, reference='references/case.json', reference_sha256=digest(pack),
+                           result='references/case.json', comparison_at=None,
                            input_sha256=digest(case['inputs']), result_sha256=digest(case['outputs']))
 
     def check(self, records, controlled=None):
@@ -47,8 +48,17 @@ class EvidenceTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.check([dict(self.record, **{field: value})])
 
+    def test_missing_outputs_require_an_explicit_failure_or_blocker(self):
+        record = dict(self.record, result=None, result_sha256=None, reason='缺受控运行环境')
+        for status in ('blocked', 'failed'):
+            self.assertEqual(self.check([dict(record, status=status)]), (1, 0))
+        with self.assertRaises(ValueError):
+            self.check([dict(record, status='blocked', reason=None)])
+        with self.assertRaises(ValueError):
+            self.check([record])
+
     def test_restricted_is_never_verified_by_metadata_alone(self):
-        r = dict(self.record, reference='controlled:case.json')
+        r = dict(self.record, reference='controlled:case.json', result='controlled:case.json')
         self.assertEqual(self.check([r]), (0, 1))
         self.assertEqual(self.check([r], self.root / 'references'), (1, 0))
         with self.assertRaises(ValueError):
@@ -60,20 +70,33 @@ class ComparisonTest(unittest.TestCase):
         keys = dict(id='time_series:forecasting:DLinear', task='forecasting', output='prediction',
                     precision='float32', device='cpu', unit='degC')
         rule = dict(keys, near_zero=0.01, resolution=0.001, atol=0.0001, rtol=0.001)
-        book = {'version': 'test', 'rules': [rule], 'approval': None}
+        book = {'version': 'test', 'frozen_at': '2024-01-01T00:00:00Z', 'rules': [rule], 'approval': None}
+        def check(ref, actual, scope=keys):
+            return compare(book, scope, ref, actual, generated_at='2024-01-03T00:00:00Z')
+        self.assertEqual(check([1.0], [1.0]), 'difference_only')
+        book['approval'] = {'reviewer': 'test-reviewer', 'date': '2024-01-02T00:00:00Z',
+                            'sha256': digest({k: v for k, v in book.items() if k != 'approval'})}
         self.assertEqual(compare(book, keys, [1.0], [1.0]), 'difference_only')
-        book['approval'] = {'reviewer': 'test-reviewer', 'date': '2026-12-01',
-                            'sha256': digest({'version': 'test', 'rules': [rule]})}
-        self.assertEqual(compare(book, keys, [0.0, 100.0], [0.0001, 100.09]), 'passed')
-        self.assertEqual(compare(book, keys, [0.0], [0.0002]), 'failed')
-        self.assertEqual(compare(book, keys, [0.0], [[0.0]]), 'failed')
-        self.assertEqual(compare(book, keys, [1.0], [True]), 'failed')
-        self.assertEqual(compare(book, keys, [0.0], [float('nan')]), 'failed')
+        for field, bad in [('date', '2023-01-01T00:00:00Z'), ('date', '2024-01-04T00:00:00Z'),
+                           ('date', '2099-01-01T00:00:00Z'), ('date', 'not-a-date'), ('reviewer', ' '),
+                           ('reviewer', ['no'])]:
+            approval = book['approval']
+            book['approval'] = dict(approval, **{field: bad})
+            self.assertEqual(check([1.0], [1.0]), 'difference_only')
+            book['approval'] = approval
+        self.assertEqual(check([0.0, 100.0], [0.0001, 100.09]), 'passed')
+        self.assertEqual(check([0.0], [0.0002]), 'failed')
+        self.assertEqual(check([0.0], [[0.0]]), 'failed')
+        self.assertEqual(check({'flag': [True]}, {'flag': [1]}), 'failed')
+        self.assertEqual(check({'x': [1.0]}, {'x': [1.00000001]}), 'passed')
+        self.assertEqual(check({'x': []}, {'y': []}), 'failed')
+        self.assertEqual(check([1.0], [True]), 'failed')
+        self.assertEqual(check([0.0], [float('nan')]), 'failed')
         for key in keys:
             with self.subTest(key=key):
-                self.assertEqual(compare(book, dict(keys, **{key: 'uncovered'}), [1.0], [1.0]), 'difference_only')
+                self.assertEqual(check([1.0], [1.0], dict(keys, **{key: 'uncovered'})), 'difference_only')
         rule['atol'] = 1.0
-        self.assertEqual(compare(book, keys, [1.0], [1.0]), 'difference_only')
+        self.assertEqual(check([1.0], [1.0]), 'difference_only')
         book['rules'].append(rule)
-        book['approval']['sha256'] = digest({'version': 'test', 'rules': book['rules']})
-        self.assertEqual(compare(book, keys, [1.0], [1.0]), 'difference_only')
+        book['approval']['sha256'] = digest({k: v for k, v in book.items() if k != 'approval'})
+        self.assertEqual(check([1.0], [1.0]), 'difference_only')

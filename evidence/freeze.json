@@ -3,14 +3,14 @@
   "upstream": "6e4c6938bb58fdf5f7d747aea1da39b2f36c7254",
   "date": "2026-12-29",
   "files": {
-    "issues/2.json": "01ebb6336c66a7ffd471c8d36b20c193ff3db2d0db8aeed21d4c144f4e4290f4",
-    "issues/3.json": "3fa07e88144b86f3f12ea17312f66d989fe42cc29c9fe9c5e63b6b43f31b9d1c",
+    "issues/2.json": "d28fc11af7b6850bfbc5c34fe00500e3dcb5451f52f97ff5cb82377342ba7633",
+    "issues/3.json": "885e197385671188f8b82d83ac209f42115d976837155089f7f8f3feb7f00b22",
     "references/catalog-core.json": "77db1f2c5ef64b479a073acb794618367a0766af0109d398ca0ba5c252aadef7",
     "references/catalog-optional.json": "69ddbd2bea59b8d534336e74af95a3469525c7d3e2995f7c1b086f9293ebea4b",
     "references/extra-sources.json": "a347004c4f45cd82b51b22b26072a0bdd3c65a3d8a8d1d3d0b1918b0c1a497a4",
     "references/native-config.json": "ed728599e3090ccd1798d9d70e188149e8d089c702d35922ae3cdf84345645ab",
     "references/synthetic.json": "44e8834ef95c645727bff2150132d595033f2a6f4c67cc3a4e0af2d187e41f6a",
-    "rules/4.0.1-p1-candidate-1.json": "4e89e3bdfaddb4f6eeed6df92218fdfed1d3e50a54d6c385e3018618cc2626e7"
+    "rules/4.0.1-p1-candidate-1.json": "add71d54285b25a567619e5ff0bf32a13d24398099b4b6aa662c1f7b2866a0b5"
   },
   "replay": {
     "runs": 2,

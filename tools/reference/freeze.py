@@ -84,7 +84,7 @@ def reference_records(pack, link, scenario, rule_version):
                 'precision': 'float32' if name in (DL, SCAN) else 'float64',
                 'features': ['core'], 'rule_version': rule_version, 'client': 'python', 'batch': '1',
                 'applicability': '仅选择性扫描' if name == SCAN else '首批固定输入',
-                'reference': link, 'reference_sha256': checksum,
+                'reference': link, 'reference_sha256': checksum, 'result': link, 'comparison_at': None,
                 'input_sha256': digest(case['inputs']), 'result_sha256': digest(case['outputs']),
                 'approval': None, 'command': 'python tools/reference/freeze.py --dataset "$YQ" --controlled "$PRIVATE" --output "$OUT"',
                 'status': 'reference', 'error': None, 'performance': None, 'reason': None,

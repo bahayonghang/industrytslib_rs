@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from datetime import date
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,7 +14,7 @@ IDENTITY = ('id', 'implementation_version', 'task', 'capability', 'platform', 'd
             'precision', 'rule_version', 'scenario', 'branch', 'client', 'batch')
 FIELDS = set(IDENTITY) | {'features', 'related_ids', 'applicability', 'reference', 'reference_sha256',
                           'input_sha256', 'result_sha256', 'approval', 'command', 'status', 'reason',
-                          'error', 'performance'}
+                          'error', 'performance', 'result', 'comparison_at'}
 SCOPE = {'id', 'task', 'output', 'precision', 'device', 'unit'}
 
 
@@ -49,6 +49,9 @@ def save(path, value):
 
 
 def _matches(ref, actual, rule):
+    if isinstance(ref, dict):
+        return (isinstance(actual, dict) and ref.keys() == actual.keys()
+                and all(_matches(value, actual[key], rule) for key, value in ref.items()))
     if isinstance(ref, list):
         return (isinstance(actual, list) and len(ref) == len(actual)
                 and all(_matches(x, y, rule) for x, y in zip(ref, actual)))
@@ -59,13 +62,26 @@ def _matches(ref, actual, rule):
     return type(ref) is type(actual) and ref == actual
 
 
-def compare(book, scope, reference, actual):
-    """对单个有序输出比较。审批绑定整张规则表，不能在修改门槛后沿用。"""
-    approval = book['approval']
-    if (set(scope) != SCOPE or not approval or not approval.get('reviewer') or not approval.get('date')
+def _instant(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo else None
+
+
+def compare(book, scope, reference, actual, *, generated_at=None):
+    """按带时区的时刻核对冻结、预批、对照生成顺序。"""
+    approval = book.get('approval')
+    if (set(scope) != SCOPE or not isinstance(approval, dict)
+            or not isinstance(approval.get('reviewer'), str) or not approval['reviewer'].strip()
             or approval.get('sha256') != digest({k: v for k, v in book.items() if k != 'approval'})):
         return 'difference_only'
-    date.fromisoformat(approval['date'])
+    frozen, approved, measured = map(_instant, (book.get('frozen_at'), approval.get('date'), generated_at))
+    if not (frozen and approved and measured and frozen <= approved < measured <= datetime.now(UTC)):
+        return 'difference_only'
     rules = [r for r in book['rules'] if all(r[k] == v for k, v in scope.items())]
     if len(rules) != 1:
         return 'difference_only'
@@ -91,7 +107,19 @@ def _record_key(record, ids):
     if (name is not None and (name not in ids or name.split(':')[1] != record['task'])
             or not set(record['related_ids']) <= ids or (name is None and not record['related_ids'])):
         raise ValueError('规范 ID、任务或关联项不符')
+    if record['result'] is None:
+        if record['status'] not in ('failed', 'blocked') or record['result_sha256'] is not None:
+            raise ValueError('只有失败或受阻记录可以没有产物')
+    elif not isinstance(record['result'], str):
+        raise ValueError('无效结果引用')
+    elif record['result'] != record['reference']:
+        if not _instant(record['comparison_at']):
+            raise ValueError('独立结果需要带时区的生成时间')
+    elif record['status'] not in ('reference', 'build_verified') or record['comparison_at'] is not None:
+        raise ValueError('实际对照不能复用参考产物')
     for key in ('reference_sha256', 'input_sha256', 'result_sha256'):
+        if key == 'result_sha256' and record['result'] is None:
+            continue
         if not isinstance(record[key], str) or not re.fullmatch('[0-9a-f]{64}', record[key]):
             raise ValueError(f'无效摘要：{key}')
     if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only'):
@@ -99,6 +127,35 @@ def _record_key(record, ids):
     if record['status'] in ('failed', 'blocked') and not record['reason']:
         raise ValueError('缺少失败原因')
     return tuple(record[k] for k in IDENTITY) + (tuple(sorted(record['features'])),)
+
+
+def _case(link, record, public, controlled, packs):
+    private = link.startswith('controlled:')
+    rel = link.removeprefix('controlled:')
+    if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.json', rel):
+        raise ValueError('引用必须是包内相对路径')
+    if private and controlled is None:
+        return None
+    if link not in packs:
+        root = (controlled if private else public).resolve()
+        source = (root / rel).resolve()
+        if not source.is_relative_to(root) or not source.is_file():
+            raise ValueError(f'失效引用：{link}')
+        pack = load(source)
+        if link == 'controlled:yangquan.json':
+            from samples import CHANNEL, SOURCES
+            expected = {'files': SOURCES, 'first_line': 2, 'length': 64, 'channel': CHANNEL,
+                        'unit': 'degC', 'quality_used': False}
+            if pack.get('source') != expected:
+                raise ValueError('受控样本来源不匹配')
+        packs[link] = pack['items'], digest(pack)
+    items, checksum = packs[link]
+    if link == record['reference'] and record['reference_sha256'] != checksum:
+        raise ValueError(f'参考包摘要不符：{link}')
+    case = items.get(record['id'] or record['scenario'], {}).get(record['branch'])
+    if not case or not case.get('outputs'):
+        raise ValueError(f'失效分支：{link}')
+    return case
 
 
 def verify(path, ids, controlled=None):
@@ -115,35 +172,60 @@ def verify(path, ids, controlled=None):
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
-        link = record['reference']
-        private = link.startswith('controlled:')
-        rel = link.removeprefix('controlled:')
-        if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.json', rel):
-            raise ValueError('引用必须是包内相对路径')
-        if private and controlled is None:
-            pending += 1
+        public = path.parent.parent
+        ref = _case(record['reference'], record, public, controlled, packs)
+        if ref is not None and (not ref.get('inputs') or digest(ref['inputs']) != record['input_sha256']):
+            raise ValueError(f'输入摘要不符：{key}')
+        result = record['result']
+        if result is None:
+            pending += ref is None
             continue
-        if link not in packs:
-            root = (controlled if private else path.parent.parent).resolve()
-            source = (root / rel).resolve()
-            if not source.is_relative_to(root) or not source.is_file():
-                raise ValueError(f'失效引用：{link}')
-            pack = load(source)
-            packs[link] = pack['items'], digest(pack)
-        items, expected = packs[link]
-        if record['reference_sha256'] != expected:
-            raise ValueError(f'参考包摘要不符：{link}')
-        case = items.get(record['id'] or record['scenario'], {}).get(record['branch'])
-        if not case or not case.get('inputs') or not case.get('outputs'):
-            raise ValueError(f'找不到输入或结果：{key}')
-        if digest(case['inputs']) != record['input_sha256'] or digest(case['outputs']) != record['result_sha256']:
-            raise ValueError(f'输入或结果摘要不符：{key}')
+        measured = ref if result == record['reference'] else _case(result, record, public, controlled, packs)
+        if measured is not None:
+            if measured is not ref and any(measured.get(field) != record[field]
+                                           for field in ('client', 'batch', 'input_sha256', 'comparison_at')):
+                raise ValueError(f'产物与调用端、批次或输入不符：{key}')
+            if digest(measured['outputs']) != record['result_sha256']:
+                raise ValueError(f'实际结果摘要不符：{key}')
+        pending += ref is None or measured is None
     return len(seen) - pending, pending
 
 
 def inventory():
     with (ROOT / 'docs/算法迁移清单.csv').open(encoding='utf-8-sig', newline='') as stream:
         return {row['规范ID']: row for row in csv.DictReader(stream)}
+
+
+def _fields(outputs):
+    """枚举具有独立单位的输出，张量内部的参数名由递归数值比较核对。"""
+    for key, value in outputs.items():
+        if key in ('whole', 'chunk_diagnostic'):
+            yield from _fields(value)
+        elif key == 'values':
+            yield from ('values.' + col for col in value)
+        elif key == 'selected':
+            for mode, selection in value.items():
+                yield from (f'selected.{mode}.{field}' for field in selection)
+        else:
+            yield key
+
+
+def verify_model(root, controlled):
+    model = controlled / 'synthetic.joblib'
+    if model.is_symlink() or not model.is_file():
+        raise ValueError('受控目录缺少合成 Ridge 的 joblib 普通文件')
+    public = load(root / 'references/synthetic.json')
+    expected = public['items']['MLTrainer:regressor:Ridge']['rank_deficient']['outputs']['joblib_sha256']
+    with model.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+            raise ValueError('合成 Ridge 的 joblib 原始字节摘要不符')
+
+
+def verify_catalogs(root, directory):
+    for profile in ('core', 'optional'):
+        frozen = load(root / f'references/catalog-{profile}.json')['report']
+        if digest(load(directory / f'{profile}.json')) != digest(frozen):
+            raise ValueError(f'{profile} 目录复算不一致')
 
 
 def verify_freeze(root):
@@ -160,7 +242,7 @@ def verify_freeze(root):
             raise ValueError(f'冻结文件摘要不符：{link}')
     records = load(root / 'issues/3.json')['records']
     synthetic = load(root / 'references/synthetic.json')
-    if synthetic['environment']['commit'] != manifest['upstream']:
+    if synthetic['source'] != 'synthetic-v1' or synthetic['environment']['commit'] != manifest['upstream']:
         raise ValueError('上游提交不匹配')
     book = load(root / 'rules/4.0.1-p1-candidate-1.json')
     scopes = [tuple(row[k] for k in sorted(SCOPE)) for row in book['rules']]
@@ -173,20 +255,41 @@ def verify_freeze(root):
               for branch in entries for sample in ('synthetic', 'yangquan')}
     if len(records) != len(needed) or {(r['id'], r['branch'], r['scenario']) for r in records} != needed:
         raise ValueError('合成和受控分支未完整配对')
+    targets = {'synthetic': 'references/synthetic.json', 'yangquan': 'controlled:yangquan.json'}
     for record in records:
-        if (record['rule_version'] != book['version']
-                or not any(all(record[k] == row[k] for k in ('id', 'task', 'precision', 'device'))
-                           for row in book['rules'])):
-            raise ValueError('首批记录缺少对应规则')
+        scenario, name = record['scenario'], record['id']
+        if record['reference'] != targets[scenario] or record['result'] != record['reference']:
+            raise ValueError('场景与参考来源不符')
+        if record['rule_version'] != book['version']:
+            raise ValueError('规则版本不匹配')
+        for field in _fields(items[name][record['branch']]['outputs']):
+            binding = book['bindings'][name].get(field)
+            if not binding:
+                raise ValueError(f'输出未绑定：{name}/{field}')
+            if binding['output'] == 'exact':
+                continue
+            unit = binding['unit'].replace('$sample', book['sample_units'][scenario])
+            scope = dict(record, unit=unit, output=binding['output'])
+            if tuple(scope[k] for k in sorted(SCOPE)) not in scopes:
+                raise ValueError(f'首批输出缺少规则：{name}/{field}')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--controlled', type=Path, help='受控参考包所在目录，不提供时单列待复核数')
     parser.add_argument('--root', type=Path, default=ROOT / 'evidence')
+    parser.add_argument('--catalogs', type=Path, help='核对复算目录 core.json、optional.json')
     args = parser.parse_args()
     ids = set(inventory())
     verify_freeze(args.root)
+    if args.catalogs:
+        verify_catalogs(args.root, args.catalogs)
+        print('两套目录复算一致')
+    if args.controlled:
+        verify_model(args.root, args.controlled)
+        print('合成 Ridge joblib 字节摘要一致')
+    else:
+        print('合成 Ridge joblib 待受控复核')
     paths = sorted((args.root / 'issues').glob('*.json'))
     if not paths:
         parser.error('未找到分票记录')
