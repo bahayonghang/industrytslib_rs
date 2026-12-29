@@ -84,6 +84,190 @@ fn csv_version_and_revision_are_independent_boundaries() {
     std::fs::remove_file(path).unwrap();
 }
 
+fn one_signal(projection: &[Signal], page_bytes: usize) -> Scan<'_> {
+    Scan {
+        entity: "kiln",
+        segment: "run",
+        projection,
+        utc_offset_minutes: 0,
+        samples: 0..1000,
+        visible_at: 1000,
+        version: None,
+        page_bytes,
+    }
+}
+
+#[test]
+fn csv_wide_header_needs_workspace_even_for_one_projected_signal() {
+    let path = std::env::temp_dir().join(format!("its-wide-{}.csv", std::process::id()));
+    let source = FileSource::new("sensor", &path, Format::Csv).unwrap();
+    let projection = [Signal::new("a", "m")];
+    let request = one_signal(&projection, 8192);
+    let mut header =
+        String::from("sample_id,revision_id,sample_at,available_at,revised_at,quality,a");
+    for i in 0..1000 {
+        header.push_str(&format!(",c{i}"));
+    }
+    let row = "0,0,1970-01-01T00:00:00Z,1970-01-01T00:00:00Z,,true,12";
+    std::fs::write(&path, format!("{header}\n{row}{}\n", ",".repeat(1000))).unwrap();
+    let small = RunContext::new(10 * 1024, None);
+    assert_eq!(
+        source.scan(&request, &small).unwrap_err().code,
+        "resource_exhausted"
+    );
+    assert_eq!(small.used_bytes(), 0);
+    // 能容纳读缓存和普通窄表，也不能把未投影字段的结构开销算作零。
+    let medium = RunContext::new(64 * 1024, None);
+    assert_eq!(
+        source.scan(&request, &medium).unwrap_err().code,
+        "resource_exhausted"
+    );
+    let ctx = RunContext::new(2 << 20, None);
+    let data = source.scan(&request, &ctx).unwrap();
+    assert_eq!(data.rows()[0].reading(0), Reading::Valid(12.));
+    drop(data);
+    assert_eq!(ctx.used_bytes(), 0);
+    let narrow = "sample_id,revision_id,sample_at,available_at,revised_at,quality,a";
+    std::fs::write(&path, format!("{narrow}\n{row}\n")).unwrap();
+    assert_eq!(
+        source.scan(&request, &medium).unwrap().rows()[0].reading(0),
+        Reading::Valid(12.)
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn csv_decode_reports_batch_resume_position_without_raw_values() {
+    let path = std::env::temp_dir().join(format!("private-its-read-{}.csv", std::process::id()));
+    let source = FileSource::new("sensor", &path, Format::Csv).unwrap();
+    let projection = [Signal::new("a", "m")];
+    let request = one_signal(&projection, 256);
+    let header = "sample_id,revision_id,sample_at,available_at,revised_at,quality,a,note";
+    let row = "0,0,1970-01-01T00:00:00Z,1970-01-01T00:00:00Z,,true";
+    std::fs::write(
+        &path,
+        format!("{header}\n{row},1,\"a\nb\"\n{row},private-value,x\n"),
+    )
+    .unwrap();
+    let ctx = RunContext::new(1 << 20, None);
+    let err = source.scan(&request, &ctx).unwrap_err();
+    assert_eq!(err.code, "decode_failed");
+    assert_eq!(err.origin, "sensor");
+    assert!(err.reason.contains("ParseError"), "{err}");
+    assert!(err.reason.contains("batch=2"), "{err}");
+    assert!(err.reason.contains("source_row=2"), "{err}");
+    assert!(!format!("{err:?}").contains("private"));
+    assert_eq!(ctx.used_bytes(), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn revision_order_requires_a_later_publication_even_in_reverse_file_order() {
+    let path = std::env::temp_dir().join(format!("its-revision-{}.csv", std::process::id()));
+    let source = FileSource::new("sensor", &path, Format::Csv).unwrap();
+    let projection = [Signal::new("a", "m")];
+    let request = one_signal(&projection, 256);
+    let ctx = RunContext::new(1 << 20, None);
+    let header = "sample_id,revision_id,sample_at,available_at,revised_at,quality,a";
+    let sample = "1970-01-01T00:00:00Z";
+    let first = "1970-01-01T00:00:00.100Z";
+    let later = "1970-01-01T00:00:00.200Z";
+    let scan = |available: &str, revised: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n0,3,{sample},{available},{revised},true,2\n0,1,{sample},{first},,true,1\n"
+            ),
+        )
+        .unwrap();
+        source.scan(&request, &ctx)
+    };
+    for (available, revised) in [(first, ""), (first, first), (sample, "")] {
+        assert_eq!(
+            scan(available, revised).unwrap_err().code,
+            "revision_conflict"
+        );
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+    for (available, revised) in [(first, later), (later, "")] {
+        let snapshot = scan(available, revised).unwrap();
+        assert_eq!(snapshot.visible(0, 199).unwrap().revision_id, 1);
+        assert_eq!(snapshot.visible(0, 200).unwrap().revision_id, 3);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn parquet_reserves_footer_before_decoding_metadata() {
+    let path = std::env::temp_dir().join(format!("its-footer-{}.parquet", std::process::id()));
+    let source = FileSource::new("sensor", &path, Format::Parquet).unwrap();
+    let projection = [Signal::new("a", "m")];
+    let request = one_signal(&projection, 256);
+    let mut bytes = b"PAR1".to_vec();
+    bytes.extend([0; 32768]);
+    bytes.extend(32768_u32.to_le_bytes());
+    bytes.extend(b"PAR1");
+    std::fs::write(&path, bytes).unwrap();
+    let ctx = RunContext::new(16384, None);
+    assert_eq!(
+        source.scan(&request, &ctx).unwrap_err().code,
+        "resource_exhausted"
+    );
+    assert_eq!(ctx.used_bytes(), 0);
+    let enough = RunContext::new(16 << 20, None);
+    let error = source.scan(&request, &enough).unwrap_err();
+    assert_eq!(error.code, "invalid_schema");
+    assert!(error.reason.contains("ParquetError::"), "{error}");
+    assert!(error.reason.contains("batch=0, source_row=1"), "{error}");
+    assert_eq!(enough.used_bytes(), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn parquet_only_charges_projected_column_pages_before_reading_a_single_row() {
+    use arrow_array::{
+        ArrayRef, BooleanArray, Float64Array, RecordBatch, TimestampMillisecondArray, UInt64Array,
+    };
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+    let path = std::env::temp_dir().join(format!("its-pages-{}.parquet", std::process::id()));
+    let source = FileSource::new("sensor", &path, Format::Parquet).unwrap();
+    let n = 131072;
+    let id = Arc::new(UInt64Array::from(vec![0; n]));
+    let time = Arc::new(TimestampMillisecondArray::from(vec![0; n]).with_timezone("UTC"));
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("sample_id", id.clone()),
+        ("revision_id", id),
+        ("sample_at", time.clone()),
+        ("available_at", time.clone()),
+        ("revised_at", time),
+        ("quality", Arc::new(BooleanArray::from(vec![true; n]))),
+        ("a", Arc::new(Float64Array::from(vec![1.; n]))),
+        (
+            "wide",
+            Arc::new(Float64Array::from_iter_values((0..n).map(|i| i as f64))),
+        ),
+    ];
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let ctx = RunContext::new(512 * 1024, None);
+    let scan = |name: &str| {
+        let projection = [Signal::new(name, "m")];
+        let mut request = one_signal(&projection, 8192);
+        request.samples = 1..2;
+        source.scan(&request, &ctx)
+    };
+    assert_eq!(scan("wide").unwrap_err().code, "resource_exhausted");
+    assert_eq!(ctx.used_bytes(), 0);
+    assert!(scan("a").unwrap().rows().is_empty());
+    assert_eq!(ctx.used_bytes(), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn quoted_text_in_unprojected_column_cannot_bypass_page_budget() {
     let path = std::env::temp_dir().join(format!("its-page-{}.csv", std::process::id()));

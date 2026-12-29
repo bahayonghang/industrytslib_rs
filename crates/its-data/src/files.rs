@@ -3,20 +3,20 @@ use super::{
     Access, Capability, HistorySource, Observation, Scan, Snapshot, SnapshotBuilder, Source,
 };
 use arrow_array::{
-    Array, BooleanArray, Float64Array, RecordBatch, StringArray, TimestampMillisecondArray,
-    UInt64Array,
+    Array, BooleanArray, Float64Array, StringArray, TimestampMillisecondArray, UInt64Array,
 };
-use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
 use its_core::{Error, RunContext};
-use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Seek},
     path::PathBuf,
-    sync::Arc,
 };
+
+mod reader;
+
+const READ_BUFFER: usize = 8192;
 
 const KEYS: [&str; 6] = [
     "sample_id",
@@ -89,7 +89,10 @@ impl HistorySource for FileSource {
         let mut builder = SnapshotBuilder::new(self.id(), req, version, ctx)?;
         let offset = FixedOffset::east_opt(req.utc_offset_minutes * 60)
             .ok_or_else(|| self.schema_error())?;
-        let mut names = KEYS.to_vec();
+        let count = KEYS.len() + req.projection.len();
+        let _projection = ctx.reserve(count * (size_of::<&str>() + 2 * size_of::<usize>()))?;
+        let mut names = Vec::with_capacity(count);
+        names.extend(KEYS);
         for signal in req.projection {
             if KEYS.contains(&signal.name.as_str()) {
                 return Err(self.schema_error());
@@ -97,21 +100,24 @@ impl HistorySource for FileSource {
             names.push(&signal.name);
         }
         ctx.check()?;
-        let mut reader = self.reader(
-            file.try_clone().map_err(|e| self.io(e))?,
-            &names,
-            page_rows,
-            offset,
-        )?;
+        let input = file.try_clone().map_err(|e| self.io(e))?;
+        let mut reader = match self.format {
+            Format::Csv => self.csv(input, &names, page_rows, widths, ctx)?,
+            Format::Parquet => self.parquet(input, &names, page_rows, offset, ctx)?,
+        };
         let mut source_row = 0;
+        let mut batch_number = 0;
         loop {
             ctx.check()?;
-            let Some(batch) = reader.next() else {
+            let Some(batch) = reader.batches.next() else {
                 break;
             };
             ctx.check()?;
-            let batch = batch
-                .map_err(|_| Error::new("decode_failed", "read", self.id(), "文件批次解码失败"))?;
+            batch_number += 1;
+            // 批次解码失败时，首条未提交的逻辑记录是可重读位置，不是物理文本行号。
+            let batch = batch.map_err(|error| {
+                self.driver_error("decode_failed", &error, batch_number, source_row + 1)
+            })?;
             let array = |name: &str| {
                 batch
                     .column_by_name(name)
@@ -157,8 +163,16 @@ impl HistorySource for FileSource {
                 .collect::<Result<Vec<_>, _>>()?;
             for i in 0..batch.num_rows() {
                 source_row += 1;
-                let invalid_time =
-                    || Error::new("invalid_time", "read", self.id(), "时间、精度或时区无效");
+                let invalid_time = || {
+                    Error::new(
+                        "invalid_time",
+                        "read",
+                        self.id(),
+                        format!(
+                            "时间、精度或时区无效，batch={batch_number}, source_row={source_row}"
+                        ),
+                    )
+                };
                 let sample_at = samples.get(i).ok_or_else(invalid_time)?;
                 if !req.samples.contains(&sample_at) {
                     continue;
@@ -203,8 +217,6 @@ impl HistorySource for FileSource {
     }
 }
 
-type Batches = Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>>>;
-
 impl FileSource {
     fn io(&self, error: std::io::Error) -> Error {
         Error::new(
@@ -233,7 +245,8 @@ impl FileSource {
     ) -> Result<[u8; 32], Error> {
         file.rewind().map_err(|e| self.io(e))?;
         let mut hash = Sha256::new();
-        let mut buffer = [0; 8192];
+        // 摘要与解码按阶段复用已预留的页预算；小页不额外分配默认 8 KiB。
+        let mut buffer = vec![0; page_bytes.min(READ_BUFFER)];
         loop {
             ctx.check()?;
             let n = file.read(&mut buffer).map_err(|e| self.io(e))?;
@@ -250,92 +263,6 @@ impl FileSource {
         }
         file.rewind().map_err(|e| self.io(e))?;
         Ok(hash.finalize().into())
-    }
-
-    fn reader(
-        &self,
-        mut file: File,
-        names: &[&str],
-        page_rows: usize,
-        offset: FixedOffset,
-    ) -> Result<Batches, Error> {
-        let indices = |schema: &Schema| {
-            names
-                .iter()
-                .map(|name| {
-                    let mut matches = schema
-                        .fields()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.name() == *name);
-                    let (i, _) = matches.next().ok_or_else(|| self.schema_error())?;
-                    if matches.next().is_some() {
-                        return Err(self.schema_error());
-                    }
-                    Ok(i)
-                })
-                .collect::<Result<Vec<_>, Error>>()
-        };
-        match self.format {
-            Format::Csv => {
-                // 仅读取列名；未选择的列不解析成数值，避免识别样本决定模式。
-                let (header, _) = arrow_csv::reader::Format::default()
-                    .with_header(true)
-                    .infer_schema(&mut file, Some(0))
-                    .map_err(|_| self.schema_error())?;
-                let projection = indices(&header)?;
-                let fields = header
-                    .fields()
-                    .iter()
-                    .map(|f| {
-                        let kind = match f.name().as_str() {
-                            "sample_id" | "revision_id" => DataType::UInt64,
-                            "sample_at" | "available_at" | "revised_at" => DataType::Utf8,
-                            "quality" => DataType::Boolean,
-                            _ => DataType::Float64,
-                        };
-                        Field::new(f.name(), kind, true)
-                    })
-                    .collect::<Vec<_>>();
-                file.rewind().map_err(|e| self.io(e))?;
-                let reader = arrow_csv::ReaderBuilder::new(Arc::new(Schema::new(fields)))
-                    .with_header(true)
-                    .with_projection(projection)
-                    .with_batch_size(page_rows)
-                    .build(file)
-                    .map_err(|_| self.schema_error())?;
-                Ok(Box::new(reader))
-            }
-            Format::Parquet => {
-                let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-                    .map_err(|_| self.schema_error())?;
-                // 先拒绝非定宽列及精度不匹配，不能先把长文本整列解码再报模式错误。
-                let columns = indices(reader.schema())?;
-                let zone = offset.to_string();
-                for (position, &index) in columns.iter().enumerate() {
-                    let dtype = reader.schema().field(index).data_type();
-                    let valid = match position {
-                        0 | 1 => dtype == &DataType::UInt64,
-                        2..=4 => {
-                            matches!(dtype,DataType::Timestamp(TimeUnit::Millisecond,Some(tz)) if tz.as_ref()==zone || (offset.local_minus_utc()==0 && tz.as_ref()=="UTC"))
-                        }
-                        5 => dtype == &DataType::Boolean,
-                        _ => dtype == &DataType::Float64,
-                    };
-                    if !valid {
-                        return Err(self.schema_error());
-                    }
-                }
-                let projection = ProjectionMask::roots(reader.parquet_schema(), columns);
-                Ok(Box::new(
-                    reader
-                        .with_projection(projection)
-                        .with_batch_size(page_rows)
-                        .build()
-                        .map_err(|_| self.schema_error())?,
-                ))
-            }
-        }
     }
 }
 
@@ -354,6 +281,8 @@ struct CsvWidths {
     field: CsvField,
     current: usize,
     max: usize,
+    commas: usize,
+    max_columns: usize,
 }
 
 impl CsvWidths {
@@ -370,12 +299,17 @@ impl CsvWidths {
                 ));
             }
             self.max = self.max.max(self.current);
+            if !matches!(self.field, Quoted) && byte == b',' {
+                self.commas += 1;
+            }
+            self.max_columns = self.max_columns.max(self.commas + 1);
             self.field = match (self.field, byte) {
                 (Quoted, b'"') => Closed,
                 (Quoted, _) => Quoted,
                 (Start | Closed, b'"') => Quoted,
                 (_, b'\r' | b'\n') => {
                     self.current = 0;
+                    self.commas = 0;
                     Start
                 }
                 (_, b',') => Start,

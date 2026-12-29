@@ -269,13 +269,18 @@ impl<'a> SnapshotBuilder<'a> {
             if a.sample_at != b.sample_at {
                 continue;
             }
-            if a.sample_id != b.sample_id || (a.revision_id == b.revision_id && !a.same_payload(b))
-            {
+            // 版本号排序后，首次可知时间必须严格递增；同版重放则必须完全一致。
+            let conflict = if a.revision_id == b.revision_id {
+                !a.same_payload(b)
+            } else {
+                b.known_at() <= a.known_at()
+            };
+            if a.sample_id != b.sample_id || conflict {
                 return Err(Error::new(
                     "revision_conflict",
                     "revision_id",
                     &snap.source,
-                    "网格身份冲突或同版异值",
+                    "网格身份冲突、同版异值或修订发布时间未递增",
                 ));
             }
         }
