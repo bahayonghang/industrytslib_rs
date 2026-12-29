@@ -21,8 +21,9 @@ class ServiceReceiptTest(unittest.TestCase):
         text = ('test influx2_flux_history ... ok\n'
                 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;')
         self.assertEqual(checked_tests('influx2', text), ['influx2_flux_history'])
-        with self.assertRaisesRegex(ValueError, 'influx3'):
-            checked_tests('influx3', text)
+        for name in ('influx3', 'disconnected'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                checked_tests(name, text)
 
     def test_different_executed_cases_or_missing_samples_are_not_one_benchmark(self):
         from services import summarize

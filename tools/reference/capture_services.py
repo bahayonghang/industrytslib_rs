@@ -52,10 +52,8 @@ def build_test(suite, origin, compiler):
 def observed_images(name, case):
     # 按容器实际使用的镜像 ID 反查，不能以脚本里的标签代替启动结果。
     refs = case['inputs']['images']
-    containers = {'postgres': ('PG',), 'influx2': ('INFLUX2',), 'influx3': ('INFLUX3',),
-                  'disconnected': ('INFLUX2', 'INFLUX3')}
     ids = []
-    for driver, ref in zip(containers.get(name, ()), refs, strict=True):
+    for driver, ref in zip(SUITES[name].containers, refs, strict=True):
         cid = os.environ[f'ITS_{driver}_CONTAINER']
         actual = subprocess.check_output(
             ['docker', 'container', 'inspect', '--format', '{{.Image}}', cid], text=True).strip()
@@ -78,10 +76,9 @@ def trial(name, program, case):
     elif name == 'postgres':
         forward = ('ITS_PG_ADMIN_URL', 'ITS_PG_READER_URL', 'ITS_PG_WRITER_URL')
         command.extend(['--ignored', 'postgres::'])
-    elif suite.issue == 8:
-        versions = (2, 3) if name == 'disconnected' else (int(name[-1]),)
-        forward = tuple(f'ITS_INFLUX{v}_{field}' for v in versions for field in ('URL', 'TOKEN'))
-        command.extend(['--ignored', '--exact', *case['outputs']['tests']])
+    elif suite.exact:
+        forward = tuple(f'ITS_{driver}_{field}' for driver in suite.containers for field in ('URL', 'TOKEN'))
+        command.extend(['--ignored', '--exact', suite.exact])
     runtime = observed_images(name, case)
     data, elapsed, peak = run(command, b'', cwd=ROOT / 'crates' / suite.package, forward=forward)
     text = data.decode()
@@ -139,9 +136,9 @@ def capture(output, issues, cases):
     targets, programs = {}, {}
     for name, suite in SUITES.items():
         if suite.issue in issues:
-            if suite not in targets:
-                targets[suite] = build_test(suite, origin, compiler)
-            programs[name] = targets[suite]
+            if suite.binary not in targets:
+                targets[suite.binary] = build_test(suite, origin, compiler)
+            programs[name] = targets[suite.binary]
     batch = datetime.now(UTC).strftime('history-%Y%m%dT%H%M%S%fZ')
     trials = samples(programs, compiler, cases)
     if origin != source():

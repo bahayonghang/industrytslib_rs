@@ -14,14 +14,22 @@ class Suite(NamedTuple):
     package: str
     target: str
     features: tuple
+    containers: tuple = ()
+    exact: str | None = None
+
+    @property
+    def binary(self):
+        # 两代服务和停服场景必须来自同一个客户端构建。
+        return self.package, self.target, self.features
 
 
 SUITES = {
     'sqlite': Suite(6, 'its-data', 'sql', ('files', 'sqlite')),
-    'postgres': Suite(6, 'its-data', 'sql', ('files', 'postgres')),
-    'influx2': Suite(8, 'its-data', 'influx_service', ('influx',)),
-    'influx3': Suite(8, 'its-data', 'influx_service', ('influx',)),
-    'disconnected': Suite(8, 'its-data', 'influx_service', ('influx',)),
+    'postgres': Suite(6, 'its-data', 'sql', ('files', 'postgres'), ('PG',)),
+    'influx2': Suite(8, 'its-data', 'influx_service', ('influx',), ('INFLUX2',), 'influx2_flux_history'),
+    'influx3': Suite(8, 'its-data', 'influx_service', ('influx',), ('INFLUX3',), 'influx3_sql_history'),
+    'disconnected': Suite(8, 'its-data', 'influx_service', ('influx',), ('INFLUX2', 'INFLUX3'),
+                          'disconnected_read_retries_once_but_never_replays_write'),
     'live': Suite(9, 'its-data', 'live', ('files',)),
     'live_windows': Suite(9, 'its-dataset', 'live_windows', ('files',)),
 }
@@ -48,15 +56,13 @@ def check_observed(name, case, outputs):
         raise ValueError(f'{name} 实测用例与指定协议、预期行为不符')
 
 
-INFLUX_CASES = {'influx2': 'influx2_flux_history', 'influx3': 'influx3_sql_history'}
-
-
 def checked_tests(suite, text):
+    spec = SUITES[suite]
     names = sorted(re.findall(r'^test ([^\s]+) \.\.\. ok\s*$', text, re.M))
     result = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured;', text, re.M)
     if (not names or len(set(names)) != len(names) or result != [str(len(names))]
-            or suite in INFLUX_CASES and names != [INFLUX_CASES[suite]]
-            or suite in ('postgres', 'sqlite') and not all(name.startswith(suite + '::') for name in names)):
+            or spec.exact and names != [spec.exact]
+            or spec.target == 'sql' and not all(name.startswith(suite + '::') for name in names)):
         raise ValueError(f'{suite} 未实际执行完整的指定测试')
     return names
 
@@ -128,7 +134,7 @@ def validate_services(root, issue, records):
         if (not isinstance(build, dict) or build.get('commit') != row['implementation_version']
                 or build.get('dirty') is not False or build.get('profile') != 'release'
                 or build.get('binary_sha256') != perf['binary_sha256']
-                or binaries.setdefault(suite, build['binary_sha256']) != build['binary_sha256']
+                or binaries.setdefault(suite.binary, build['binary_sha256']) != build['binary_sha256']
                 or build.get('package') != suite.package or build.get('features') != row['features']
                 or build.get('test') != suite.target or build.get('target') != platform.target
                 or not re.fullmatch('[0-9a-f]{40}', build.get('rustc_commit', ''))
