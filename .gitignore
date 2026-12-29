@@ -6,4 +6,6 @@
 .grok/
 ref/
 /reports/
+/target/
+/tests/consumer/target/
 skills-lock.json

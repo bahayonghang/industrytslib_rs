@@ -1,0 +1,15 @@
+[package]
+name = "its-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+clap.workspace = true
+its-runtime.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "industryts-rs"
+path = "src/main.rs"
