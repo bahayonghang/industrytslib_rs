@@ -1,0 +1,48 @@
+name: CPU 原生验证
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    name: ${{ matrix.platform.target }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.95.0', stable]
+        platform:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}-${{ matrix.platform.target }}
+      CPU_TARGET: ${{ matrix.platform.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 安装工具链与审计工具
+        run: |
+          mkdir -p target/cpu
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --component rustfmt,llvm-tools-preview 2>&1 | tee target/cpu/install.log
+      - name: 检查工作区并运行独立消费者
+        run: bash ci/cpu.sh
+      - name: 保存本次验证证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-${{ matrix.platform.target }}-${{ matrix.rust }}
+          path: |
+            target/cpu/
+            Cargo.lock
+            tests/consumer/Cargo.lock
+          if-no-files-found: error

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p target/cpu
+out=$(mktemp -d target/cpu/run.XXXXXXXX)
+
+# 只查发行依赖和动态库名，不把源码目录、开发依赖或配置中的算法名当成依赖。
+check_dependencies() {
+    awk '
+        { sub(/^[0-9]+[[:space:]]*/, "") }
+        tolower($1) ~ /python|pyo3|numpy|cuda|cudnn|cublas|cufft|curand|cusparse|nvrtc|nvml|nvidia|rocm|hipblas|amdhip|opencl|vulkan|gpu|tensorrt|sql|postgres|libpq|odbc|influxdb|mongodb|redis|duckdb|mariadb|tiberius/ {
+            print "CPU 构建含禁用依赖：" $0 > "/dev/stderr"
+            failed = 1
+        }
+        END {
+            if (!NR) print "未读到依赖：" FILENAME > "/dev/stderr"
+            exit (failed || !NR)
+        }
+    ' "$1"
+}
+
+check_workspace() {
+    local name=$1 manifest=$2 target_dir=$3 package
+    shift 3
+    cargo metadata --locked --format-version 1 --no-default-features --filter-platform "$target" \
+        --manifest-path "$manifest" > "$out/$name.metadata.json"
+    for package in "$@"; do
+        local tree=(cargo tree --locked -p "$package" --target "$target" --no-default-features --manifest-path "$manifest")
+        "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$package.normal-build.txt"
+        "${tree[@]}" -e features > "$out/$package.features.txt"
+        "${tree[@]}" -d -e normal,build > "$out/$package.duplicates.txt"
+        check_dependencies "$out/$package.normal-build.txt"
+    done
+    cargo fmt --all --manifest-path "$manifest" -- --check
+    local args=(--locked --no-default-features --target "$target" --manifest-path "$manifest" --target-dir "$target_dir")
+    cargo test --workspace "${args[@]}"
+    # 编译器产物消息记录实际启用的特性，区别于元数据中的可选特性声明。
+    cargo build --release "${args[@]}" --workspace --message-format=json-render-diagnostics > "$out/$name.release.jsonl"
+}
+
+check_linkage() {
+    local binary=$1 name=$2
+    "$objdump" -p "$binary" > "$out/$name.headers.txt"
+    awk '$1 == "NEEDED" || ($1 == "DLL" && $2 == "Name:") { print $NF }' \
+        "$out/$name.headers.txt" > "$out/$name.libraries.txt"
+    check_dependencies "$out/$name.libraries.txt"
+}
+
+verify() {
+    set -x
+    cp Cargo.lock "$out/Cargo.lock"
+    cp tests/consumer/Cargo.lock "$out/consumer.lock"
+    cp tests/consumer/project.toml "$out/project.toml"
+    git rev-parse --verify HEAD > "$out/HEAD.txt"
+    : "${RUSTUP_TOOLCHAIN:?请指定 RUSTUP_TOOLCHAIN}"
+    {
+        rustup show active-toolchain
+        rustc -Vv
+        cargo -V
+        rustfmt --version
+    } > "$out/toolchain.txt"
+    cat "$out/toolchain.txt"
+    local host target sysroot suffix='' objdump cli consumer
+    host=$(awk '/^host:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
+    target=${CPU_TARGET:-$host}
+    [[ "$target" == "$host" ]]
+    sysroot=$(rustc --print sysroot)
+    local isolated=(env -i PATH="$PWD/$out/empty")
+    mkdir "$out/empty"
+    case "$(uname -s):$target" in
+        Linux:x86_64-unknown-linux-gnu) ;;
+        MINGW*:x86_64-pc-windows-msvc|MSYS*:x86_64-pc-windows-msvc|UCRT*:x86_64-pc-windows-msvc)
+            suffix=.exe
+            sysroot=$(cygpath -u "${sysroot%$'\r'}")
+            isolated+=(SYSTEMROOT="$(cygpath -wW)")
+            ;;
+        *) echo "不支持在当前主机验证 $target" >&2; return 1 ;;
+    esac
+    objdump="$sysroot/lib/rustlib/$target/bin/llvm-objdump$suffix"
+
+    check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli
+    cli="$PWD/target/$target/release/industryts-rs$suffix"
+    check_linkage "$cli" its-cli
+    ITS_CLI=$cli
+    if [[ -n "$suffix" ]]; then
+        ITS_CLI=$(cygpath -aw "$cli")
+    fi
+    export ITS_CLI
+    check_workspace consumer tests/consumer/Cargo.toml target/consumer its-consumer
+    consumer="$PWD/target/consumer/$target/release/its-consumer$suffix"
+    check_linkage "$consumer" its-consumer
+
+    "${isolated[@]}" "$cli" list > "$out/list.json"
+    "${isolated[@]}" "$cli" check tests/consumer/project.toml > "$out/cli.json"
+    "${isolated[@]}" "$consumer" tests/consumer/project.toml > "$out/consumer.json"
+    test -s "$out/list.json"
+    test -s "$out/cli.json"
+    diff -u "$out/cli.json" "$out/consumer.json"
+}
+
+verify 2>&1 | tee "$out/verify.log"
