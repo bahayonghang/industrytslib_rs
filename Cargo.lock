@@ -160,6 +160,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "its-opt"
+version = "0.1.0"
+dependencies = [
+ "its-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "its-runtime"
 version = "0.1.0"
 dependencies = [
