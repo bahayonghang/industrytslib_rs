@@ -5,12 +5,11 @@ use its_core::RunContext;
 use its_models::dlinear::{Config, DLinear, Named};
 use its_train::dlinear::Sgd;
 
-#[test]
-fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::Error>> {
+fn scalar_model(window: usize) -> candle_core::Result<DLinear> {
     let config = Config {
         seq_len: 1,
         pred_len: 1,
-        moving_avg: 1,
+        moving_avg: window,
         individual: false,
         channels: vec!["temperature".into()],
     };
@@ -25,7 +24,47 @@ fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::E
             Tensor::new(&[0f32], &Device::Cpu)?,
         );
     }
-    let mut model = DLinear::from_named(config, weights)?;
+    DLinear::from_named(config, weights)
+}
+
+#[test]
+fn step_reserves_backprop_before_mutation_and_charges_the_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut model = scalar_model(9)?;
+    let mut optimizer = Sgd::new(0.1, 0.8)?;
+    let x = Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?;
+    let target = x.zeros_like()?;
+    let run = RunContext::new(1 << 20, None);
+    optimizer.step(&run, &mut model, &x, &target)?;
+    let before = model.encode()?;
+    let mut reference = model.clone();
+    let mut control = optimizer.clone();
+    // 18 个补边值、趋势、残差、两路投影、预测、输入梯度和四个参数梯度。
+    let result_bytes = (18 + 6 * 2 + 4) * size_of::<f32>();
+    for bytes in [0, 1, result_bytes] {
+        let limited = RunContext::new(bytes, None);
+        let error = optimizer
+            .step(&limited, &mut model, &x, &target)
+            .err()
+            .expect("配额不足时不能提交训练步");
+        assert_eq!(error.code, "resource_exhausted");
+        assert_eq!(limited.used_bytes(), 0);
+        assert_eq!(model.encode()?, before);
+    }
+    let actual = optimizer.step(&run, &mut model, &x, &target)?;
+    assert_eq!(run.used_bytes(), result_bytes);
+    assert!(run.peak_bytes() > result_bytes);
+    let expected = control.step(&RunContext::new(1 << 20, None), &mut reference, &x, &target)?;
+    assert_eq!(actual.loss, expected.loss);
+    assert_eq!(model.encode()?, reference.encode()?);
+    drop(actual);
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::Error>> {
+    let mut model = scalar_model(1)?;
     let mut optimizer = Sgd::new(0.1, 0.)?;
     let x = Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?;
     let run = RunContext::new(1 << 20, None);

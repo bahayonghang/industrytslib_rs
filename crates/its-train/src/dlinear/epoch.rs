@@ -1,12 +1,12 @@
 use candle_core::{CpuStorage, Device, Storage, Tensor};
-use its_core::{Error, RunContext};
+use its_core::{Error, MemoryPermit, RunContext};
 use its_models::dlinear::{Config, DLinear, Named, check_finite};
 use rand::{RngCore, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{Sgd, backend, invalid};
+use super::{Sgd, backend, invalid, workspace};
 
 mod checkpoint;
 
@@ -28,7 +28,7 @@ pub struct Settings {
     pub momentum: f32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Epoch {
     pub number: u64,
     pub order: Vec<u32>,
@@ -37,6 +37,19 @@ pub struct Epoch {
     pub validation_mse: f32,
     pub best_epoch: u64,
     pub best_mse: f32,
+    _permit: MemoryPermit,
+}
+
+impl PartialEq for Epoch {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
+            && self.order == other.order
+            && self.losses == other.losses
+            && self.lr == other.lr
+            && self.validation_mse == other.validation_mse
+            && self.best_epoch == other.best_epoch
+            && self.best_mse == other.best_mse
+    }
 }
 
 struct Best {
@@ -96,14 +109,28 @@ impl Batch {
     }
 }
 
-fn score(model: &DLinear, validation: &Batch) -> candle_core::Result<f32> {
-    let prediction = model.forward(&validation.input)?.prediction;
-    let loss = candle_nn::loss::mse(&prediction, &validation.target)?;
-    check_finite(&loss)?;
-    loss.to_scalar()
-}
-
 impl Trainer {
+    fn score(&self, model: &DLinear, run: Option<&RunContext>) -> Result<f32, Error> {
+        let validation = &self.data.validation;
+        let samples = validation.input.dims()[0];
+        let batch = self.settings.batch_size;
+        let mut weighted = 0.;
+        for start in (0..samples).step_by(batch) {
+            if let Some(run) = run {
+                run.check()?;
+            }
+            let count = batch.min(samples - start);
+            let input = validation.input.narrow(0, start, count).map_err(backend)?;
+            let target = validation.target.narrow(0, start, count).map_err(backend)?;
+            let prediction = model.forward(&input).map_err(backend)?.prediction.detach();
+            let loss = candle_nn::loss::mse(&prediction, &target).map_err(backend)?;
+            check_finite(&loss).map_err(backend)?;
+            // 各样本的时间和通道数相同，按实际行数还原尾批权重。
+            weighted += f64::from(loss.to_scalar::<f32>().map_err(backend)?) * count as f64;
+        }
+        Ok((weighted / samples as f64) as f32)
+    }
+
     pub fn new(model: DLinear, mut data: Data, settings: Settings) -> Result<Self, Error> {
         if settings.batch_size == 0 {
             return Err(invalid("batch_size", "批次大小必须为正"));
@@ -150,7 +177,16 @@ impl Trainer {
 
     /// 只提交完整轮次。模型和优化器共享只读旧张量，途中取消不会推进随机流或覆盖最佳结果。
     pub fn epoch(&mut self, run: &RunContext) -> Result<Epoch, Error> {
-        let _permit = run.reserve((self.samples() + self.batches()) * size_of::<u32>())?;
+        run.check()?;
+        let plan = workspace::epoch(
+            self.model.config(),
+            &self.data,
+            self.settings,
+            !self.optimizer.velocity.is_empty(),
+            self.best.as_ref().is_some_and(|b| b.epoch < self.completed),
+        )?;
+        let mut workspace = run.reserve(plan.peak)?;
+        let permit = workspace.split_off(plan.result)?;
         let number = self.completed + 1;
         let mut rng = self.rng.clone();
         let mut order: Vec<_> = (0..self.samples() as u32).collect();
@@ -162,10 +198,14 @@ impl Trainer {
         for ids in order.chunks(self.settings.batch_size) {
             run.check()?;
             let batch = self.data.train.select(ids).map_err(backend)?;
-            let step = optimizer.step(run, &mut model, &batch.input, &batch.target)?;
-            losses.push(step.loss);
+            let update = optimizer
+                .compute(&model, &batch.input, &batch.target)
+                .map_err(backend)?;
+            losses.push(update.loss);
+            model = update.model;
+            optimizer.velocity = update.velocity;
         }
-        let validation_mse = score(&model, &self.data.validation).map_err(backend)?;
+        let validation_mse = self.score(&model, Some(run))?;
         run.check()?;
         if self
             .best
@@ -191,6 +231,7 @@ impl Trainer {
             validation_mse,
             best_epoch: best.epoch,
             best_mse: best.mse,
+            _permit: permit,
         })
     }
 }

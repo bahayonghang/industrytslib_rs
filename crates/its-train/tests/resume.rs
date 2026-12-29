@@ -66,6 +66,78 @@ fn values(named: &Named) -> Vec<(&str, Vec<f32>)> {
 }
 
 #[test]
+fn epoch_quota_failure_preserves_progress_and_retries_the_same_shuffle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    let mut control = Trainer::new(model()?, data()?, settings())?;
+    assert_eq!(trainer.epoch(&run)?, control.epoch(&run)?);
+    let result_bytes = 5 * size_of::<u32>() + 3 * size_of::<f32>();
+    for bytes in [0, result_bytes, result_bytes + 1] {
+        let limited = RunContext::new(bytes, None);
+        assert_eq!(
+            trainer.epoch(&limited).unwrap_err().code,
+            "resource_exhausted"
+        );
+        assert_eq!(limited.used_bytes(), 0);
+        assert_eq!(limited.peak_bytes(), 0, "启动洗牌前就要预留整个工作区");
+        assert_eq!(trainer.steps(), control.steps());
+        assert_eq!(values(trainer.velocity()), values(control.velocity()));
+        assert_eq!(trainer.model().encode()?, control.model().encode()?);
+        assert_eq!(
+            trainer.best().unwrap().encode()?,
+            control.best().unwrap().encode()?
+        );
+    }
+    let actual = trainer.epoch(&run)?;
+    assert_eq!(run.used_bytes(), result_bytes);
+    assert_eq!(actual, control.epoch(&run)?);
+    assert_eq!(trainer.model().encode()?, control.model().encode()?);
+    assert_eq!(values(trainer.velocity()), values(control.velocity()));
+    drop(actual);
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn validation_bounds_the_workspace_and_weights_the_tail_batch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let make_data = |rows: usize| -> candle_core::Result<Data> {
+        let zeros = |n| Tensor::from_vec(vec![0f32; n * 4], (n, 2, 2), &Device::Cpu);
+        let mut targets = vec![0f32; rows * 2];
+        targets[(rows - 1) * 2..].fill(10.);
+        Ok(Data {
+            train: Batch {
+                input: zeros(1)?,
+                target: Tensor::new(&[[[0f32, 0.]]], &Device::Cpu)?,
+            },
+            validation: Batch {
+                input: zeros(rows)?,
+                target: Tensor::from_vec(targets, (rows, 1, 2), &Device::Cpu)?,
+            },
+        })
+    };
+    let settings = Settings {
+        batch_size: 8,
+        ..settings()
+    };
+    let run = RunContext::new(1 << 20, None);
+    let mut small = Trainer::new(model()?, make_data(9)?, settings)?;
+    assert!((small.epoch(&run)?.validation_mse - 100. / 9.).abs() < 2e-6);
+    // 多出的快照每行四个历史值、两个监督值，批内工作区不能跟着分区长度增长。
+    let budget = run.peak_bytes() + (257 - 9) * 6 * size_of::<f32>();
+    let bounded = RunContext::new(budget, None);
+    let mut large = Trainer::new(model()?, make_data(257)?, settings)?;
+    assert!((large.epoch(&bounded)?.validation_mse - 100. / 257.).abs() < 1e-7);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("validation-tail");
+    large.save(&path)?;
+    let mut resumed = Trainer::resume(&path, &config(), make_data(257)?, settings)?;
+    assert_eq!(resumed.epoch(&run)?, large.epoch(&run)?);
+    Ok(())
+}
+
+#[test]
 fn resume_matches_next_batch_momentum_and_best_across_epochs()
 -> Result<(), Box<dyn std::error::Error>> {
     let run = RunContext::new(1 << 20, None);
@@ -153,6 +225,55 @@ fn refuses_partial_corrupt_or_incompatible_training_packages()
     trainer.save(&missing)?;
     std::fs::remove_file(missing.join("sampler.json"))?;
     assert!(Trainer::resume(&missing, &config(), data()?, settings()).is_err());
+    Ok(())
+}
+
+#[test]
+fn current_best_epoch_requires_the_same_weights() -> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("first");
+    let initial = model()?;
+    let mut trainer = Trainer::new(initial.clone(), data()?, settings())?;
+    assert_eq!(trainer.epoch(&run)?.best_epoch, 1);
+    trainer.save(&path)?;
+    let bundle = DLinear::load_training(&path, &config())?;
+    assert_ne!(
+        values(initial.parameters()),
+        values(bundle.best.parameters())
+    );
+    let mixed = root.path().join("mixed");
+    initial.save_training(&mixed, &bundle.best, &bundle.velocity, &bundle.state)?;
+    assert!(Trainer::resume(&mixed, &config(), data()?, settings()).is_err());
+
+    let mut resumed = Trainer::resume(&path, &config(), data()?, settings())?;
+    assert_eq!(resumed.epoch(&run)?, trainer.epoch(&run)?);
+    assert_eq!(values(resumed.velocity()), values(trainer.velocity()));
+    Ok(())
+}
+
+#[test]
+fn latest_score_cannot_beat_a_recorded_earlier_best() -> Result<(), Box<dyn std::error::Error>> {
+    let zeros = || -> candle_core::Result<Data> {
+        let mut batch = data()?;
+        batch.validation.input = batch.validation.input.zeros_like()?;
+        batch.validation.target = batch.validation.target.zeros_like()?;
+        Ok(batch)
+    };
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("second");
+    let mut trainer = Trainer::new(model()?, zeros()?, settings())?;
+    trainer.epoch(&run)?;
+    assert!(trainer.epoch(&run)?.best_mse > 0.);
+    trainer.save(&path)?;
+    let mut bundle = DLinear::load_training(&path, &config())?;
+    bundle.state["selection"]["best_epoch"] = 1.into();
+    bundle.state["selection"]["stale_epochs"] = 1.into();
+    let mixed = root.path().join("better");
+    // 初始偏置为零，在全零验证集上误差为零，不能比登记的最佳误差更小。
+    model()?.save_training(&mixed, &bundle.best, &bundle.velocity, &bundle.state)?;
+    assert!(Trainer::resume(&mixed, &config(), zeros()?, settings()).is_err());
     Ok(())
 }
 

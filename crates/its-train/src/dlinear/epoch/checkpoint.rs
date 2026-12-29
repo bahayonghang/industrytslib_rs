@@ -1,10 +1,11 @@
 use std::path::Path;
 
+use candle_core::{CpuStorage, Storage};
 use its_core::Error;
 use its_models::dlinear::{Config, DLinear, TrainingPackage, check_finite};
 use serde_json::{Value, json};
 
-use super::{Best, Data, Settings, Trainer, backend, invalid, score};
+use super::{Best, Data, Settings, Trainer, backend, invalid};
 
 impl Trainer {
     fn state(&self, best: &Best) -> Value {
@@ -60,6 +61,21 @@ impl Trainer {
         {
             return Err(invalid("progress", "轮次、随机流和训练步数不一致"));
         }
+        if best_epoch == completed {
+            // 两个分区均已按同一配置解码为独立的连续 CPU 参数；精确恢复还要区分正负零。
+            for (name, current) in trainer.model.parameters() {
+                let (current, _) = current.storage_and_layout();
+                let (selected, _) = best.parameters()[name].storage_and_layout();
+                let (Storage::Cpu(CpuStorage::F32(a)), Storage::Cpu(CpuStorage::F32(b))) =
+                    (&*current, &*selected)
+                else {
+                    return Err(invalid("weights", "仅接受 CPU float32 参数"));
+                };
+                if !a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()) {
+                    return Err(invalid("selection", "当前轮为最佳轮，两组参数必须一致"));
+                }
+            }
+        }
         if settings.momentum == 0. {
             if !velocity.is_empty() {
                 return Err(invalid("optimizer", "无动量 SGD 不应含动量张量"));
@@ -78,10 +94,17 @@ impl Trainer {
         }
         trainer.completed = completed;
         trainer.rng.set_word_pos(position.into());
-        let mse = score(&best, &trainer.data.validation).map_err(backend)?;
+        let mse = trainer.score(&best, None)?;
+        if best_epoch < completed && trainer.score(&trainer.model, None)? < mse {
+            return Err(invalid("selection", "当前模型优于记录的最佳模型"));
+        }
         let best = Best {
             epoch: best_epoch,
-            model: best,
+            model: if best_epoch == completed {
+                trainer.model.clone()
+            } else {
+                best
+            },
             mse,
         };
         // 校验整个冻结状态，包括数据摘要、固定调度器、精度、下一批游标和选优规则。
