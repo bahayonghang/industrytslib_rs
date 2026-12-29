@@ -1,5 +1,6 @@
 //! 单实体、单连续工况段的监督窗口。窗口只存锚点，批次才按该锚点还原历史。
 mod batch;
+mod decode;
 mod fit;
 mod prefix;
 
@@ -89,6 +90,11 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
 }
 
 impl Plan {
+    // 只在确认训练分区非空后使用。训练历史的成员资格不依赖未来标签。
+    fn last_train_anchor(&self) -> i64 {
+        self.train_end - self.horizon as i64 * self.step_ms - self.step_ms
+    }
+
     fn heap_bytes(&self) -> usize {
         let column_bytes = |c: &Column| c.source.capacity() + c.signal.capacity();
         let mut bytes = self.features.capacity() * size_of::<Feature>()
@@ -132,6 +138,21 @@ impl<'a> Binding<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TrainingHistory {
+    start: i64,
+    last: i64,
+    back: i64,
+}
+
+impl TrainingHistory {
+    // 从首个完整历史到最后可预测锚点，训练网格连续。即使该锚点没有监督，
+    // 它仍决定这一个历史格最晚能接纳哪版观测。
+    fn cutoff(self, grid: i64) -> i64 {
+        grid.saturating_add(self.back).min(self.last)
+    }
+}
+
 struct Input<'a> {
     binding: Binding<'a>,
     warmup: usize,
@@ -166,6 +187,14 @@ impl<'a> Input<'a> {
         })
     }
 
+    fn training_history(&self, plan: &Plan) -> TrainingHistory {
+        TrainingHistory {
+            start: self.binding.source.samples().start,
+            last: plan.last_train_anchor(),
+            back: self.lookback(plan),
+        }
+    }
+
     fn lookback(&self, plan: &Plan) -> i64 {
         let span = self.binding.source.samples();
         let rows = ((span.end - span.start) / plan.step_ms) as usize;
@@ -183,18 +212,29 @@ pub struct Dataset<'a> {
     fit: Fitted,
     prefixes: Prefixes,
     context: RunContext,
+    _config: MemoryPermit,
     _permit: MemoryPermit,
 }
 
 impl<'a> Dataset<'a> {
     pub fn plan(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
-        let mut data = Self::index(sources, plan, ctx)?;
+        ctx.check()?;
+        let config = ctx.reserve(
+            plan.heap_bytes()
+                .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>()),
+        )?;
+        let mut data = Self::index(sources, plan, ctx, config)?;
         data.fit = data.fit_training()?;
         ctx.check()?;
         Ok(data)
     }
 
-    fn index(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
+    fn index(
+        sources: &'a [&'a Snapshot],
+        plan: Plan,
+        ctx: &RunContext,
+        config: MemoryPermit,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         let first = sources
             .first()
@@ -231,9 +271,8 @@ impl<'a> Dataset<'a> {
             .ok_or_else(|| invalid("samples", "窗口索引过大"))?;
         let permit = ctx.reserve(
             bytes
-                .saturating_add(plan.heap_bytes())
-                .saturating_add(plan.features.len() * (size_of::<Input>() + size_of::<Stats>()))
-                .saturating_add(plan.targets.len() * (size_of::<Binding>() + size_of::<Stats>())),
+                .saturating_add(plan.features.len() * size_of::<Input>())
+                .saturating_add(plan.targets.len() * size_of::<Binding>()),
         )?;
         for (i, source) in sources.iter().enumerate() {
             if source.entity() != first.entity()
@@ -325,6 +364,7 @@ impl<'a> Dataset<'a> {
             fit: Fitted::default(),
             prefixes,
             context: ctx.clone(),
+            _config: config,
             _permit: permit,
         })
     }

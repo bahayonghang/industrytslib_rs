@@ -93,9 +93,10 @@ impl Prefixes {
         windows: &[Window],
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        // 最后一个训练锚点的前缀就是整折，直接复用冻结参数。
+        // 只有时间上最后一个训练锚点才可复用整折参数；它可能已因标签缺失被剔除。
         let count = if plan.standardize {
-            windows.partition_point(|w| w.partition == Partition::Train) - 1
+            let last = plan.last_train_anchor();
+            windows.partition_point(|w| w.partition == Partition::Train && w.anchor < last)
         } else {
             0
         };
@@ -135,11 +136,8 @@ fn fill_column<'s>(
     ctx: &RunContext,
 ) -> Result<(), Error> {
     let source = input.binding.source;
-    let back = input.lookback(plan);
-    let start = train[0]
-        .anchor
-        .saturating_sub(back)
-        .max(source.samples().start);
+    let history = input.training_history(plan);
+    let start = history.start;
     let last = train.last().unwrap().anchor;
     let rows = source.rows();
     let rows = &rows[rows.partition_point(|r| r.sample_at < start)
@@ -154,7 +152,11 @@ fn fill_column<'s>(
     )?;
     // 快照保证同一网格的修订按可知时间严格递增；到达时直接替换该格。
     let mut events = allocated(rows.len())?;
-    events.extend(rows.iter().filter(|row| row.known_at() <= last));
+    // 跳过的锚点不需要输出参数，但在其历史范围内到达的版本仍要更新统计量。
+    events.extend(
+        rows.iter()
+            .filter(|row| row.known_at() <= history.cutoff(row.sample_at).min(last)),
+    );
     events.sort_unstable_by_key(|row| row.known_at());
     let mut events = events.into_iter().peekable();
     let mut tree = allocated(nodes)?;
@@ -162,10 +164,6 @@ fn fill_column<'s>(
     for (window, scale) in train.iter().zip(output) {
         ctx.check()?;
         while let Some(row) = events.next_if(|row| row.known_at() <= window.anchor) {
-            // 剔除窗口不参与统计；等到下一个有效锚点时，该格可能已移出历史和预热。
-            if window.anchor - row.sample_at > back {
-                continue;
-            }
             let mut node = base + ((row.sample_at - start) / plan.step_ms) as usize;
             tree[node] = Moments::default();
             if let Reading::Valid(x) = row.reading(input.binding.column) {

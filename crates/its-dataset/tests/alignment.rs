@@ -63,8 +63,9 @@ fn separate_lab_publication_controls_each_anchor_and_label_cutoff() {
     let data = Dataset::plan(&sources, plan.clone(), &ctx).unwrap();
     assert_eq!(data.excluded().no_labels, 3);
     assert_eq!(data.fit().targets[0].count, 3);
-    assert_eq!(data.fit().features[0].count, 3);
-    assert_eq!(data.fit().features[1].count, 5);
+    // 锚点 5 的监督未及时发布，历史仍纳入整折；锚点 4 仍只用自己的前缀。
+    assert_eq!(data.fit().features[0].count, 4);
+    assert_eq!(data.fit().features[1].count, 6);
     let samples = data.batch(&[2, 0]).unwrap();
     assert_eq!(samples.anchors(), [4, 2]);
     assert_eq!(samples.history()[0].value, Some(1. / (2f64 / 3.).sqrt()));

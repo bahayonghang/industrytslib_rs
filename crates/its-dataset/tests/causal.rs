@@ -43,6 +43,45 @@ fn series(
     builder.finish().unwrap()
 }
 
+fn labels(ctx: &RunContext, end: i64, revoked: Option<i64>, missing: Option<i64>) -> Snapshot {
+    let request = Scan {
+        entity: "kiln",
+        segment: "run",
+        projection: &[Signal::new("y", "kg")],
+        utc_offset_minutes: 0,
+        samples: 0..end,
+        visible_at: end,
+        version: None,
+        page_bytes: 256,
+    };
+    let mut builder = SnapshotBuilder::new("lab", &request, [2; 32], ctx).unwrap();
+    for t in 0..end {
+        let row = Observation {
+            sample_at: t,
+            sample_id: t as u64,
+            revision_id: 0,
+            source_row: t as u64 + 1,
+            revised_at: None,
+            available_at: t,
+            quality: true,
+            values: Box::new([(missing != Some(t)).then_some(t as f64)]),
+        };
+        if revoked == Some(t) {
+            builder
+                .push(Observation {
+                    revision_id: 1,
+                    source_row: end as u64 + 1,
+                    revised_at: Some(t + 2),
+                    values: Box::new([None]),
+                    ..row
+                })
+                .unwrap();
+        }
+        builder.push(row).unwrap();
+    }
+    builder.finish().unwrap()
+}
+
 fn plan() -> Plan {
     Plan {
         step_ms: 1,
@@ -58,6 +97,63 @@ fn plan() -> Plan {
         }],
         targets: vec![Column::new("sensor", "y")],
     }
+}
+
+#[test]
+fn future_label_revocation_cannot_rewrite_an_earlier_feature_prefix() {
+    let ctx = RunContext::new(65536, None);
+    let x = series(&ctx, 9, 0, &[]);
+    let y = labels(&ctx, 9, None, None);
+    let revoked = labels(&ctx, 9, Some(1), None);
+    let before = [&x, &y];
+    let after = [&x, &revoked];
+    let cfg = Plan {
+        history: 1,
+        targets: vec![Column::new("lab", "y")],
+        ..plan()
+    };
+    let baseline = Dataset::plan(&before, cfg.clone(), &ctx).unwrap();
+    let data = Dataset::plan(&after, cfg, &ctx).unwrap();
+    assert_eq!(data.excluded().no_labels, 1);
+    assert_eq!(data.fit().targets[0].count, 3);
+    assert_eq!(data.fit().targets[0].mean, 3.);
+    let batch = data.batch(&[0]).unwrap();
+    assert_eq!(batch.anchors(), [1]);
+    assert_eq!(batch.history()[0].value, Some(1.));
+    assert_eq!(batch.history(), baseline.batch(&[1]).unwrap().history());
+    assert_eq!(data.fit().features, baseline.fit().features);
+}
+
+#[test]
+fn skipped_training_anchors_still_advance_history_but_not_supervision() {
+    let ctx = RunContext::new(65536, None);
+    let x = series(&ctx, 10, 0, &[(1, 2, Some(5.)), (1, 3, Some(100.))]);
+    let y = labels(&ctx, 10, Some(3), Some(5));
+    let sources = [&x, &y];
+    let cfg = Plan {
+        train_end: 6,
+        validation_end: 8,
+        targets: vec![Column::new("lab", "y")],
+        ..plan()
+    };
+    let data = Dataset::plan(&sources, cfg, &ctx).unwrap();
+    assert_eq!(data.excluded().no_labels, 2);
+    assert_eq!(data.fit().targets[0].count, 2);
+    assert_eq!(data.fit().targets[0].mean, 3.);
+    let batch = data.batch(&[0, 1, 2]).unwrap();
+    assert_eq!(batch.anchors(), [1, 3, 5]);
+    // 锚点 2 无监督，但恰是 x(1) 修订为 5 时最后一个覆盖该格的锚点。
+    // 锚点 3 只能用 [0,5,2,3]。锚点 4 无监督，整折仍须计入 x(4)。
+    assert_eq!(batch.history()[3].value, Some(0.5 / 3.25f64.sqrt()));
+    assert_eq!(data.fit().features[0].count, 5);
+    assert_eq!(data.fit().features[0].mean, 2.8);
+    assert!((batch.history()[4].value.unwrap() - 1.2 / 2.96f64.sqrt()).abs() < 1e-14);
+    let saved = data.save().unwrap();
+    let restored = Dataset::restore(&sources, &saved, &ctx).unwrap();
+    assert_eq!(
+        restored.batch(&[0, 1, 2]).unwrap().history(),
+        batch.history()
+    );
 }
 
 #[test]
@@ -134,9 +230,9 @@ fn delayed_warmup_is_observed_once_and_can_fill_the_history() {
     cfg.validation_end = 9;
     cfg.features[0].transforms = vec![Transform::ForwardFill { limit: Some(1) }];
     let data = Dataset::plan(&sources, cfg, &ctx).unwrap();
-    // 训练锚点 0..=3 看不到当前格，只能从预热取到 0、1、2。
-    assert_eq!(data.fit().features[0].count, 3);
-    assert_eq!(data.fit().features[0].mean, 1.);
+    // 训练锚点 0..=4 看不到当前格；最后一个锚点无监督，但其预热仍贡献 3。
+    assert_eq!(data.fit().features[0].count, 4);
+    assert_eq!(data.fit().features[0].mean, 1.5);
     let batch = data.batch(&[0, 1, 2, 3]).unwrap();
     let h = batch.history();
     assert_eq!(h[0].raw, None);
@@ -212,6 +308,33 @@ fn index_charges_reserved_weight_capacity_before_validation() {
         Err(e) if e.code == "resource_exhausted"
     ));
     assert_eq!(ctx.used_bytes(), used);
+}
+
+#[test]
+fn restore_rejects_expanded_weights_before_decoding_the_tail() {
+    let ctx = RunContext::new(2 << 20, None);
+    let snap = series(&ctx, 9, 0, &[]);
+    let sources = [&snap];
+    let mut cfg = plan();
+    cfg.features[0].transforms = vec![Transform::Weighted {
+        weights: vec![1.; 65_536],
+    }];
+    let data = Dataset::plan(&sources, cfg, &ctx).unwrap();
+    let saved = data.save().unwrap();
+    let small = RunContext::new(320 << 10, None);
+    assert!(saved.len() < 320 << 10);
+    // 即使尾部损坏，读取权重时也必须先因内存不足停止，不能整列展开后才报格式错误。
+    for bytes in [&saved[..], &saved[..saved.len() - 1]] {
+        assert!(matches!(
+            Dataset::restore(&sources, bytes, &small),
+            Err(e) if e.code == "resource_exhausted"
+        ));
+        assert_eq!(small.used_bytes(), 0);
+    }
+    let enough = RunContext::new(900 << 10, None);
+    let restored = Dataset::restore(&sources, &saved, &enough).unwrap();
+    assert!(enough.used_bytes() >= 65_536 * size_of::<f64>());
+    assert_eq!(restored.fit(), data.fit());
 }
 
 #[test]

@@ -59,74 +59,67 @@ struct Saved<P = Plan, F = Fitted> {
 }
 
 impl<'a> Dataset<'a> {
+    fn fit_column(
+        &self,
+        binding: Binding<'_>,
+        mut grid: i64,
+        last: i64,
+        mut cutoff: impl FnMut(i64) -> Option<i64>,
+    ) -> Result<Stats, Error> {
+        let mut moments = Moments::default();
+        let mut hash = Sha256::new();
+        loop {
+            self.context.check()?;
+            if let Some((row, Reading::Valid(x))) =
+                cutoff(grid).and_then(|visible| binding.read(grid, visible))
+            {
+                moments.push(x);
+                hash.update(grid.to_le_bytes());
+                hash.update(row.sample_id.to_le_bytes());
+                hash.update(row.revision_id.to_le_bytes());
+                hash.update(x.to_le_bytes());
+            }
+            if grid == last {
+                break;
+            }
+            grid += self.plan.step_ms;
+        }
+        Ok(Stats {
+            count: moments.count,
+            mean: moments.mean,
+            scale: moments.scale()?,
+            rows_digest: hash.finalize().into(),
+        })
+    }
+
     pub(super) fn fit_training(&self) -> Result<Fitted, Error> {
+        let mut features = allocated(self.inputs.len())?;
+        for input in &self.inputs {
+            let history = input.training_history(&self.plan);
+            features.push(
+                self.fit_column(input.binding, history.start, history.last, |grid| {
+                    Some(history.cutoff(grid))
+                })?,
+            );
+        }
+        // 标签仍只取有监督窗口的预测区间，在训练右边界前选取版本。
         let train = &self.windows[..self
             .windows
             .partition_point(|w| w.partition == Partition::Train)];
-        let fit_column = |binding: Binding<'_>, lookback: Option<i64>| -> Result<Stats, Error> {
-            let mut moments = Moments::default();
-            let mut hash = Sha256::new();
-            let mut next = 0;
-            let step = self.plan.step_ms;
-            let ahead = self.plan.horizon as i64 * step;
-            let mut grid = match lookback {
-                Some(back) => train[0]
-                    .anchor
-                    .saturating_sub(back)
-                    .max(binding.source.samples().start),
-                None => train[0].anchor + step,
-            };
-            let label = lookback.is_none();
-            let last = train.last().unwrap().anchor + if label { ahead } else { 0 };
-            // 每个网格只投一票，采用包含它的最后一个训练窗口能看到的版本。
-            // 标签的可见性与历史无关，只以拟合截止为界；剔除窗口不贡献拟合行。
-            loop {
-                self.context.check()?;
-                let upper = match lookback {
-                    Some(back) => grid.saturating_add(back),
-                    None => grid - step,
-                };
-                while next < train.len() && train[next].anchor <= upper {
-                    next += 1;
-                }
-                let lower = if label {
-                    grid.saturating_sub(ahead)
-                } else {
-                    grid
-                };
-                if next > 0 && train[next - 1].anchor >= lower {
-                    let cutoff = if label {
-                        self.plan.train_end - 1
-                    } else {
-                        train[next - 1].anchor
-                    };
-                    if let Some((row, Reading::Valid(x))) = binding.read(grid, cutoff) {
-                        moments.push(x);
-                        hash.update(grid.to_le_bytes());
-                        hash.update(row.sample_id.to_le_bytes());
-                        hash.update(row.revision_id.to_le_bytes());
-                        hash.update(x.to_le_bytes());
-                    }
-                }
-                if grid == last {
-                    break;
-                }
-                grid += step;
-            }
-            Ok(Stats {
-                count: moments.count,
-                mean: moments.mean,
-                scale: moments.scale()?,
-                rows_digest: hash.finalize().into(),
-            })
-        };
-        let mut features = allocated(self.inputs.len())?;
-        for input in &self.inputs {
-            features.push(fit_column(input.binding, Some(input.lookback(&self.plan)))?);
-        }
+        let step = self.plan.step_ms;
+        let ahead = self.plan.horizon as i64 * step;
+        let first = train[0].anchor + step;
+        let last = train.last().unwrap().anchor + ahead;
         let mut targets = allocated(self.targets.len())?;
         for &binding in &self.targets {
-            targets.push(fit_column(binding, None)?);
+            let mut next = 0;
+            targets.push(self.fit_column(binding, first, last, |grid| {
+                while next < train.len() && train[next].anchor < grid {
+                    next += 1;
+                }
+                (next > 0 && train[next - 1].anchor >= grid.saturating_sub(ahead))
+                    .then_some(self.plan.train_end - 1)
+            })?);
         }
         Ok(Fitted { features, targets })
     }
@@ -186,9 +179,11 @@ impl<'a> Dataset<'a> {
         bytes: &[u8],
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        let _permit = ctx.reserve(bytes.len())?;
+        let scratch = ctx.reserve(bytes.len())?;
+        let config = super::decode::reserve(bytes, ctx)?;
         let Object(state) = serde_json::from_slice::<Object<Saved>>(bytes)
             .map_err(|_| invalid("fit", "参数格式无效"))?;
+        drop(scratch);
         if state.version != 1
             || state.fit.features.len() != state.plan.features.len()
             || state.fit.targets.len() != state.plan.targets.len()
@@ -201,7 +196,7 @@ impl<'a> Dataset<'a> {
         {
             return Err(invalid("fit", "参数版本、统计量或列数无效"));
         }
-        let mut data = Self::index(sources, state.plan, ctx)?;
+        let mut data = Self::index(sources, state.plan, ctx, config)?;
         data.fit = state.fit;
         if data.fingerprint()? != state.digest {
             return Err(invalid("fit", "参数或冻结来源摘要不符"));
