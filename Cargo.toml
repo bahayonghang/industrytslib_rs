@@ -19,6 +19,8 @@ serde_json = { version = "=1.0.157", default-features = false, features = ["std"
 serde_path_to_error = { version = "=0.1.20", default-features = false }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 sha2 = { version = "=0.11.3", default-features = false }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "=1.55.1", default-features = false }
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 arrow-array = { version = "=60.3.0", default-features = false }
 arrow-schema = { version = "=60.3.0", default-features = false }

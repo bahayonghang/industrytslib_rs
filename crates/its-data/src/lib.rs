@@ -10,6 +10,9 @@ pub trait HistorySource: Source {
 #[cfg(feature = "files")]
 pub mod files;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub mod sql;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     Read,

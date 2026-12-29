@@ -8,6 +8,8 @@ publish = false
 [features]
 default = []
 files = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-csv", "dep:parquet", "dep:chrono", "dep:sha2"]
+sqlite = ["dep:sqlx", "sqlx/sqlite-bundled", "dep:tokio", "dep:sha2", "dep:serde"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots", "dep:tokio", "dep:sha2", "dep:serde"]
 
 [dependencies]
 its-core.workspace = true
@@ -17,3 +19,9 @@ arrow-csv = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time", "macros"] }
+
+[dev-dependencies]
+serde_json.workspace = true
