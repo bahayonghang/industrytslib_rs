@@ -1,0 +1,122 @@
+use super::*;
+use its_data::sql::POSTGRES_SCHEMA;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+async fn pool(var: &str, schema: &str) -> PgPool {
+    let url =
+        std::env::var(var).unwrap_or_else(|_| panic!("缺少 {var}，请运行 bash ci/postgres.sh"));
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap_or_else(|_| panic!("{var} 格式无效"))
+        .options([("search_path", schema)]);
+    PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap_or_else(|_| panic!("{var} 连接失败"))
+}
+
+// 独立模式允许并行跑各项检查。名称仅取自测试字面量，不接受外部 SQL 片段。
+macro_rules! fixture {
+    ($schema:literal) => {{
+        let admin = pool("ITS_PG_ADMIN_URL", $schema).await;
+        sqlx::query(concat!("CREATE SCHEMA ", $schema))
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::raw_sql(POSTGRES_SCHEMA)
+            .execute(&admin)
+            .await
+            .unwrap();
+        sqlx::raw_sql(concat!(
+            "GRANT USAGE ON SCHEMA ",
+            $schema,
+            " TO its_reader,its_writer;",
+            "GRANT SELECT ON its_history,its_version TO its_reader;",
+            "GRANT SELECT,INSERT ON its_results TO its_writer;"
+        ))
+        .execute(&admin)
+        .await
+        .unwrap();
+        admin
+    }};
+}
+
+#[tokio::test]
+#[ignore = "运行 bash ci/postgres.sh 创建临时数据库和角色"]
+async fn bound_history_matches_frozen_revisions() {
+    let admin = fixture!("bound_history");
+    let file = frozen(&scan(&[Signal::new("value", "kg")]));
+    load_file!(&admin, file);
+    let reader = pool("ITS_PG_READER_URL", "bound_history").await;
+    let source = SqlSource::postgres("test", reader, Access::READ_ONLY, 2).unwrap();
+    check_bound_history(&source).await;
+}
+
+#[tokio::test]
+#[ignore = "运行 bash ci/postgres.sh 创建临时数据库和角色"]
+async fn concurrent_insert_and_explicit_resume() {
+    let admin = fixture!("boundaries");
+    let reader = pool("ITS_PG_READER_URL", "boundaries").await;
+    let source = SqlSource::postgres("test", reader, Access::READ_ONLY, 2).unwrap();
+    check_boundaries!(source, &admin);
+}
+
+#[tokio::test]
+#[ignore = "运行 bash ci/postgres.sh 创建临时数据库和角色"]
+async fn readonly_and_idempotent_results() {
+    let _admin = fixture!("results");
+    let reader = pool("ITS_PG_READER_URL", "results").await;
+    let writer = pool("ITS_PG_WRITER_URL", "results").await;
+    check_writes(
+        &SqlSource::postgres("test", reader.clone(), Access::READ_ONLY, 2).unwrap(),
+        &SqlSource::postgres("denied", reader, WRITE, 2).unwrap(),
+        &SqlSource::postgres("writer", writer, WRITE, 2).unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "运行 bash ci/postgres.sh 创建临时数据库和角色"]
+async fn credential_free_diagnostics_and_export() {
+    let _admin = fixture!("privacy");
+    let url = std::env::var("ITS_PG_READER_URL").unwrap();
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap_or_else(|_| panic!("连接配置无效"));
+    let denied = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(options.password("invalid-auth"));
+    let source = SqlSource::postgres("private", denied, Access::READ_ONLY, 2).unwrap();
+    let ctx = RunContext::new(1 << 20, None);
+    let signals = [Signal::new("value", "kg")];
+    let err = source.scan_async(&scan(&signals), &ctx).await.unwrap_err();
+    assert_eq!(err.field, "begin");
+    let public = serde_json::to_string(&(source.manifest(), err)).unwrap();
+    assert!(!public.contains("invalid-auth"));
+    assert!(!public.contains("its_reader"));
+    assert!(!public.contains("postgres://"));
+}
+
+#[tokio::test]
+#[ignore = "运行 bash ci/postgres.sh 创建临时数据库和角色"]
+async fn lock_timeout_cancellation_and_single_connection_reuse() {
+    let admin = fixture!("locks");
+    let writer = pool("ITS_PG_WRITER_URL", "locks").await;
+    let source = SqlSource::postgres("writer", writer.clone(), WRITE, 2).unwrap();
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()");
+    let before = pid.fetch_one(&writer).await.unwrap();
+    let mut lock = admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE its_results IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    check_locked(&source, lock.rollback()).await;
+    check_reusable(&source).await;
+    let after: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&writer)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
