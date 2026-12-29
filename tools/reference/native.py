@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from typing import NamedTuple
 
-from evidence import difference, digest, load, numerical_rule, preapproved
+from evidence import difference, digest, load, missing_field, numerical_rule, preapproved
 from freeze import NSGA, SCAN
 from measure import PLATFORMS, statistics
 from provenance import committed
@@ -42,13 +42,13 @@ def workload(branch, inputs):
 
 def _scan_order(path, blocks):
     # A、D 不带时间轴。前向按采样步定位，反传先报告局部梯度，再看参数汇总。
-    if re.search(r'\.scan_inputs\.[AD](?:\[|$)', path):
+    if path in ('whole', 'chunk_diagnostic') or re.search(r'\.scan_inputs(?:$|\.[AD](?:\[|$))', path):
         return 0, -1, 0
     match = re.search(r'\.(scan_(?:inputs|gradients)\.(?:u|B|C|delta)|block_initial_states|states|'
-                      r'prediction|state_gradients|input_gradient)\[0\]\[(\d+)\]', path)
+                      r'prediction|state_gradients|input_gradient)(?:\[0\]\[(\d+)\]|\[0\]$|$)', path)
     if match:
         field, index = match.groups()
-        step = int(index)
+        step = int(index) if index is not None else 0
         if field == 'block_initial_states':
             return 0, sum(blocks[:step]), 0
         if 'gradient' in field:
@@ -80,10 +80,12 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
         if key not in bindings:
             if not isinstance(expected, dict) or not expected:
                 raise ValueError(f'输出未绑定：{name}/{path}')
-            if not isinstance(actual, dict) or expected.keys() != actual.keys():
+            if not isinstance(actual, dict):
                 return path or 'outputs'
-            first = None
+            first = missing_field(expected, actual, path, order)
             for child, value in expected.items():
+                if child not in actual:
+                    continue
                 nested = child if key in ('', 'whole', 'chunk_diagnostic') else f'{key}.{child}'
                 location = f'{path}.{child}' if path else child
                 issue = inspect(value, actual[child], location, nested)

@@ -62,14 +62,20 @@ def save(path, value):
     path.write_text(encode(value) + '\n', encoding='utf-8', newline='\n')
 
 
+def missing_field(reference, actual, path, order):
+    if reference.keys() == actual.keys():
+        return None
+    paths = (f'{path}.{key}' if path else key or 'outputs' for key in reference.keys() ^ actual.keys())
+    return min(paths, key=(lambda p: (order(p), p)) if order else None)
+
+
 def difference(reference, actual, path, rule, peak, order=None):
     """精确项不接受类型转换；数值项保留首个偏离坐标和本字段的最大绝对误差。"""
     if type(reference) is not type(actual):
         return path
     missing = None
     if isinstance(reference, dict):
-        if reference.keys() != actual.keys():
-            missing = f'{path}.{min(reference.keys() ^ actual.keys())}'
+        missing = missing_field(reference, actual, path, order)
         pairs = ((v, actual[k], f'{path}.{k}') for k, v in reference.items() if k in actual)
     elif isinstance(reference, list):
         if len(reference) != len(actual):

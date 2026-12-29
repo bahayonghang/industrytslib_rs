@@ -56,6 +56,25 @@ class NativeComparisonTest(unittest.TestCase):
                 self.assertEqual(status, 'failed')
                 self.assertEqual(error['first_difference'], expected)
 
+    def test_missing_scan_fields_do_not_hide_an_earlier_discrepancy(self):
+        name = 'time_series:forecasting:MambaSimple'
+        for field in ('states', 'state_gradients'):
+            def alter(out):
+                del out['whole']['updated_weights']
+                out['whole'][field][0][0][0][0] += 1.
+            with self.subTest(field=field):
+                status, report = self.assess(name, 'selective_scan', alter)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(report['first_difference'], f'whole.{field}[0][0][0][0]')
+                self.assertGreater(report['max_abs'][f'whole.{field}'], 0.9)
+
+        def missing_inputs(out):
+            del out['whole']['scan_inputs']['B'], out['whole']['scan_inputs']['D']
+            out['whole']['states'][0][5][0][0] += 1.
+        status, report = self.assess(name, 'selective_scan', missing_inputs)
+        self.assertEqual(status, 'failed')
+        self.assertEqual(report['first_difference'], 'whole.scan_inputs.D')
+
     def test_scan_checks_the_common_prefix_before_the_first_missing_or_extra_step(self):
         for change, expected in [('truncated', 'whole.states[0][6]'), ('extra', 'whole.states[0][7]'),
                                  ('both', 'whole.states[0][0][0][0]')]:
