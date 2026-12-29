@@ -3,7 +3,7 @@ use super::{Position, Subscription};
 use crate::{Observation, Snapshot};
 use its_core::Error;
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 
 const HEADER: usize = 32 + 8 + 8;
@@ -52,14 +52,21 @@ impl Subscription<'_> {
             }
         }
         bytes.extend(Sha256::digest(&bytes));
-        let pending = self.path.with_added_extension("pending");
-        let mut file = File::create(&pending).map_err(|e| self.io(e))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
+        // 与目标同目录独占创建，避免覆盖其他分区的位点，失败时只清理本次写入。
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| self.error("invalid_checkpoint", "checkpoint", "位点路径须指向文件"))?;
+        let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(|e| self.io(e))?;
+        pending
+            .write_all(&bytes)
+            .and_then(|_| pending.as_file().sync_all())
             .map_err(|e| self.io(e))?;
-        drop(file);
         self.ctx.check()?;
-        fs::rename(pending, self.path).map_err(|e| self.io(e))
+        pending
+            .persist(self.path)
+            .map(drop)
+            .map_err(|e| self.io(e.error))
     }
 
     pub(super) fn restore(&self) -> Result<Option<(Position, Snapshot)>, Error> {
