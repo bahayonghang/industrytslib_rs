@@ -63,6 +63,21 @@ class CatalogTest(unittest.TestCase):
         self.assertNotIn("confidential", json.dumps(result))
         self.assertNotIn("/private", json.dumps(result))
 
+    def test_missing_and_new_dispatch_keys_are_not_hidden_by_callable_classes(self):
+        rows = catalog.read_inventory(INVENTORY)
+        observed = {}
+        dispatch = {'samplers': {'new_sampler': 'New', 'ddim': 'WrongSampler'}, 'search': ['new_solver']}
+        catalog.enumerate_direct(rows, observed, dispatch)
+        report = catalog.compare(rows, observed, {})
+        self.assertEqual({i['id'] for i in report['runtime_only']},
+                         {'direct:sampler:new_sampler', 'direct:search:new_solver'})
+        items = {item['id']: item for item in report['items']}
+        self.assertIn('implementation_mismatch', items['direct:sampler:ddim']['differences'])
+        for name in ('direct:sampler:ddpm', 'direct:search:moead'):
+            self.assertIn('missing_from_dispatch', items[name]['differences'])
+        for name in ('direct:sampler:pfg_ddpm', 'direct:search:keep_last'):
+            self.assertNotIn(name, observed)
+
     def test_only_available_switches_are_exercised(self):
         profiles = dict(catalog.profiles({"statsmodels", "vmdpy", "torch_geometric", "torchcde"}))
         self.assertEqual(set(profiles), {"installed", "minimal", "torch_geometric", "statsmodels + vmdpy"})

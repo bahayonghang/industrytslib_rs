@@ -266,6 +266,27 @@ def inspect_script(path, line, symbol):
     return {"status": "source_mismatch", "evidence": "script_anchor", "differences": ["source_mismatch"]}
 
 
+def enumerate_direct(rows, observed, dispatch):
+    """先枚举实际分派表；独立类和策略名不能替代消失的工厂键。"""
+    for name, symbol in dispatch["samplers"].items():
+        observed["direct:sampler:" + name] = {
+            "evidence": "SAMPLER_REGISTRY", "symbol": symbol, "status": "resolved",
+        }
+    for name in dispatch["search"]:
+        observed["direct:search:" + name] = {"evidence": "PYMOO_SEARCH_ALGORITHMS", "status": "resolved"}
+    for row in rows:
+        key = row["规范ID"]
+        if row["范围"] != "直达" or key in observed:
+            continue
+        _, group, name = key.split(":")
+        if ((group == "sampler" and name != "pfg_ddpm")
+                or (group == "search" and name not in {
+                    "keep_last", "rule_smoothing", "pg_moead_iepsilon", "sp_nsga2", "sp_rt_nsga2",
+                })):
+            observed[key] = {"status": "unregistered", "evidence": "dispatch",
+                             "differences": ["missing_from_dispatch"]}
+
+
 def inspect_direct(rows, observed, dispatch, root):
     from industrytslib.core.decision_agents.decision_agents_seq.world_model import search
     from industrytslib.core.decision_agents.decision_agents_seq.world_model.configuration import WorldModelConfigurationMixin
@@ -273,6 +294,7 @@ def inspect_direct(rows, observed, dispatch, root):
 
     dispatch["samplers"] = {name: cls.__name__ for name, cls in SAMPLER_REGISTRY.items()}
     dispatch["search"] = sorted(search.PYMOO_SEARCH_ALGORITHMS)
+    enumerate_direct(rows, observed, dispatch)
     config = WorldModelConfigurationMixin()
     search_labels = {"keep_last": "apc_nominal_keep_last", "rule_smoothing": "rule_based_smoothing", "ctaea": "c_taea"}
     for row in rows:
@@ -284,8 +306,9 @@ def inspect_direct(rows, observed, dispatch, root):
         if filename.startswith("examples/"):
             observed[key] = inspect_script(root / filename, int(line), symbol)
             continue
-        item = {"evidence": "callable", "status": "resolved"}
-        observed[key] = item
+        item = observed.setdefault(key, {"evidence": "callable", "status": "resolved"})
+        if item["status"] == "unregistered":
+            continue
         if group == "search":
             label = search_labels.get(name, name)
             profile, = config._resolve_paper_profiles({"comparison_modes": [label]})
@@ -295,10 +318,14 @@ def inspect_direct(rows, observed, dispatch, root):
             if name in search.PYMOO_SEARCH_ALGORITHMS:
                 construct(item, search.build_pymoo_algorithm, algorithm_name=name, population=4,
                           ref_dirs=[[1, 0], [0.75, 0.25], [0.25, 0.75], [0, 1]])
+                expected = "ConstrainedMOEAD" if name == "c_moead" else symbol
+                if item.get("product", expected) != expected:
+                    item.setdefault("differences", []).append("factory_substitution")
             continue
         if group == "sampler" and name in SAMPLER_REGISTRY:
-            item.update(evidence="SAMPLER_REGISTRY", symbol=SAMPLER_REGISTRY[name].__name__)
             construct(item, build_sampler, name)
+            if item.get("product", symbol) != symbol:
+                item.setdefault("differences", []).append("factory_substitution")
             continue
         module_name = filename.removeprefix("src/").removesuffix(".py").replace("/", ".")
         try:
