@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use super::{Config, DLinear, ID, Named};
 use crate::{
     Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
-    parse_error,
-    payload::{encode, payload, write},
+    payload::{encode, payload, read_object, write},
 };
 
 mod state;
@@ -23,25 +22,7 @@ fn io(error: std::io::Error) -> Error {
 // 解析具名字段和字符串列表时，原文、解码暂存和未填满的数组同时存在。
 fn structure(directory: &Path, file: &FileSpec, ctx: &RunContext) -> Result<Config, Error> {
     let _permit = ctx.reserve((file.length as usize).saturating_mul(2 * size_of::<String>()))?;
-    let bytes = payload(directory, file, ctx)?;
-    let mut input = serde_json::Deserializer::from_slice(&bytes);
-    let Object(config) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
-        let mut error = parse_error(e);
-        if error.field == MANIFEST {
-            error.field = "structure".into();
-        }
-        error.origin = file.path.clone();
-        error
-    })?;
-    input.end().map_err(|_| {
-        Error::new(
-            "invalid_package",
-            "structure",
-            &file.path,
-            "模型结构末尾存在多余内容",
-        )
-    })?;
-    Ok(config)
+    read_object(directory, file, "structure", ctx)
 }
 
 fn tensors<T>(
@@ -256,7 +237,11 @@ impl DLinear {
             &manifest.partitions[1].0.file.0,
             "best",
             ctx,
-            |bytes| Self::decode(config.clone(), bytes),
+            |bytes| {
+                let weights =
+                    candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?;
+                model.with_parameters(weights.into_iter().collect())
+            },
         )?;
         let files = manifest
             .training_state

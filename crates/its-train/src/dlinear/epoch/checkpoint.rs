@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use its_core::{Error, RunContext};
-use its_models::dlinear::{Config, DLinear};
+use its_models::dlinear::Config;
+use its_models::dlinear::workspace::Workspace;
 use serde_json::{Value, json};
 
 use super::{Best, Data, Settings, Trainer, invalid, workspace};
@@ -45,68 +46,71 @@ impl Trainer {
         settings: Settings,
     ) -> Result<Self, Error> {
         run.check()?;
-        let restoring = workspace::snapshot(&data, None)?;
-        let _restore = run.reserve(restoring)?;
-        DLinear::load_training(directory, network, run)?.restore(|model, best, velocity, state| {
-            run.check()?;
-            let mut trainer = Self::initialize(run, model, data, settings)?;
-            run.check()?;
-            let integer = |section: &str, key: &str| {
-                state[section][key]
-                    .as_u64()
-                    .ok_or_else(|| invalid(section, "缺少有效的训练计数器"))
-            };
-            let completed = integer("progress", "epochs")?;
-            let best_epoch = integer("selection", "best_epoch")?;
-            let position = integer("rng", "word_pos")?;
-            if !(1..=completed).contains(&best_epoch)
-                || completed.checked_mul(2) != Some(position)
-                || completed.checked_mul(trainer.batches() as u64).is_none()
-            {
-                return Err(invalid("progress", "轮次、随机流和训练步数不一致"));
-            }
-            if best_epoch == completed && !trainer.model.same_parameters(&best) {
-                return Err(invalid("selection", "当前轮为最佳轮，两组参数必须一致"));
-            }
-            if (settings.momentum == 0.) != velocity.is_empty() {
-                return Err(invalid("optimizer", "动量分区与 SGD 配置不符"));
-            }
-            trainer.completed = completed;
-            trainer.rng.set_word_pos(position.into());
-            let mse = state["selection"]["best_mse"]
-                .as_f64()
-                .map(|value| value as f32)
-                .filter(|value| value.is_finite() && *value >= 0.)
-                .ok_or_else(|| invalid("selection", "缺少有效的最佳分数"))?;
-            let best = Best {
-                epoch: best_epoch,
-                model: if best_epoch == completed {
-                    drop(best);
-                    trainer.model.clone()
-                } else {
-                    best
-                },
-                mse,
-            };
-            // 先核对冻结配置、数据摘要、调度器、精度、游标和选优规则，再按已核对的批量验证。
-            if trainer.state(&best) != state {
-                return Err(invalid(
-                    "training_state",
-                    "训练配置、数据快照或恢复状态不一致",
-                ));
-            }
-            let scoring = workspace::restored_score(network, &trainer.data, settings)?;
-            let _validation = run.reserve(scoring.saturating_sub(restoring))?;
-            if trainer.score(&best.model, run)? != mse {
-                return Err(invalid("selection", "最佳模型与记录的验证误差不符"));
-            }
-            if best_epoch < completed && trainer.score(&trainer.model, run)? < mse {
-                return Err(invalid("selection", "当前模型优于记录的最佳模型"));
-            }
-            run.check()?;
-            trainer.best = Some(best);
-            trainer.optimizer.velocity = velocity;
-            Ok(trainer)
-        })
+        let mut restore = Workspace::reserve(run, workspace::snapshot(&data, None)?)?;
+        restore.restore(
+            directory,
+            network,
+            |model, best, velocity, state, validation| {
+                run.check()?;
+                let mut trainer = Self::initialize(run, model, data, settings)?;
+                run.check()?;
+                let integer = |section: &str, key: &str| {
+                    state[section][key]
+                        .as_u64()
+                        .ok_or_else(|| invalid(section, "缺少有效的训练计数器"))
+                };
+                let completed = integer("progress", "epochs")?;
+                let best_epoch = integer("selection", "best_epoch")?;
+                let position = integer("rng", "word_pos")?;
+                if !(1..=completed).contains(&best_epoch)
+                    || completed.checked_mul(2) != Some(position)
+                    || completed.checked_mul(trainer.batches() as u64).is_none()
+                {
+                    return Err(invalid("progress", "轮次、随机流和训练步数不一致"));
+                }
+                if best_epoch == completed && !trainer.model.same_parameters(&best) {
+                    return Err(invalid("selection", "当前轮为最佳轮，两组参数必须一致"));
+                }
+                if (settings.momentum == 0.) != velocity.is_empty() {
+                    return Err(invalid("optimizer", "动量分区与 SGD 配置不符"));
+                }
+                trainer.completed = completed;
+                trainer.rng.set_word_pos(position.into());
+                let mse = state["selection"]["best_mse"]
+                    .as_f64()
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite() && *value >= 0.)
+                    .ok_or_else(|| invalid("selection", "缺少有效的最佳分数"))?;
+                let best = Best {
+                    epoch: best_epoch,
+                    model: if best_epoch == completed {
+                        drop(best);
+                        trainer.model.clone()
+                    } else {
+                        best
+                    },
+                    mse,
+                };
+                // 先核对冻结配置、数据摘要、调度器、精度、游标和选优规则，再按已核对的批量验证。
+                if trainer.state(&best) != state {
+                    return Err(invalid(
+                        "training_state",
+                        "训练配置、数据快照或恢复状态不一致",
+                    ));
+                }
+                let scoring = workspace::restored_score(network, &trainer.data, settings)?;
+                validation.ensure(scoring)?;
+                if trainer.score(&best.model, run, validation)? != mse {
+                    return Err(invalid("selection", "最佳模型与记录的验证误差不符"));
+                }
+                if best_epoch < completed && trainer.score(&trainer.model, run, validation)? < mse {
+                    return Err(invalid("selection", "当前模型优于记录的最佳模型"));
+                }
+                run.check()?;
+                trainer.best = Some(best);
+                trainer.optimizer.velocity = velocity;
+                Ok(trainer)
+            },
+        )
     }
 }

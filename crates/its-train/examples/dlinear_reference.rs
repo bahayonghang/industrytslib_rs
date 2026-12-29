@@ -145,10 +145,10 @@ fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<
     let mut model = DLinear::from_named(config.clone(), parameters)?;
     let ctx = RunContext::new(1 << 20, None);
     let step = Sgd::new(inputs.optimizer.lr, 0.)?.step(&ctx, &mut model, &x, &target)?;
-    let updated = model.forward(&x)?.prediction;
+    let updated = model.forward(&x, &ctx)?;
     model.save_inference(package)?;
     let restored = DLinear::load_inference(package, &config, &ctx)?;
-    let reloaded = restored.forward(&x)?.prediction;
+    let reloaded = restored.forward(&x, &ctx)?;
     let weights = model.parameters().iter();
     let output = json!({
         "padded": step.padded().to_vec3()?,
@@ -161,8 +161,8 @@ fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<
         "input_gradient": step.input_gradient().to_vec3()?,
         "gradients": named(step.gradients())?,
         "updated_weights": named(weights)?,
-        "updated_prediction": updated.to_vec3::<f32>()?,
-        "reloaded_prediction": reloaded.to_vec3::<f32>()?,
+        "updated_prediction": updated.values().to_vec3()?,
+        "reloaded_prediction": reloaded.values().to_vec3()?,
     });
     serde_json::to_writer(writer, &output)?;
     Ok(())
@@ -185,11 +185,12 @@ fn predict(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), 
     {
         return Err("独立重载的结构或输入不符".into());
     }
-    let model = DLinear::load_inference(package, &config, &RunContext::new(1 << 20, None))?;
+    let ctx = RunContext::new(1 << 20, None);
+    let model = DLinear::load_inference(package, &config, &ctx)?;
     let x = Tensor::from_vec(x.into_flattened(), (1, config.seq_len, 2), &Device::Cpu)?;
-    let prediction = model.forward(&x)?.prediction.to_vec3::<f32>()?;
+    let prediction = model.forward(&x, &ctx)?;
     // 与训练轨迹一样先构造 JSON 数值，避免同一 f32 在两条输出路径上采用不同的小数位。
-    serde_json::to_writer(writer, &json!(prediction))?;
+    serde_json::to_writer(writer, &json!(prediction.values().to_vec3()?))?;
     Ok(())
 }
 

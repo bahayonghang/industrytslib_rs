@@ -28,6 +28,57 @@ fn scalar_model(window: usize) -> candle_core::Result<DLinear> {
 }
 
 #[test]
+fn scalar_batch_fits_but_its_padded_window_exceeds_the_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let model = scalar_model(3)?;
+    let batch = Tensor::ones((100_000, 1, 1), candle_core::DType::F32, &Device::Cpu)?;
+    let run = RunContext::new(1 << 20, None);
+    assert_eq!(
+        model.forward(&batch, &run).err().unwrap().code,
+        "resource_exhausted"
+    );
+    assert_eq!(
+        model
+            .input_gradient(&batch, &batch, &run)
+            .err()
+            .unwrap()
+            .code,
+        "resource_exhausted"
+    );
+    assert_eq!(run.peak_bytes(), 0);
+    let row = batch.narrow(0, 0, 1)?;
+    assert_eq!(model.forward(&row, &run)?.values().to_vec3()?, [[[1.]]]);
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn updating_does_not_duplicate_large_channel_names() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = scalar_model(1)?.config().clone();
+    config.channels = vec!["x".repeat(1 << 20)];
+    let mut weights = Named::new();
+    for branch in ["Linear_Trend", "Linear_Seasonal"] {
+        weights.insert(
+            format!("{branch}.weight"),
+            Tensor::new(&[[1f32]], &Device::Cpu)?,
+        );
+        weights.insert(
+            format!("{branch}.bias"),
+            Tensor::new(&[0f32], &Device::Cpu)?,
+        );
+    }
+    let mut model = DLinear::from_named(config, weights)?;
+    let initial = model.clone();
+    let run = RunContext::new(4096, None);
+    let input = Tensor::new(&[[[2f32]]], &Device::Cpu)?;
+    Sgd::new(0.1, 0.)?.step(&run, &mut model, &input, &input.zeros_like()?)?;
+    assert!(!initial.same_parameters(&model));
+    assert!(std::ptr::eq(initial.config(), model.config()));
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn step_reserves_backprop_before_mutation_and_charges_the_result()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut model = scalar_model(9)?;
@@ -127,20 +178,12 @@ fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::E
     let mut optimizer = Sgd::new(0.1, 0.)?;
     let x = Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?;
     let run = RunContext::new(1 << 20, None);
-    // 公开预测仍能对输入求导，遍历求导图却不能取得写入模型的变量。
+    // 预测和对输入的求导均只给出数值，不向调用者交出可遍历的计算图。
     let input = candle_core::Var::from_tensor(&x)?;
-    let output = model.forward(&input)?.prediction.sum_all()?;
-    let variables: Vec<_> = output
-        .sorted_nodes()
-        .into_iter()
-        .filter(|node| node.is_variable())
-        .map(Tensor::id)
-        .collect();
-    assert_eq!(variables, [input.id()]);
-    assert_eq!(
-        output.backward()?.get(&input).unwrap().to_vec3::<f32>()?,
-        [[[1.]], [[1.]]]
-    );
+    let gradient = model.input_gradient(&input, &x.ones_like()?, &run)?;
+    assert_eq!(gradient.values().to_vec3()?, [[[1.]], [[1.]]]);
+    assert_eq!(run.used_bytes(), 2 * size_of::<f32>());
+    drop(gradient);
     let step = optimizer.step(&run, &mut model, &x, &x.zeros_like()?)?;
     assert_eq!(step.loss(), 2.5);
     assert_eq!(step.input_gradient().to_vec3()?, [[[1.]], [[2.]]]);
@@ -152,12 +195,8 @@ fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::E
         step.gradient("Linear_Seasonal.weight").unwrap().to_vec2()?,
         [[0.]]
     );
-    let y = model
-        .forward(&x)?
-        .prediction
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    assert!((y[0] + 0.1).abs() < 1e-6 && (y[1] - 0.4).abs() < 1e-6);
+    let y = model.forward(&x, &run)?.values().to_vec3()?;
+    assert!((y[0][0][0] + 0.1).abs() < 1e-6 && (y[1][0][0] - 0.4).abs() < 1e-6);
     Ok(())
 }
 

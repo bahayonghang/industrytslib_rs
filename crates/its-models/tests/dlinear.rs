@@ -11,12 +11,12 @@ use its_models::{Expected, PackageKind, check_package};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-fn shared_model() -> candle_core::Result<DLinear> {
+fn shared_model<const N: usize>(weight: [f32; N]) -> candle_core::Result<DLinear> {
     let mut weights = Named::new();
     for branch in ["Linear_Trend", "Linear_Seasonal"] {
         weights.insert(
             format!("{branch}.weight"),
-            Tensor::new(&[[1f32, 0.]], &Device::Cpu)?,
+            Tensor::new(&[weight], &Device::Cpu)?,
         );
         weights.insert(
             format!("{branch}.bias"),
@@ -25,7 +25,7 @@ fn shared_model() -> candle_core::Result<DLinear> {
     }
     DLinear::from_named(
         Config {
-            seq_len: 2,
+            seq_len: N,
             pred_len: 1,
             moving_avg: 3,
             individual: false,
@@ -57,7 +57,7 @@ fn replace_payload(
 
 #[test]
 fn inference_requires_named_structure_fields() -> Result<(), Box<dyn std::error::Error>> {
-    let model = shared_model()?;
+    let model = shared_model([1., 0.])?;
     let temporary = tempfile::tempdir()?;
     let package = temporary.path().join("forecast");
     model.save_inference(&package)?;
@@ -72,7 +72,7 @@ fn inference_requires_named_structure_fields() -> Result<(), Box<dyn std::error:
 
 #[test]
 fn structure_diagnostic_identifies_field_without_value() -> Result<(), Box<dyn std::error::Error>> {
-    let model = shared_model()?;
+    let model = shared_model([1., 0.])?;
     let temporary = tempfile::tempdir()?;
     let package = temporary.path().join("forecast");
     model.save_inference(&package)?;
@@ -90,7 +90,7 @@ fn structure_diagnostic_identifies_field_without_value() -> Result<(), Box<dyn s
 
 #[test]
 fn invalid_weight_metadata_is_redacted() -> Result<(), Box<dyn std::error::Error>> {
-    let model = shared_model()?;
+    let model = shared_model([1., 0.])?;
     let temporary = tempfile::tempdir()?;
     let package = temporary.path().join("forecast");
     model.save_inference(&package)?;
@@ -105,6 +105,114 @@ fn invalid_weight_metadata_is_redacted() -> Result<(), Box<dyn std::error::Error
     assert!(!error.to_string().contains("sensitive_tensor"));
     assert_eq!(error.field, "weights");
     assert_eq!(error.origin, "weights.safetensors");
+    Ok(())
+}
+
+#[test]
+fn reloaded_prediction_obeys_batch_budget_and_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let model = shared_model([1., 0., 0., 0., 0., 0., 0.])?;
+    let temporary = tempfile::tempdir()?;
+    let package = temporary.path().join("forecast");
+    model.save_inference(&package)?;
+    let run = RunContext::new(1 << 20, None);
+    let restored = DLinear::load_inference(&package, model.config(), &run)?;
+    let x = Tensor::ones((16_384, 7, 2), candle_core::DType::F32, &Device::Cpu)?;
+    assert_eq!(
+        restored.forward(&x, &run).err().unwrap().code,
+        "resource_exhausted"
+    );
+    assert_eq!(run.used_bytes(), 0);
+    let row = x.narrow(0, 0, 1)?;
+    let tight = RunContext::new(4096, None);
+    assert_eq!(
+        restored.forward(&row, &tight).err().unwrap().code,
+        "resource_exhausted"
+    );
+    assert_eq!(tight.peak_bytes(), 0);
+    let input = row.force_contiguous()?;
+    let result = restored.forward(&input, &tight)?;
+    assert_eq!(result.values().to_vec3()?, [[[1., 1.]]]);
+    assert_eq!(tight.used_bytes(), 2 * size_of::<f32>());
+    let peak = tight.peak_bytes();
+    // 输入、两个分支的参数、补边、趋势、残差、两路投影及最终结果。
+    assert!(peak >= (14 + 16 + 18 + 28 + 6) * size_of::<f32>());
+    let exact = RunContext::new(peak, None);
+    let first = restored.forward(&input, &exact)?;
+    assert_eq!(
+        restored.forward(&input, &exact).err().unwrap().code,
+        "resource_exhausted"
+    );
+    drop(first);
+    restored.forward(&input, &exact)?;
+    assert_eq!(exact.used_bytes(), 0);
+    drop(result);
+    assert_eq!(tight.used_bytes(), 0);
+    let expired = RunContext::new(4096, Some(std::time::Instant::now()));
+    assert_eq!(
+        restored.forward(&input, &expired).err().unwrap().code,
+        "deadline_exceeded"
+    );
+    assert_eq!(expired.peak_bytes(), 0);
+    let invalid = input.affine(f64::NAN, 0.)?;
+    assert_eq!(
+        restored.forward(&invalid, &tight).err().unwrap().code,
+        "tensor_error"
+    );
+    assert_eq!(tight.used_bytes(), 0);
+    run.cancel();
+    assert_eq!(
+        restored.forward(&input, &run).err().unwrap().code,
+        "cancelled"
+    );
+    assert_eq!(run.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn independent_backward_reserves_before_computing_and_returns_only_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let model = shared_model([1., 0.])?;
+    let x = Tensor::new(&[[[1f32, 2.], [3., 4.]]], &Device::Cpu)?;
+    let target = Tensor::new(&[[[0f32, 0.]]], &Device::Cpu)?;
+    let tiny = RunContext::new(1, None);
+    assert_eq!(
+        model.backward_mse(&x, &target, &tiny).err().unwrap().code,
+        "resource_exhausted"
+    );
+    assert_eq!(tiny.peak_bytes(), 0);
+    let run = RunContext::new(4096, None);
+    let result = model.backward_mse(&x, &target, &run)?;
+    assert_eq!(result.loss(), 2.5);
+    assert_eq!(result.input_gradient().to_vec3()?, [[[1., 2.], [0., 0.]]]);
+    assert_eq!(
+        result.gradient("Linear_Trend.bias").unwrap().to_vec1()?,
+        [3.]
+    );
+    assert_eq!(run.used_bytes(), (8 + 8 + 6 + 4 + 6) * size_of::<f32>());
+    drop(result);
+    assert_eq!(run.used_bytes(), 0);
+    // 优化器借用的工作区仍须校验整块数据，且扣除已导出结果后不能继续按原峰值复用。
+    let mut workspace = its_models::dlinear::workspace::Workspace::reserve(&run, run.peak_bytes())?;
+    let result = workspace.backward_mse(&model, &x, &target)?.retain()?;
+    assert_eq!(
+        workspace
+            .backward_mse(&model, &x, &target)
+            .err()
+            .unwrap()
+            .code,
+        "resource_exhausted"
+    );
+    drop(workspace);
+    assert_eq!(result.input_gradient().to_vec3()?, [[[1., 2.], [0., 0.]]]);
+    assert_eq!(run.used_bytes(), (8 + 8 + 6 + 4 + 6) * size_of::<f32>());
+    drop(result);
+    run.cancel();
+    assert_eq!(
+        model.backward_mse(&x, &target, &run).err().unwrap().code,
+        "cancelled"
+    );
+    assert_eq!(run.used_bytes(), 0);
     Ok(())
 }
 
@@ -160,7 +268,7 @@ fn channel_projections_reload_with_pytorch_names() -> Result<(), Box<dyn std::er
     // 原始存储是 [批次, 通道, 时间]，转置视图不能按连续内存展平。
     let x = Tensor::new(&[[[0f32, 9., 3.], [3., 0., 9.]]], &Device::Cpu)?.t()?;
     for m in [model, restored] {
-        let y = m.forward(&x)?.prediction.to_vec3::<f32>()?;
+        let y = m.forward(&x, &ctx)?.values().to_vec3()?;
         assert_eq!(y, [[[9., -4.]]]);
     }
     let row = weights.remove("Linear_Trend.0.weight").unwrap();

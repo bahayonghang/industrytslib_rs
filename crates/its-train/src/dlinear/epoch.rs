@@ -1,5 +1,6 @@
 use candle_core::{CpuStorage, Device, Storage, Tensor};
 use its_core::{Error, MemoryPermit, RunContext};
+use its_models::dlinear::workspace::{Validation, Workspace};
 use its_models::dlinear::{Config, DLinear, NamedView, check_finite};
 use rand::{RngCore, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
@@ -157,7 +158,12 @@ impl Batch {
 }
 
 impl Trainer {
-    fn score(&self, model: &DLinear, run: &RunContext) -> Result<f32, Error> {
+    fn score(
+        &self,
+        model: &DLinear,
+        run: &RunContext,
+        scoring: &mut Validation<'_>,
+    ) -> Result<f32, Error> {
         let validation = &self.data.validation;
         let samples = validation.input.dims()[0];
         let batch = self.settings.batch_size;
@@ -167,11 +173,9 @@ impl Trainer {
             let count = batch.min(samples - start);
             let input = validation.input.narrow(0, start, count).map_err(backend)?;
             let target = validation.target.narrow(0, start, count).map_err(backend)?;
-            let prediction = model.forward(&input).map_err(backend)?.prediction.detach();
-            let loss = candle_nn::loss::mse(&prediction, &target).map_err(backend)?;
-            check_finite(&loss).map_err(backend)?;
+            let loss = scoring.mse(model, &input, &target)?;
             // 各样本的时间和通道数相同，按实际行数还原尾批权重。
-            weighted += f64::from(loss.to_scalar::<f32>().map_err(backend)?) * count as f64;
+            weighted += f64::from(loss) * count as f64;
         }
         Ok((weighted / samples as f64) as f32)
     }
@@ -257,7 +261,7 @@ impl Trainer {
             !self.optimizer.velocity.is_empty(),
             self.best.as_ref().is_some_and(|b| b.epoch < self.completed),
         )?;
-        let mut workspace = run.reserve(plan.peak)?;
+        let mut workspace = Workspace::reserve(run, plan.peak)?;
         let permit = workspace.split_off(plan.result)?;
         let number = self.completed + 1;
         let mut rng = self.rng.clone();
@@ -270,14 +274,12 @@ impl Trainer {
         for ids in order.chunks(self.settings.batch_size) {
             run.check()?;
             let batch = self.data.train.select(ids).map_err(backend)?;
-            let update = optimizer
-                .compute(&model, &batch.input, &batch.target)
-                .map_err(backend)?;
-            losses.push(update.loss);
+            let update = optimizer.compute(&mut workspace, &model, &batch.input, &batch.target)?;
+            losses.push(update.backward.loss());
             model = update.model;
             optimizer.velocity = update.velocity;
         }
-        let validation_mse = self.score(&model, run)?;
+        let validation_mse = self.score(&model, run, &mut workspace.validation())?;
         run.check()?;
         if self
             .best

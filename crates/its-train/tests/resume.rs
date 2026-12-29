@@ -80,14 +80,10 @@ fn prediction_graph_cannot_rewrite_current_or_best_weights()
     trainer.epoch(&run)?;
     let saved = trainer.model().encode()?;
     let x = data()?.validation.input;
-    let prediction = trainer.best().unwrap().forward(&x)?.prediction;
-    for node in prediction
-        .sorted_nodes()
-        .into_iter()
-        .filter(|node| node.is_variable())
-    {
-        Var::from_tensor(node)?.set(&node.zeros_like()?)?;
-    }
+    let prediction = trainer.best().unwrap().forward(&x, &run)?;
+    let mut copy = prediction.values().to_vec3()?;
+    copy[0][0][0] += 1.;
+    assert_ne!(prediction.values().to_vec3()?, copy);
     assert_eq!(trainer.model().encode()?, saved);
     assert_eq!(trainer.best().unwrap().encode()?, saved);
     let root = tempfile::tempdir()?;
@@ -95,8 +91,8 @@ fn prediction_graph_cannot_rewrite_current_or_best_weights()
     trainer.best().unwrap().save_inference(&path)?;
     let loaded = DLinear::load_inference(&path, &config(), &run)?;
     assert_eq!(
-        loaded.forward(&x)?.prediction.to_vec3::<f32>()?,
-        prediction.to_vec3::<f32>()?
+        loaded.forward(&x, &run)?.values().to_vec3()?,
+        prediction.values().to_vec3()?
     );
     Ok(())
 }
@@ -304,6 +300,48 @@ fn resume_matches_next_batch_momentum_and_best_across_epochs()
             values(resumed.best().unwrap().parameters())
         );
     }
+    Ok(())
+}
+
+#[test]
+fn restoration_credits_only_weights_from_the_active_package()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("scoring");
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
+    trainer.epoch(&run)?;
+    trainer.save(&path)?;
+    let x = Tensor::new(&[[[0f32, 1.], [1., 0.]]], &Device::Cpu)?;
+    let y = Tensor::new(&[[[1f32, 2.]]], &Device::Cpu)?;
+    // 仅够一行验证输入、监督和工作区，不能再放下一份权重。
+    let required = its_models::dlinear::workspace::Shapes::new(&config(), 1)
+        .validation()
+        .0;
+    let mut workspace = its_models::dlinear::workspace::Workspace::reserve(
+        &run,
+        (required + 6) * size_of::<f32>(),
+    )?;
+    workspace.restore(&path, &config(), |current, best, _, _, scoring| {
+        assert_eq!(scoring.mse(&current, &x, &y)?, scoring.mse(&best, &x, &y)?);
+        let other = trainer.model();
+        assert!(other.same_parameters(&current));
+        assert_eq!(
+            scoring.mse(other, &x, &y).unwrap_err().code,
+            "resource_exhausted"
+        );
+        Ok(())
+    })?;
+    assert_eq!(
+        workspace
+            .validation()
+            .mse(trainer.model(), &x, &y)
+            .unwrap_err()
+            .code,
+        "resource_exhausted"
+    );
+    drop(workspace);
+    assert_eq!(run.used_bytes(), 0);
     Ok(())
 }
 

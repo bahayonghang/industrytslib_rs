@@ -1,6 +1,7 @@
 //! DLinear 的 CPU float32 预测与可微前向。参数行是预测步，列是历史步。
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use candle_core::{CpuStorage, Device, Module, Result, Storage, Tensor, Var};
 use candle_nn::Linear;
@@ -9,7 +10,10 @@ use its_nn::decomposition::{Components, moving_average};
 use serde::{Deserialize, Serialize};
 
 mod package;
+mod prediction;
+pub mod workspace;
 pub use package::TrainingPackage;
+pub use prediction::{Backward, Pending, Prediction};
 
 pub const ID: &str = "time_series:forecasting:DLinear";
 pub type Named = BTreeMap<String, Tensor>;
@@ -88,30 +92,23 @@ pub struct Config {
     pub channels: Vec<String>,
 }
 
-pub struct Forward {
-    pub parts: Components,
-    pub seasonal_projection: Tensor,
-    pub trend_projection: Tensor,
-    pub prediction: Tensor,
-}
-
-pub struct Backward {
-    pub forward: Forward,
-    pub loss: f32,
-    pub input_gradient: Tensor,
-    pub gradients: Named,
+struct Forward {
+    parts: Components,
+    seasonal_projection: Tensor,
+    trend_projection: Tensor,
+    prediction: Tensor,
 }
 
 #[derive(Clone)]
 pub struct DLinear {
-    config: Config,
+    config: Arc<Config>,
     parameters: Named,
     seasonal: Vec<Linear>,
     trend: Vec<Linear>,
 }
 
 impl DLinear {
-    pub fn from_named(config: Config, mut parameters: Named) -> Result<Self> {
+    pub fn from_named(config: Config, parameters: Named) -> Result<Self> {
         let mut names = HashSet::new();
         if config.seq_len == 0
             || config.pred_len == 0
@@ -124,6 +121,15 @@ impl DLinear {
         {
             candle_core::bail!("历史和预测长度须为正，窗口须为正奇数，通道名不能为空或重复")
         }
+        Self::build(Arc::new(config), parameters)
+    }
+
+    /// 训练更新复用已验证的不可变结构，仅替换具名参数。
+    pub fn with_parameters(&self, parameters: Named) -> Result<Self> {
+        Self::build(Arc::clone(&self.config), parameters)
+    }
+
+    fn build(config: Arc<Config>, mut parameters: Named) -> Result<Self> {
         let count = if config.individual {
             config.channels.len()
         } else {
@@ -221,7 +227,7 @@ impl DLinear {
     }
 
     fn project(&self, x: &Tensor, layers: &[Linear], train: bool) -> Result<Tensor> {
-        // 公开前向仍可对输入求导，但 sorted_nodes 不应暴露模型的变量节点。
+        // 推理不保留求导图；训练变量和可写张量句柄均不离开计算工作区。
         let apply = |layer: &Linear, rows: &Tensor| {
             if train {
                 layer.forward(rows)
@@ -244,10 +250,6 @@ impl DLinear {
         Tensor::stack(&columns, 2)
     }
 
-    pub fn forward(&self, input: &Tensor) -> Result<Forward> {
-        self.evaluate(input, false)
-    }
-
     fn evaluate(&self, input: &Tensor, train: bool) -> Result<Forward> {
         let (_, length, channels) = input.dims3()?;
         if length != self.config.seq_len || channels != self.config.channels.len() {
@@ -267,8 +269,7 @@ impl DLinear {
         })
     }
 
-    /// 参数求导图不能离开模型。只返回本批次的数值和独立梯度，不修改权重。
-    pub fn backward_mse(&self, input: &Tensor, target: &Tensor) -> Result<Backward> {
+    fn differentiate(&self, input: &Tensor, target: &Tensor) -> Result<prediction::Derivatives> {
         let x = Var::from_tensor(&input.detach())?;
         let mut forward = self.evaluate(&x, true)?;
         if target.dims() != forward.prediction.dims() {
@@ -297,7 +298,7 @@ impl DLinear {
         forward.seasonal_projection = forward.seasonal_projection.detach();
         forward.trend_projection = forward.trend_projection.detach();
         forward.prediction = forward.prediction.detach();
-        Ok(Backward {
+        Ok(prediction::Derivatives {
             forward,
             loss,
             input_gradient,
