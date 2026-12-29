@@ -8,6 +8,8 @@
 
 **当前交付：[模型发布 #12](https://github.com/bahayonghang/industrytslib_rs/issues/12)。** 复用 #10 的 `MLTrainer:regressor:Ridge` 和 #11 的 `time_series:forecasting:DLinear` 原生 CPU 推理包及其既定判定，不新增算法、旧权重格式或 GPU 结论。按[整包发布约定](../../../docs/模型与实验.md#打包发布与重载)验收：只按验证集均方误差选优，同分保留先到的候选。测试区只用于最后评价。用合成数据和同一段阳泉控制序列检查独立进程重载、发布竞争、在途读者、指定版本损坏及显式回滚。发布前后使用相同固定输入，模型、列序、变换和输出须整包一致；不另设数值容差。
 
+Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
+
 **待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #12。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
