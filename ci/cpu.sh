@@ -22,20 +22,20 @@ check_dependencies() {
 check_workspace() {
     local name=$1 manifest=$2 target_dir=$3 package
     shift 3
-    cargo metadata --locked --format-version 1 --no-default-features --filter-platform "$target" \
+    "${cargo[@]}" metadata --locked --format-version 1 --no-default-features --filter-platform "$target" \
         --manifest-path "$manifest" > "$out/$name.metadata.json"
     for package in "$@"; do
-        local tree=(cargo tree --locked -p "$package" --target "$target" --no-default-features --manifest-path "$manifest")
+        local tree=("${cargo[@]}" tree --locked -p "$package" --target "$target" --no-default-features --manifest-path "$manifest")
         "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$package.normal-build.txt"
         "${tree[@]}" -e features > "$out/$package.features.txt"
         "${tree[@]}" -d -e normal,build > "$out/$package.duplicates.txt"
         check_dependencies "$out/$package.normal-build.txt"
     done
-    cargo fmt --all --manifest-path "$manifest" -- --check
+    "${cargo[@]}" fmt --all --manifest-path "$manifest" -- --check
     local args=(--locked --no-default-features --target "$target" --manifest-path "$manifest" --target-dir "$target_dir")
-    cargo test --workspace "${args[@]}"
+    "${cargo[@]}" test --workspace "${args[@]}"
     # 编译器产物消息记录实际启用的特性，区别于元数据中的可选特性声明。
-    cargo build --release "${args[@]}" --workspace --message-format=json-render-diagnostics > "$out/$name.release.jsonl"
+    "${cargo[@]}" build --release "${args[@]}" --workspace --message-format=json-render-diagnostics > "$out/$name.release.jsonl"
 }
 
 check_linkage() {
@@ -60,7 +60,7 @@ verify() {
         rustfmt --version
     } > "$out/toolchain.txt"
     cat "$out/toolchain.txt"
-    local host target sysroot suffix='' objdump cli consumer
+    local host target sysroot suffix='' objdump cli consumer linker tool
     host=$(awk '/^host:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
     target=${CPU_TARGET:-$host}
     [[ "$target" == "$host" ]]
@@ -68,7 +68,12 @@ verify() {
     local isolated=(env -i PATH="$PWD/$out/empty")
     mkdir "$out/empty"
     case "$(uname -s):$target" in
-        Linux:x86_64-unknown-linux-gnu) ;;
+        Linux:x86_64-unknown-linux-gnu)
+            linker=$(mktemp -d "$PWD/target/linker.XXXXXXXX")
+            for tool in cc ld as ar; do
+                ln -s "$(command -v "$tool")" "$linker/$tool"
+            done
+            ;;
         MINGW*:x86_64-pc-windows-msvc|MSYS*:x86_64-pc-windows-msvc|UCRT*:x86_64-pc-windows-msvc)
             suffix=.exe
             sysroot=$(cygpath -u "${sysroot%$'\r'}")
@@ -77,6 +82,18 @@ verify() {
         *) echo "不支持在当前主机验证 $target" >&2; return 1 ;;
     esac
     objdump="$sysroot/lib/rustlib/$target/bin/llvm-objdump$suffix"
+
+    # 编译和测试只在工具链与链接工具中查找命令。MSVC 由 rustc 定位。
+    local build_path="$sysroot/bin"
+    if [[ -z "$suffix" ]]; then
+        build_path+=":$linker"
+    fi
+    local cargo=(env -u PYTHONHOME -u PYTHONPATH -u VIRTUAL_ENV -u CUDA_PATH -u CUDA_HOME
+        -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER PATH="$build_path" "$sysroot/bin/cargo$suffix")
+    if PATH="$build_path" command -v python python3 py nvcc nvidia-smi > "$out/unexpected-tools.txt"; then
+        echo "构建路径中存在 Python 或 GPU 工具" >&2
+        return 1
+    fi
 
     check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli
     cli="$PWD/target/$target/release/industryts-rs$suffix"
@@ -91,9 +108,11 @@ verify() {
     check_linkage "$consumer" its-consumer
 
     "${isolated[@]}" "$cli" list > "$out/list.json"
+    "${isolated[@]}" "$consumer" list > "$out/consumer-list.json"
     "${isolated[@]}" "$cli" check tests/consumer/project.toml > "$out/cli.json"
     "${isolated[@]}" "$consumer" tests/consumer/project.toml > "$out/consumer.json"
-    test -s "$out/list.json"
+    grep -q '"id":"time_series:soft_sensor:VanillaLSTM"' "$out/list.json"
+    diff -u "$out/list.json" "$out/consumer-list.json"
     test -s "$out/cli.json"
     diff -u "$out/cli.json" "$out/consumer.json"
 }
