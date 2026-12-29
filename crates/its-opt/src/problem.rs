@@ -103,15 +103,27 @@ pub struct ProblemSpec {
     pub depends_on_proposal: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Values {
     pub f: Vec<f64>,
     pub g: Vec<f64>,
     pub h: Vec<f64>,
+    pub(crate) permit: Option<crate::protocol::PayloadPermit>,
+}
+impl Clone for Values {
+    fn clone(&self) -> Self {
+        // 深复制产生调用方自己的缓冲区，不延长会话中原分配的寿命。
+        Self::new(self.f.clone(), self.g.clone(), self.h.clone())
+    }
+}
+impl PartialEq for Values {
+    fn eq(&self, other: &Self) -> bool {
+        self.f == other.f && self.g == other.g && self.h == other.h
+    }
 }
 impl Values {
     pub fn new(f: Vec<f64>, g: Vec<f64>, h: Vec<f64>) -> Self {
-        Self { f, g, h }
+        Self { f, g, h, permit: None }
     }
     pub fn objectives(f: Vec<f64>) -> Self {
         Self::new(f, Vec::new(), Vec::new())

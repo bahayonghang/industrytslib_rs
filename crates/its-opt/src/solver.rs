@@ -48,6 +48,7 @@ pub enum Order {
 pub struct Config {
     pub budget: usize,
     pub seed: u64,
+    /// 固定日程预检整数批；动态日程在停止时拒绝仍有余量的运行。
     pub exact: bool,
     pub micro_batch: usize,
     /// 0 关闭复用。启用时按先进先出淘汰，只引用本会话的已提交事件。
@@ -76,11 +77,24 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
     pub initial: usize,
     pub offspring: usize,
     pub population: usize,
+}
+
+/// 一次完整提议的规模。population 为零时只维护事件与档案，不执行种群选择。
+#[derive(Debug, Clone, Copy)]
+pub struct BatchPlan {
+    pub count: usize,
+    pub population: usize,
+}
+
+/// 动态日程只读取最近一次完整提交的状态；返回 None 自主停止。
+pub enum Iteration<S> {
+    Fixed(Schedule),
+    Dynamic(fn(&S, &Report) -> Result<Option<BatchPlan>>),
 }
 
 pub struct Search<'a> {
@@ -97,7 +111,13 @@ pub trait Solver: Clone + Sized {
     fn checkpoint_version(&self) -> Option<String> {
         None
     }
-    fn setup(&self, spec: &ProblemSpec) -> Result<Schedule>;
+    /// 固定日程实现 setup；动态求解器改为实现 iteration，无需虚构初代或种群。
+    fn setup(&self, _spec: &ProblemSpec) -> Result<Schedule> {
+        Err(crate::error("unsupported", "schedule", "未声明固定求解日程"))
+    }
+    fn iteration(&self, spec: &ProblemSpec) -> Result<Iteration<Self>> {
+        self.setup(spec).map(Iteration::Fixed)
+    }
     fn propose(&mut self, state: Search<'_>, rng: &mut Random) -> Result<Proposals>;
     fn survive(
         &mut self,

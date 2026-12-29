@@ -91,12 +91,27 @@ fn interrupted_shards_release_workspace_and_never_publish_evaluations() -> Resul
                 .iter()
                 .all(|e| e.evaluation.is_none())
         );
+        let at_stop = session.report().stats;
+        assert_eq!((at_stop.calls, at_stop.actual_rows), (2, 2));
+        for index in [0, 1] {
+            assert!(session.tell(vec![score(&batch[index])]).is_err());
+        }
+        assert_eq!(session.report().stats.evaluation_time, at_stop.evaluation_time);
+        assert_eq!(session.report().stats.actual_rows, 2);
+        std::thread::sleep(Duration::from_millis(2));
         assert_eq!(
             session.tell(vec![score(&batch[2])]).unwrap_err().code,
             "closed"
         );
-        assert_eq!(session.report().stats.actual_rows, 2);
-        assert_eq!(session.report().stats.committed, 0);
+        let late = session.report().stats;
+        assert_eq!((late.calls, late.actual_rows), (3, 3));
+        assert!(late.evaluation_time > at_stop.evaluation_time);
+        assert!(session.tell(vec![score(&batch[2])]).is_err());
+        let stats = session.report().stats;
+        assert_eq!((stats.calls, stats.actual_rows, stats.completed), (3, 3, 1));
+        assert_eq!(stats.evaluation_time, late.evaluation_time);
+        assert_eq!(stats.committed, 0);
+        assert!(session.report().events.iter().all(|e| e.evaluation.is_none()));
         assert!(session.report().archive.is_empty());
         assert!(session.ask()?.is_none());
     }
@@ -128,6 +143,115 @@ impl Solver for Grid {
 }
 struct Square(ProblemSpec);
 
+#[derive(Clone)]
+struct Adaptive {
+    round: usize,
+}
+impl Solver for Adaptive {
+    fn iteration(&self, _: &ProblemSpec) -> Result<Iteration<Self>> {
+        Ok(Iteration::Dynamic(|solver, report| {
+            let count = match solver.round {
+                0 => 3,
+                1 if report.archive[0].values.f == [1.] => 1,
+                2 if report.archive[0].values.f == [0.] => 2,
+                _ => return Ok(None),
+            };
+            Ok(Some(BatchPlan { count, population: 0 }))
+        }))
+    }
+    fn checkpoint_version(&self) -> Option<String> {
+        Some("自适应搜索1".into())
+    }
+    fn propose(&mut self, search: Search<'_>, _: &mut Random) -> Result<Proposals> {
+        let x = match self.round {
+            0 => vec![-2, -1, 2],
+            1 => vec![0],
+            _ => vec![0, 1],
+        };
+        assert_eq!(search.count, x.len());
+        self.round += 1;
+        Ok(Proposals::new(x.into_iter().map(|v| vec![Gene::Integer(v)])))
+    }
+}
+
+#[test]
+fn adaptive_batches_follow_committed_results_and_stop_without_a_population() -> Result<()> {
+    let solver = Adaptive { round: 0 };
+    let mut session = solver.clone().start(spec(), Config::new(10, 1), ctx())?;
+    for expected in [3, 1, 2] {
+        let batch = session.ask()?.unwrap();
+        assert_eq!(batch.len(), expected);
+        session.tell(batch.iter().rev().map(score).collect())?;
+        session = session.checkpoint()?.resume(&spec(), &solver)?;
+    }
+    assert!(session.ask()?.is_none());
+    let report = session.report();
+    assert!(report.snapshots.iter().all(|s| s.survivors.is_empty()));
+    assert_eq!(report.archive[0].values.f, [0.]);
+    assert_eq!((report.stop, report.remaining()), (Some(Stop::Termination), 4));
+    assert_eq!((report.stats.issued, report.stats.committed), (6, 6));
+
+    let mut frozen = spec();
+    frozen.deterministic = true;
+    frozen.context = Some("自适应窗口".into());
+    let mut cfg = Config::new(6, 1);
+    cfg.cache_capacity = 4;
+    let direct = solver.clone().solve(&mut Square(frozen), cfg, ctx())?;
+    assert_eq!(direct.stop, Some(Stop::Budget));
+    assert_eq!((direct.stats.committed, direct.stats.actual_rows, direct.stats.cache_hits), (6, 5, 1));
+    let short = solver.solve(&mut Square(spec()), Config::new(5, 1), ctx())?;
+    assert_eq!((short.stop, short.stats.issued), (Some(Stop::Remainder), 4));
+    Ok(())
+}
+
+#[test]
+fn exact_adaptive_search_cannot_finish_with_unspent_budget() -> Result<()> {
+    for budget in [5, 6, 7] {
+        let mut cfg = Config::new(budget, 1);
+        cfg.exact = true;
+        let mut session = Adaptive { round: 0 }.start(spec(), cfg, ctx())?;
+        let result = session.drive(&mut Square(spec()));
+        if budget == 6 {
+            result?;
+            assert_eq!(session.report().stop, Some(Stop::Budget));
+            assert_eq!(session.report().stats.committed, 6);
+        } else {
+            assert_eq!(result.unwrap_err().code, "budget");
+            assert_eq!(session.report().stop, Some(Stop::Failed));
+            assert_eq!(session.report().stats.issued, if budget == 5 { 4 } else { 6 });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn checkpoint_checks_the_run_and_the_declared_schedule() -> Result<()> {
+    #[derive(Clone)]
+    struct Fixed(usize);
+    impl Solver for Fixed {
+        fn checkpoint_version(&self) -> Option<String> {
+            Some("网格1".into())
+        }
+        fn setup(&self, _: &ProblemSpec) -> Result<Schedule> {
+            Ok(Schedule { initial: 3, offspring: self.0, population: 3 })
+        }
+        fn propose(&mut self, search: Search<'_>, _: &mut Random) -> Result<Proposals> {
+            Ok(Proposals::new((0..search.count).map(|i| vec![Gene::Integer(i as i64)])))
+        }
+    }
+    let run = || -> Result<AskTell<Fixed>> {
+        let mut s = Fixed(3).start(spec(), Config::new(6, 0), ctx())?;
+        let batch = s.ask()?.unwrap();
+        s.tell(batch.iter().map(score).collect())?;
+        Ok(s)
+    };
+    assert!(run()?.checkpoint()?.resume(&spec(), &Fixed(1)).is_err());
+    let session = run()?;
+    session.context().cancel();
+    assert!(matches!(session.checkpoint(), Err(e) if e.code == "cancelled"));
+    Ok(())
+}
+
 #[test]
 fn cache_eviction_and_full_cache_hits_preserve_event_budgets() -> Result<()> {
     let mut frozen = spec();
@@ -157,6 +281,63 @@ fn cache_eviction_and_full_cache_hits_preserve_event_budgets() -> Result<()> {
     );
     frozen.depends_on_proposal = true;
     assert!(Grid.start(frozen, cfg, ctx()).is_err());
+    Ok(())
+}
+
+#[test]
+fn reply_storage_quota_is_atomic_even_for_spare_capacity() -> Result<()> {
+    let context = RunContext::new(1 << 16, None);
+    let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let mut with_evidence = score(&batch[1]);
+    with_evidence.evidence = Some("a".repeat(1 << 16));
+    let mut values = Vec::with_capacity(1 << 13);
+    values.push(1.);
+    for oversized in [
+        with_evidence,
+        batch[1].invalid("a".repeat(1 << 16)),
+        batch[1].reply(Values::objectives(values)),
+    ] {
+        let err = session.tell(vec![batch[0].invalid("原因"), oversized]).unwrap_err();
+        assert_eq!(err.code, "resource_exhausted");
+        assert_eq!(session.missing().len(), 3);
+        assert_eq!(context.used_bytes(), before);
+        assert_eq!(session.report().stats.completed, 0);
+    }
+    assert!(session.tell(batch.iter().map(score).collect())?);
+    assert_eq!(session.report().stats.actual_rows, 3);
+    Ok(())
+}
+
+#[test]
+fn shared_reply_allocations_outlive_the_session_but_deep_copies_do_not_pin_it() -> Result<()> {
+    let context = ctx();
+    let run = || -> Result<Report> {
+        let mut session = Grid.start(spec(), Config::new(3, 1), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let mut reply = batch[0].invalid("a".repeat(5000));
+        reply.evidence = Some("b".repeat(6000));
+        let mut f = Vec::with_capacity(1024);
+        f.push(1.);
+        session.tell(vec![reply, batch[1].reply(Values::objectives(f)), score(&batch[2])])?;
+        Ok(session.into_report())
+    };
+    let content = run()?.events[0].candidate.content.clone();
+    assert!(context.used_bytes() > 0);
+    drop(content);
+    assert_eq!(context.used_bytes(), 0);
+    let evaluation = run()?.events[0].evaluation.clone().unwrap();
+    assert!(context.used_bytes() >= 11000);
+    drop(evaluation);
+    assert_eq!(context.used_bytes(), 0);
+    let values = run()?.population[0].values.clone();
+    assert!(context.used_bytes() >= 8192);
+    let owned = values.as_ref().clone();
+    assert_eq!(&owned, values.as_ref());
+    drop(values);
+    assert_eq!(context.used_bytes(), 0);
+    assert_eq!(owned.f, [1.]);
     Ok(())
 }
 
@@ -207,6 +388,65 @@ fn diagnostic_rows_do_not_become_a_solution() -> Result<()> {
     assert!(
         matches!(&report.events[0].evaluation.as_ref().unwrap().outcome,Outcome::Invalid(reason) if reason=="物理规则不允许")
     );
+    Ok(())
+}
+
+#[test]
+fn cancelled_driver_counts_malformed_micro_batch_as_failed_work() -> Result<()> {
+    struct Broken(ProblemSpec, bool);
+    impl Problem for Broken {
+        fn spec(&self) -> &ProblemSpec {
+            &self.0
+        }
+        fn evaluate_batch(
+            &mut self,
+            batch: &[Candidate],
+            _: &ProblemSpec,
+            context: &RunContext,
+        ) -> Result<Vec<Reply>> {
+            context.cancel();
+            let mut rows = vec![score(&batch[0])];
+            if self.1 {
+                rows.push(batch[1].reply(Values::objectives(vec![f64::NAN])));
+            }
+            Ok(rows)
+        }
+    }
+    for nonfinite in [false, true] {
+        let mut cfg = Config::new(3, 1);
+        cfg.micro_batch = 2;
+        let mut s = Grid.start(spec(), cfg, ctx())?;
+        assert_eq!(s.drive(&mut Broken(spec(), nonfinite)).unwrap_err().code, "cancelled");
+        let report = s.report();
+        assert_eq!(report.stop, Some(Stop::Cancelled));
+        let stats = report.stats;
+        assert_eq!((stats.calls, stats.actual_rows, stats.failed), (1, 2, 2));
+        assert_eq!((stats.completed, stats.committed, report.uncommitted()), (0, 0, 3));
+        assert!(report.events.iter().all(|e| e.evaluation.is_none()));
+        let retransmit = report.events[..2].iter().map(|e| score(&e.candidate)).collect();
+        assert!(s.tell(retransmit).is_err());
+        assert_eq!(s.report().stats.actual_rows, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_seen_by_ask_keeps_only_outstanding_work_for_late_accounting() -> Result<()> {
+    let context = ctx();
+    let mut s = Grid.start(spec(), Config::new(3, 1), context.clone())?;
+    let batch = s.ask()?.unwrap();
+    context.cancel();
+    assert_eq!(s.ask().unwrap_err().code, "cancelled");
+    let error = Error::new("failed", "F", "driver", "执行失败");
+    assert!(s.fail(&[batch[1].id], error).is_err());
+    assert!(s.tell(vec![score(&batch[1]), score(&batch[0])]).is_err());
+    assert!(s.tell(vec![score(&batch[2]), score(&batch[0])]).is_err());
+    let report = s.report();
+    let stats = report.stats;
+    assert_eq!((stats.calls, stats.actual_rows, stats.failed), (2, 3, 1));
+    assert_eq!(report.stop, Some(Stop::Cancelled));
+    assert_eq!(stats.committed, 0);
+    assert!(report.snapshots.is_empty());
     Ok(())
 }
 

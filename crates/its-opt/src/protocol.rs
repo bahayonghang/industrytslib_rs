@@ -20,10 +20,22 @@ pub struct EventId {
 }
 
 /// 比较完整规格和实际输入，不能凭摘要碰撞复用评价。只有通过域校验的有限行能构造此标识。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ContentId {
     variables: Arc<[Variable]>,
     x: Arc<[Gene]>,
+    permit: Arc<its_core::MemoryPermit>,
+}
+impl PartialEq for ContentId {
+    fn eq(&self, other: &Self) -> bool {
+        // 评价函数能观察到零的符号，不能按浮点数值相等合并实际输入。
+        self.variables == other.variables
+            && self.x.len() == other.x.len()
+            && self.x.iter().zip(other.x.iter()).all(|(a, b)| match (a, b) {
+                (Gene::Real(x), Gene::Real(y)) => x.to_bits() == y.to_bits(),
+                _ => a == b,
+            })
+    }
 }
 impl Eq for ContentId {}
 impl Hash for ContentId {
@@ -32,7 +44,7 @@ impl Hash for ContentId {
         for gene in self.x.iter() {
             std::mem::discriminant(gene).hash(state);
             match gene {
-                Gene::Real(x) => if *x == 0. { 0_u64 } else { x.to_bits() }.hash(state),
+                Gene::Real(x) => x.to_bits().hash(state),
                 Gene::Integer(x) => x.hash(state),
                 Gene::Binary(x) => x.hash(state),
                 Gene::Choice(x) => x.hash(state),
@@ -94,7 +106,6 @@ pub struct Candidate {
     pub parents: Option<[EventId; 2]>,
     original: Option<Arc<[Gene]>>,
     columns: Arc<Columns>,
-    _permit: Arc<its_core::MemoryPermit>,
 }
 impl Candidate {
     pub(crate) fn new(
@@ -109,9 +120,9 @@ impl Candidate {
             content: ContentId {
                 variables,
                 x: proposal.x.into(),
+                permit,
             },
             columns,
-            _permit: permit,
             original: proposal.original.map(Into::into),
             parents: proposal.parents,
         }
@@ -168,10 +179,54 @@ pub enum Work {
     Cached(EventId),
 }
 
-#[derive(Debug, Clone)]
+/// 固定列宽在发出时预留；可变长文本及数值缓冲区的富余容量在接管前另行申请。
+#[derive(Debug)]
+pub(crate) struct PayloadPermit {
+    _batch: Arc<its_core::MemoryPermit>,
+    _extra: Option<its_core::MemoryPermit>,
+}
+
+#[derive(Debug)]
 pub struct Evaluation {
     pub outcome: Outcome,
     pub evidence: Option<String>,
+    _permit: Option<PayloadPermit>,
+}
+impl Clone for Evaluation {
+    fn clone(&self) -> Self {
+        // 字符串深复制归调用方；共享数值仍由 Arc<Values> 持有原许可。
+        Self {
+            outcome: self.outcome.clone(),
+            evidence: self.evidence.clone(),
+            _permit: None,
+        }
+    }
+}
+impl Evaluation {
+    pub(crate) fn retain(mut reply: Reply, content: &ContentId, ctx: &RunContext) -> Result<Self> {
+        let charge = |extra| -> Result<PayloadPermit> {
+            Ok(PayloadPermit {
+                _batch: content.permit.clone(),
+                _extra: (extra > 0).then(|| ctx.reserve(extra)).transpose()?,
+            })
+        };
+        let mut text = reply.evidence.as_ref().map_or(0, String::capacity);
+        match &mut reply.outcome {
+            Outcome::Invalid(reason) => text = text.saturating_add(reason.capacity()),
+            Outcome::Valid(v) => {
+                let spare = [&v.f, &v.g, &v.h].into_iter().fold(0usize, |bytes, col| {
+                    bytes.saturating_add((col.capacity() - col.len()) * size_of::<f64>())
+                });
+                let permit = charge(spare)?;
+                Arc::make_mut(v).permit = Some(permit);
+            }
+        }
+        Ok(Self {
+            outcome: reply.outcome,
+            evidence: reply.evidence,
+            _permit: Some(charge(text)?),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

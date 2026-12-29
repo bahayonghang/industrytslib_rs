@@ -1,5 +1,5 @@
 use crate::{
-    ArchiveDedup, Config, Event, Individual, Order, Outcome, ProblemSpec, Random, Ranked, Report,
+    ArchiveDedup, AskTell, Event, Individual, Order, Outcome, ProblemSpec, Random, Ranked, Report,
     Result, Snapshot, Solver, error,
 };
 use std::collections::HashSet;
@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub(crate) struct Update {
     population: Vec<Individual>,
     archive: Vec<Individual>,
+    full_archive: Option<Vec<Individual>>,
     infeasible: Vec<Individual>,
     snapshot: Snapshot,
 }
@@ -29,14 +30,15 @@ fn rank(spec: &ProblemSpec, pool: &mut [Individual]) -> Result<Vec<Ranked>> {
 
 impl Update {
     pub(crate) fn prepare<'a, S: Solver>(
-        spec: &ProblemSpec,
-        config: &Config,
-        report: &Report,
+        session: &AskTell<S>,
         batch: impl Iterator<Item = (&'a Event, &'a crate::Evaluation)>,
         limit: usize,
         solver: &mut S,
         rng: &mut Random,
     ) -> Result<Self> {
+        let spec = session.spec();
+        let report = session.report();
+        let config = &session.config;
         let previous = report.population.len();
         let mut pool = Vec::with_capacity(previous + batch.size_hint().0);
         pool.extend_from_slice(&report.population);
@@ -51,9 +53,18 @@ impl Update {
                 });
             }
         }
-        let order = rank(spec, &mut pool)?;
+        let (order, indices) = if limit == 0 {
+            // 非种群搜索只需本批的可行性诊断与跨批档案，不为联合池计算层级。
+            for item in &mut pool[previous..] {
+                item.cv = spec.violation(&item.values)?;
+            }
+            (Vec::new(), Vec::new())
+        } else {
+            let order = rank(spec, &mut pool)?;
+            let indices = solver.survive(spec, &pool, &order, limit.min(pool.len()), rng)?;
+            (order, indices)
+        };
         let limit = limit.min(pool.len());
-        let indices = solver.survive(spec, &pool, &order, limit, rng)?;
         let mut seen = HashSet::new();
         if indices.len() != limit || indices.iter().any(|&i| i >= pool.len() || !seen.insert(i)) {
             return Err(error(
@@ -62,12 +73,25 @@ impl Update {
                 "幸存者数量、索引或唯一性不符合约定",
             ));
         }
-        let population = indices
+        let mut population = indices
             .into_iter()
             .map(|i| pool[i].clone())
             .collect::<Vec<_>>();
+        // 自定义选择可能丢弃更优层。只有这时才重排幸存者的层号，保留亲本选择用的联合池拥挤距离。
+        if let Some(last) = population.iter().filter_map(|p| p.rank).max()
+            && order.iter().any(|r| r.rank.is_some_and(|n| n < last) && !seen.contains(&r.row))
+        {
+            let entries = population
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, p.values.as_ref()))
+                .collect::<Vec<_>>();
+            for row in spec.rank(&entries)? {
+                population[row.row].rank = row.rank;
+            }
+        }
         let mut infeasible = report.infeasible.clone();
-        let mut candidates = report.archive.clone();
+        let mut candidates = session.archive_front().to_vec();
         // 先按原始约束和目标支配关系筛选，再对同内容同目标去重；随机重评的更优结果不能被旧事件挡住。
         for item in &pool[previous..] {
             if item.cv > 0. {
@@ -97,9 +121,11 @@ impl Update {
         infeasible.truncate(config.infeasible_capacity);
         let before = candidates.len();
         rank(spec, &mut candidates)?;
-        if let Some(cap) = config.archive_capacity.filter(|&n| n < before) {
+        let (archive, full_archive) = if let Some(cap) = config.archive_capacity.filter(|&n| n < before) {
             let event_key = |p: &Individual| (p.candidate.id.batch, p.candidate.id.row);
-            candidates.sort_unstable_by(|a, b| {
+            let mut indices = (0..before).collect::<Vec<_>>();
+            indices.sort_unstable_by(|&i, &j| {
+                let (a, b) = (&candidates[i], &candidates[j]);
                 b.crowding.partial_cmp(&a.crowding).unwrap().then_with(|| {
                     match config.archive_tie {
                         Order::Earlier => event_key(a).cmp(&event_key(b)),
@@ -107,9 +133,11 @@ impl Update {
                     }
                 })
             });
-            candidates.truncate(cap);
-        }
-        let archive = candidates;
+            let representatives = indices[..cap].iter().map(|&i| candidates[i].clone()).collect();
+            (representatives, Some(candidates))
+        } else {
+            (candidates, None)
+        };
         let snapshot = Snapshot {
             survivors: population.iter().map(|p| p.candidate.id).collect(),
             archive_before: before,
@@ -118,11 +146,12 @@ impl Update {
         Ok(Self {
             population,
             archive,
+            full_archive,
             infeasible,
             snapshot,
         })
     }
-    pub(crate) fn publish(self, report: &mut Report) {
+    pub(crate) fn publish(self, report: &mut Report) -> Option<Vec<Individual>> {
         let same = report
             .archive
             .iter()
@@ -137,5 +166,6 @@ impl Update {
         report.archive = self.archive;
         report.infeasible = self.infeasible;
         report.snapshots.push(self.snapshot);
+        self.full_archive
     }
 }
