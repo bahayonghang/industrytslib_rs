@@ -11,8 +11,8 @@ use std::path::Path;
 
 use candle_core::{Device, Tensor};
 use its_core::RunContext;
-use its_models::dlinear::{Config, DLinear, ID, Named};
-use its_train::dlinear::{Sgd, TensorView};
+use its_models::dlinear::{Config, DLinear, ID, Named, TensorView};
+use its_train::dlinear::Sgd;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -149,10 +149,7 @@ fn run(reader: impl Read, writer: impl Write, package: &Path) -> Result<(), Box<
     model.save_inference(package)?;
     let restored = DLinear::load_inference(package, &config, &ctx)?;
     let reloaded = restored.forward(&x)?.prediction;
-    let weights = model
-        .parameters()
-        .iter()
-        .map(|(name, tensor)| (name.as_str(), TensorView::from(tensor)));
+    let weights = model.parameters().iter();
     let output = json!({
         "padded": step.padded().to_vec3()?,
         "residual": step.residual().to_vec3()?,

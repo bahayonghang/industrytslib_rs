@@ -174,38 +174,25 @@ pub(super) fn step(
     plan(storage([input, target])? + peak, result)
 }
 
-// 批量在核对冻结配置前不可信。先为两个权重分区、动量和数据连续化预留，
-// 配置通过后再核算验证批次，与已有许可重叠的空间只计一次。
-pub(super) fn restore(config: &Config, data: &Data) -> Result<usize, Error> {
+// 恢复时包加载器已为参数预留；首次创建则计入外部传入的模型。
+pub(super) fn snapshot(data: &Data, initial: Option<&Config>) -> Result<usize, Error> {
     let tensors = tensors(data);
     let input = storage(tensors)?;
     let copies = tensors
         .iter()
-        .filter(|tensor| !tensor.is_contiguous())
         .fold(Count(0), |total, tensor| total + Count(tensor.elem_count()));
-    let (_, weights) = parameters(config);
-    // 恢复配置尚未核对，必须为包中可能存在的完整动量分区留空间。
-    let velocity = weights;
-    let peak = input + weights + weights + velocity + copies;
-    Ok(plan(peak, Count(0))?.peak)
+    let weights = initial.map_or(Count(0), |config| parameters(config).1);
+    Ok(plan(input + copies + weights, Count(0))?.peak)
 }
 
 pub(super) fn restored_score(
     config: &Config,
     data: &Data,
     settings: Settings,
-    earlier_best: bool,
 ) -> Result<usize, Error> {
     let rows = data.validation.input.dims()[0].min(settings.batch_size);
-    let shapes = Shapes::new(config, rows);
-    let mut resident = storage(tensors(data))? + shapes.parameters;
-    if earlier_best {
-        resident += shapes.parameters;
-    }
-    if settings.momentum != 0. {
-        resident += shapes.parameters;
-    }
-    Ok(plan(resident + shapes.validation(config), Count(0))?.peak)
+    let scoring = Shapes::new(config, rows).validation(config);
+    Ok(plan(storage(tensors(data))? + scoring, Count(0))?.peak)
 }
 
 pub(super) fn epoch(

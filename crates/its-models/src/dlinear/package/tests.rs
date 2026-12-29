@@ -43,8 +43,82 @@ fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
         "scheduler":{}, "scaler":{}, "rng":{}, "sampler":{}, "progress":{"epochs":1},
         "selection":{}, "snapshot":{}, "config":{},
     });
-    model.save_training(directory, &model, model.parameters(), &state)?;
+    model.save_training(directory, &model, &model.parameters, &state)?;
     Ok(config)
+}
+
+#[test]
+fn checkpoint_budget_includes_previously_decoded_partitions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("training");
+    let n = 256;
+    let config = Config {
+        seq_len: n,
+        pred_len: n,
+        moving_avg: 1,
+        individual: false,
+        channels: vec!["x".into()],
+    };
+    let mut weights = Named::new();
+    for name in ["Linear_Seasonal", "Linear_Trend"] {
+        weights.insert(
+            format!("{name}.weight"),
+            Tensor::zeros((n, n), candle_core::DType::F32, &Device::Cpu)?,
+        );
+        weights.insert(
+            format!("{name}.bias"),
+            Tensor::zeros(n, candle_core::DType::F32, &Device::Cpu)?,
+        );
+    }
+    let model = DLinear::from_named(config.clone(), weights)?;
+    let state = json!({"scheduler":{}, "scaler":{}, "rng":{}, "sampler":{}, "progress":{}, "selection":{}, "snapshot":{}, "config":{}});
+    model.save_training(&dir, &model, &model.parameters, &state)?;
+    // 单组约 514 KiB，额度能解码任一组，却不够同时存放三组参数和动量文件。
+    let small = RunContext::new(1850 * 1024, None);
+    let error = DLinear::load_training(&dir, &config, &small)
+        .err()
+        .expect("整包峰值超过额度");
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(small.used_bytes(), 0);
+    let large = RunContext::new(4 << 20, None);
+    let restored = DLinear::load_training(&dir, &config, &large)?;
+    assert!(large.used_bytes() >= 3 * 2 * (n * n + n) * size_of::<f32>());
+    restored.restore(|current, best, velocity, _| {
+        assert!(large.used_bytes() >= 3 * 2 * (n * n + n) * size_of::<f32>());
+        assert!(current.same_parameters(&best));
+        assert_eq!(velocity.len(), 4);
+        Ok(())
+    })?;
+    assert_eq!(large.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn training_requires_finite_f32_momentum_matching_the_model()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("valid");
+    let config = checkpoint(&directory)?;
+    let ctx = RunContext::new(1 << 20, None);
+    let loaded = DLinear::load_training(&directory, &config, &ctx)?;
+    for (name, value) in [
+        ("infinite", Tensor::new(&[f32::INFINITY], &Device::Cpu)?),
+        ("dtype", Tensor::new(&[1f64], &Device::Cpu)?),
+        ("dimension", Tensor::new(&[[1f32]], &Device::Cpu)?),
+    ] {
+        let mut velocity = loaded.velocity.clone();
+        velocity.insert("Linear_Trend.bias".into(), value);
+        let dir = temp.path().join(name);
+        loaded
+            .model
+            .save_training(&dir, &loaded.best, &velocity, &loaded.state)?;
+        let error = DLinear::load_training(&dir, &config, &ctx)
+            .err()
+            .expect("不应接受不兼容的动量");
+        assert_eq!(error.field, "optimizer");
+    }
+    Ok(())
 }
 
 #[test]

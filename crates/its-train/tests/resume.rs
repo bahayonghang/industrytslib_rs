@@ -1,8 +1,8 @@
 #![cfg(feature = "dlinear")]
 
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor, Var};
 use its_core::RunContext;
-use its_models::dlinear::{Config, DLinear, Named};
+use its_models::dlinear::{Config, DLinear, Named, NamedView};
 use its_models::{Expected, PackageKind, check_package};
 use its_train::dlinear::{Batch, Data, Settings, Trainer};
 
@@ -58,19 +58,136 @@ fn settings() -> Settings {
     }
 }
 
-fn values(named: &Named) -> Vec<(&str, Vec<f32>)> {
+fn values(named: NamedView<'_>) -> Vec<(&str, Vec<f32>)> {
     named
         .iter()
-        .map(|(k, v)| (k.as_str(), v.flatten_all().unwrap().to_vec1().unwrap()))
+        .map(|(k, v)| {
+            let values = match v.dims() {
+                [_] => v.to_vec1().unwrap(),
+                [_, _] => v.to_vec2().unwrap().into_iter().flatten().collect(),
+                _ => panic!("参数只能是向量或矩阵"),
+            };
+            (k, values)
+        })
         .collect()
+}
+
+#[test]
+fn prediction_graph_cannot_rewrite_current_or_best_weights()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
+    trainer.epoch(&run)?;
+    let saved = trainer.model().encode()?;
+    let x = data()?.validation.input;
+    let prediction = trainer.best().unwrap().forward(&x)?.prediction;
+    for node in prediction
+        .sorted_nodes()
+        .into_iter()
+        .filter(|node| node.is_variable())
+    {
+        Var::from_tensor(node)?.set(&node.zeros_like()?)?;
+    }
+    assert_eq!(trainer.model().encode()?, saved);
+    assert_eq!(trainer.best().unwrap().encode()?, saved);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("best");
+    trainer.best().unwrap().save_inference(&path)?;
+    let loaded = DLinear::load_inference(&path, &config(), &run)?;
+    assert_eq!(
+        loaded.forward(&x)?.prediction.to_vec3::<f32>()?,
+        prediction.to_vec3::<f32>()?
+    );
+    Ok(())
+}
+
+#[test]
+fn frozen_batches_survive_overwrites_of_variables_and_views()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("frozen-inputs");
+    let target = Var::zeros((2, 1, 2), DType::F32, &Device::Cpu)?;
+    let history = Var::zeros((4, 2, 2), DType::F32, &Device::Cpu)?;
+    let series = Var::zeros((2, 3, 2), DType::F32, &Device::Cpu)?;
+    let views = || -> candle_core::Result<Data> {
+        Ok(Data {
+            train: Batch {
+                input: series.narrow(1, 0, 2)?,
+                target: target.as_tensor().clone(),
+            },
+            validation: Batch {
+                input: history.narrow(0, 1, 2)?,
+                target: series.narrow(1, 2, 1)?,
+            },
+        })
+    };
+    let mut continuous = Trainer::new(&run, model()?, views()?, settings())?;
+    assert_eq!(continuous.epoch(&run)?.losses(), [0.]);
+    continuous.save(&path)?;
+    let mut resumed = Trainer::resume(&run, &path, &config(), views()?, settings())?;
+    target.set(&target.ones_like()?)?;
+    history.set(&history.ones_like()?)?;
+    series.set(&series.ones_like()?.affine(3., 0.)?)?;
+    // 新读取的视图已变化，不再匹配快照；已冻结的两份数据仍须保持原始全零值。
+    assert!(Trainer::resume(&run, &path, &config(), views()?, settings()).is_err());
+    let next = continuous.epoch(&run)?;
+    assert_eq!(next.losses(), [0.]);
+    assert_eq!(next.validation_mse(), 0.);
+    assert_eq!(resumed.epoch(&run)?, next);
+    assert_eq!(
+        values(continuous.model().parameters()),
+        values(model()?.parameters())
+    );
+    assert_eq!(values(continuous.velocity()), values(resumed.velocity()));
+    Ok(())
+}
+
+#[test]
+fn resume_reserves_independent_copies_even_for_contiguous_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("contiguous");
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
+    trainer.epoch(&run)?;
+    trainer.save(&path)?;
+    let mut source = data()?;
+    for batch in [&mut source.train, &mut source.validation] {
+        batch.input = batch.input.force_contiguous()?;
+        batch.target = batch.target.force_contiguous()?;
+    }
+    // 七行各含四个历史值和两个监督值，连输入及其副本都放不下时不能开始加载。
+    let bytes = 7 * 6 * size_of::<f32>();
+    let limited = RunContext::new(bytes * 2 - 1, None);
+    let error = Trainer::resume(&limited, &path, &config(), source, settings())
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(limited.peak_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn creating_a_trainer_reserves_the_snapshot_before_copying()
+-> Result<(), Box<dyn std::error::Error>> {
+    let small = RunContext::new(7 * 6 * size_of::<f32>(), None);
+    let result = Trainer::new(&small, model()?, data()?, settings());
+    assert_eq!(result.err().unwrap().code, "resource_exhausted");
+    assert_eq!(small.peak_bytes(), 0);
+    let stopped = RunContext::new(1 << 20, None);
+    stopped.cancel();
+    let result = Trainer::new(&stopped, model()?, data()?, settings());
+    assert_eq!(result.err().unwrap().code, "cancelled");
+    Ok(())
 }
 
 #[test]
 fn epoch_quota_failure_preserves_progress_and_retries_the_same_shuffle()
 -> Result<(), Box<dyn std::error::Error>> {
     let run = RunContext::new(1 << 20, None);
-    let mut trainer = Trainer::new(model()?, data()?, settings())?;
-    let mut control = Trainer::new(model()?, data()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
+    let mut control = Trainer::new(&run, model()?, data()?, settings())?;
     assert_eq!(trainer.epoch(&run)?, control.epoch(&run)?);
     let result_bytes = 5 * size_of::<u32>() + 3 * size_of::<f32>();
     for bytes in [0, result_bytes, result_bytes + 1] {
@@ -122,12 +239,12 @@ fn validation_bounds_the_workspace_and_weights_the_tail_batch()
         ..settings()
     };
     let run = RunContext::new(1 << 20, None);
-    let mut small = Trainer::new(model()?, make_data(9)?, settings)?;
+    let mut small = Trainer::new(&run, model()?, make_data(9)?, settings)?;
     assert!((small.epoch(&run)?.validation_mse() - 100. / 9.).abs() < 2e-6);
     // 多出的快照每行四个历史值、两个监督值，批内工作区不能跟着分区长度增长。
     let budget = run.peak_bytes() + (257 - 9) * 6 * size_of::<f32>();
     let bounded = RunContext::new(budget, None);
-    let mut large = Trainer::new(model()?, make_data(257)?, settings)?;
+    let mut large = Trainer::new(&run, model()?, make_data(257)?, settings)?;
     assert!((large.epoch(&bounded)?.validation_mse() - 100. / 257.).abs() < 1e-7);
     let root = tempfile::tempdir()?;
     let path = root.path().join("validation-tail");
@@ -143,9 +260,9 @@ fn resume_matches_next_batch_momentum_and_best_across_epochs()
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;
     let checkpoint = root.path().join("epoch-2");
-    let mut continuous = Trainer::new(model()?, data()?, settings())?;
+    let mut continuous = Trainer::new(&run, model()?, data()?, settings())?;
     {
-        let mut interrupted = Trainer::new(model()?, data()?, settings())?;
+        let mut interrupted = Trainer::new(&run, model()?, data()?, settings())?;
         for _ in 0..2 {
             assert_eq!(continuous.epoch(&run)?, interrupted.epoch(&run)?);
         }
@@ -196,7 +313,7 @@ fn resume_reserves_validation_and_honors_stop_before_loading()
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;
     let path = root.path().join("resume");
-    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
     trainer.epoch(&run)?;
     let cancelled = RunContext::new(1 << 20, None);
     cancelled.cancel();
@@ -235,16 +352,17 @@ fn resume_limits_serialized_state_before_decoding() -> Result<(), Box<dyn std::e
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;
     let path = root.path().join("original");
-    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
     trainer.epoch(&run)?;
     trainer.save(&path)?;
-    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
     // 权重、形状与数据都很小，但状态对象本身已超过本次恢复的全部额度。
     let oversized = root.path().join("oversized");
-    bundle.state["config"]["extra"] = "x".repeat(1 << 20).into();
-    bundle
-        .model
-        .save_training(&oversized, &bundle.best, &bundle.velocity, &bundle.state)?;
+    DLinear::load_training(&path, &config(), &run)?.restore(
+        |current, best, velocity, mut state| {
+            state["config"]["extra"] = "x".repeat(1 << 20).into();
+            current.save_training(&oversized, &best, &velocity, &state)
+        },
+    )?;
     let error = Trainer::resume(&run, &oversized, &config(), data()?, settings())
         .err()
         .unwrap();
@@ -256,7 +374,7 @@ fn resume_limits_serialized_state_before_decoding() -> Result<(), Box<dyn std::e
 #[test]
 fn resume_checks_frozen_state_before_validation() -> Result<(), Box<dyn std::error::Error>> {
     let run = RunContext::new(1 << 20, None);
-    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
     trainer.epoch(&run)?;
     let root = tempfile::tempdir()?;
     let path = root.path().join("frozen");
@@ -282,7 +400,7 @@ fn refuses_partial_corrupt_or_incompatible_training_packages()
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;
     let path = root.path().join("valid");
-    let mut trainer = Trainer::new(model()?, data()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings())?;
     assert!(trainer.save(&path).is_err());
     trainer.epoch(&run)?;
     trainer.save(&path)?;
@@ -292,16 +410,14 @@ fn refuses_partial_corrupt_or_incompatible_training_packages()
     let mut options = settings();
     options.seed += 1;
     assert!(Trainer::resume(&run, &path, &config(), data()?, options).is_err());
-    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
     // 重新封包使文件摘要仍然成立，验证语义校验不会只依赖校验和。
     let broken = root.path().join("missing-position");
-    bundle.state["rng"]
-        .as_object_mut()
-        .unwrap()
-        .remove("word_pos");
-    bundle
-        .model
-        .save_training(&broken, &bundle.best, &bundle.velocity, &bundle.state)?;
+    DLinear::load_training(&path, &config(), &run)?.restore(
+        |current, best, velocity, mut state| {
+            state["rng"].as_object_mut().unwrap().remove("word_pos");
+            current.save_training(&broken, &best, &velocity, &state)
+        },
+    )?;
     assert!(Trainer::resume(&run, &broken, &config(), data()?, settings()).is_err());
     let bytes = std::fs::read(path.join("optimizer.safetensors"))?;
     let mut damaged = bytes;
@@ -321,16 +437,14 @@ fn current_best_epoch_requires_the_same_weights() -> Result<(), Box<dyn std::err
     let root = tempfile::tempdir()?;
     let path = root.path().join("first");
     let initial = model()?;
-    let mut trainer = Trainer::new(initial.clone(), data()?, settings())?;
+    let mut trainer = Trainer::new(&run, initial.clone(), data()?, settings())?;
     assert_eq!(trainer.epoch(&run)?.best_epoch(), 1);
     trainer.save(&path)?;
-    let bundle = DLinear::load_training(&path, &config(), &run)?;
-    assert_ne!(
-        values(initial.parameters()),
-        values(bundle.best.parameters())
-    );
     let mixed = root.path().join("mixed");
-    initial.save_training(&mixed, &bundle.best, &bundle.velocity, &bundle.state)?;
+    DLinear::load_training(&path, &config(), &run)?.restore(|_, best, velocity, state| {
+        assert_ne!(values(initial.parameters()), values(best.parameters()));
+        initial.save_training(&mixed, &best, &velocity, &state)
+    })?;
     assert!(Trainer::resume(&run, &mixed, &config(), data()?, settings()).is_err());
 
     let mut resumed = Trainer::resume(&run, &path, &config(), data()?, settings())?;
@@ -350,16 +464,18 @@ fn latest_score_cannot_beat_a_recorded_earlier_best() -> Result<(), Box<dyn std:
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;
     let path = root.path().join("second");
-    let mut trainer = Trainer::new(model()?, zeros()?, settings())?;
+    let mut trainer = Trainer::new(&run, model()?, zeros()?, settings())?;
     trainer.epoch(&run)?;
     assert!(trainer.epoch(&run)?.best_mse() > 0.);
     trainer.save(&path)?;
-    let mut bundle = DLinear::load_training(&path, &config(), &run)?;
-    bundle.state["selection"]["best_epoch"] = 1.into();
-    bundle.state["selection"]["stale_epochs"] = 1.into();
     let mixed = root.path().join("better");
     // 初始偏置为零，在全零验证集上误差为零，不能比登记的最佳误差更小。
-    model()?.save_training(&mixed, &bundle.best, &bundle.velocity, &bundle.state)?;
+    let initial = model()?;
+    DLinear::load_training(&path, &config(), &run)?.restore(|_, best, velocity, mut state| {
+        state["selection"]["best_epoch"] = 1.into();
+        state["selection"]["stale_epochs"] = 1.into();
+        initial.save_training(&mixed, &best, &velocity, &state)
+    })?;
     assert!(Trainer::resume(&run, &mixed, &config(), zeros()?, settings()).is_err());
     Ok(())
 }
@@ -373,7 +489,7 @@ fn plain_sgd_restores_without_inventing_momentum() -> Result<(), Box<dyn std::er
         momentum: 0.,
         ..settings()
     };
-    let mut trainer = Trainer::new(model()?, data()?, settings)?;
+    let mut trainer = Trainer::new(&run, model()?, data()?, settings)?;
     trainer.epoch(&run)?;
     trainer.save(&path)?;
     let mut restored = Trainer::resume(&run, &path, &config(), data()?, settings)?;

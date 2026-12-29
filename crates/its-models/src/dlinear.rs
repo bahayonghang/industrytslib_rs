@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use candle_core::{Device, Module, Result, Tensor, Var};
+use candle_core::{CpuStorage, Device, Module, Result, Storage, Tensor, Var};
 use candle_nn::Linear;
 pub use its_nn::decomposition::check_finite;
 use its_nn::decomposition::{Components, moving_average};
@@ -13,6 +13,70 @@ pub use package::TrainingPackage;
 
 pub const ID: &str = "time_series:forecasting:DLinear";
 pub type Named = BTreeMap<String, Tensor>;
+
+/// 借用张量，不交出可通过 Candle 原地写入的句柄。数值按逻辑维度拷出。
+#[derive(Clone, Copy)]
+pub struct TensorView<'a>(&'a Tensor);
+
+impl<'a> From<&'a Tensor> for TensorView<'a> {
+    fn from(tensor: &'a Tensor) -> Self {
+        Self(tensor)
+    }
+}
+
+impl TensorView<'_> {
+    pub fn dims(&self) -> &[usize] {
+        self.0.dims()
+    }
+
+    pub fn to_vec1(&self) -> Result<Vec<f32>> {
+        self.0.to_vec1()
+    }
+
+    pub fn to_vec2(&self) -> Result<Vec<Vec<f32>>> {
+        self.0.to_vec2()
+    }
+
+    pub fn to_vec3(&self) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.0.to_vec3()
+    }
+
+    /// 求新权重，不把原参数或更新方向接到结果的求导图上。
+    pub fn subtract(&self, update: &Tensor) -> Result<Tensor> {
+        self.0.detach().sub(&update.detach())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct NamedView<'a>(&'a Named);
+
+impl<'a> From<&'a Named> for NamedView<'a> {
+    fn from(named: &'a Named) -> Self {
+        Self(named)
+    }
+}
+
+impl<'a> NamedView<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<TensorView<'a>> {
+        self.0.get(name).map(TensorView)
+    }
+
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, TensorView<'a>)> {
+        self.0
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), TensorView(tensor)))
+    }
+
+    pub fn same_shapes(self, other: Self) -> bool {
+        self.iter()
+            .map(|(k, v)| (k, v.0.dims()))
+            .eq(other.iter().map(|(k, v)| (k, v.0.dims())))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +93,13 @@ pub struct Forward {
     pub seasonal_projection: Tensor,
     pub trend_projection: Tensor,
     pub prediction: Tensor,
+}
+
+pub struct Backward {
+    pub forward: Forward,
+    pub loss: f32,
+    pub input_gradient: Tensor,
+    pub gradients: Named,
 }
 
 #[derive(Clone)]
@@ -103,8 +174,40 @@ impl DLinear {
         &self.config
     }
 
-    pub fn parameters(&self) -> &Named {
-        &self.parameters
+    /// 只能读取参数数值，不能用 `Var::set` 获得原权重的写权限。
+    ///
+    /// ```compile_fail,E0308
+    /// use its_models::dlinear::DLinear;
+    /// fn rewrite(model: &DLinear) -> candle_core::Result<()> {
+    ///     let bias = model.parameters().get("Linear_Trend.bias").unwrap();
+    ///     let var = candle_core::Var::from_tensor(bias)?;
+    ///     var.set(&var.zeros_like()?)
+    /// }
+    /// ```
+    pub fn parameters(&self) -> NamedView<'_> {
+        NamedView(&self.parameters)
+    }
+
+    /// 同一结构的参数由构造器连续化；恢复时逐位比较，区分正负零。
+    pub fn same_parameters(&self, other: &Self) -> bool {
+        self.config == other.config
+            && self
+                .parameters
+                .values()
+                .zip(other.parameters.values())
+                .all(|(a, b)| {
+                    if a.id() == b.id() {
+                        return true;
+                    }
+                    let (a, _) = a.storage_and_layout();
+                    let (b, _) = b.storage_and_layout();
+                    let (Storage::Cpu(CpuStorage::F32(a)), Storage::Cpu(CpuStorage::F32(b))) =
+                        (&*a, &*b)
+                    else {
+                        return false;
+                    };
+                    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+                })
     }
 
     /// 仅为具名权重分区；不含优化器和训练进度。
@@ -117,32 +220,43 @@ impl DLinear {
         Self::from_named(config, weights.into_iter().collect())
     }
 
-    fn project(&self, x: &Tensor, layers: &[Linear]) -> Result<Tensor> {
+    fn project(&self, x: &Tensor, layers: &[Linear], train: bool) -> Result<Tensor> {
+        // 公开前向仍可对输入求导，但 sorted_nodes 不应暴露模型的变量节点。
+        let apply = |layer: &Linear, rows: &Tensor| {
+            if train {
+                layer.forward(rows)
+            } else {
+                Linear::new(layer.weight().detach(), layer.bias().map(Tensor::detach)).forward(rows)
+            }
+        };
         let (batch, length, channels) = x.dims3()?;
         if !self.config.individual {
             let rows = x.t()?.contiguous()?.reshape((batch * channels, length))?;
-            return layers[0]
-                .forward(&rows)?
+            return apply(&layers[0], &rows)?
                 .reshape((batch, channels, self.config.pred_len))?
                 .t();
         }
         let columns = layers
             .iter()
             .enumerate()
-            .map(|(i, layer)| layer.forward(&x.narrow(2, i, 1)?.squeeze(2)?.contiguous()?))
+            .map(|(i, layer)| apply(layer, &x.narrow(2, i, 1)?.squeeze(2)?.contiguous()?))
             .collect::<Result<Vec<_>>>()?;
         Tensor::stack(&columns, 2)
     }
 
     pub fn forward(&self, input: &Tensor) -> Result<Forward> {
+        self.evaluate(input, false)
+    }
+
+    fn evaluate(&self, input: &Tensor, train: bool) -> Result<Forward> {
         let (_, length, channels) = input.dims3()?;
         if length != self.config.seq_len || channels != self.config.channels.len() {
             candle_core::bail!("历史长度或通道数与模型不符")
         }
         check_finite(input)?;
         let parts = moving_average(input, self.config.moving_avg)?;
-        let seasonal_projection = self.project(&parts.residual, &self.seasonal)?;
-        let trend_projection = self.project(&parts.trend, &self.trend)?;
+        let seasonal_projection = self.project(&parts.residual, &self.seasonal, train)?;
+        let trend_projection = self.project(&parts.trend, &self.trend, train)?;
         let prediction = seasonal_projection.add(&trend_projection)?;
         check_finite(&prediction)?;
         Ok(Forward {
@@ -150,6 +264,44 @@ impl DLinear {
             seasonal_projection,
             trend_projection,
             prediction,
+        })
+    }
+
+    /// 参数求导图不能离开模型。只返回本批次的数值和独立梯度，不修改权重。
+    pub fn backward_mse(&self, input: &Tensor, target: &Tensor) -> Result<Backward> {
+        let x = Var::from_tensor(&input.detach())?;
+        let mut forward = self.evaluate(&x, true)?;
+        if target.dims() != forward.prediction.dims() {
+            candle_core::bail!("监督必须与预测的批次、时间和通道逐轴一致")
+        }
+        check_finite(target)?;
+        let mse = candle_nn::loss::mse(&forward.prediction, &target.detach())?;
+        check_finite(&mse)?;
+        let loss = mse.to_scalar::<f32>()?;
+        let grads = mse.backward()?;
+        let gradient = |tensor: &Tensor| -> Result<Tensor> {
+            let Some(grad) = grads.get(tensor) else {
+                candle_core::bail!("缺少 DLinear 反传梯度")
+            };
+            check_finite(grad)?;
+            Ok(grad.detach())
+        };
+        let input_gradient = gradient(&x)?;
+        let mut gradients = Named::new();
+        for (name, value) in &self.parameters {
+            gradients.insert(name.clone(), gradient(value)?);
+        }
+        forward.parts.padded = forward.parts.padded.detach();
+        forward.parts.trend = forward.parts.trend.detach();
+        forward.parts.residual = forward.parts.residual.detach();
+        forward.seasonal_projection = forward.seasonal_projection.detach();
+        forward.trend_projection = forward.trend_projection.detach();
+        forward.prediction = forward.prediction.detach();
+        Ok(Backward {
+            forward,
+            loss,
+            input_gradient,
+            gradients,
         })
     }
 }

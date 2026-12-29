@@ -1,6 +1,6 @@
 use candle_core::{CpuStorage, Device, Storage, Tensor};
 use its_core::{Error, MemoryPermit, RunContext};
-use its_models::dlinear::{Config, DLinear, Named, check_finite};
+use its_models::dlinear::{Config, DLinear, NamedView, check_finite};
 use rand::{RngCore, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
@@ -108,7 +108,12 @@ pub struct Trainer {
 }
 
 impl Batch {
-    fn prepare(&mut self, config: &Config, hash: &mut Sha256) -> Result<(), Error> {
+    fn prepare(
+        &mut self,
+        config: &Config,
+        hash: &mut Sha256,
+        run: &RunContext,
+    ) -> Result<(), Error> {
         let count = self.input.dim(0).map_err(backend)?;
         if count == 0 || count > u32::MAX as usize {
             return Err(invalid("samples", "训练和验证分区都需要非空且可索引的样本"));
@@ -120,8 +125,9 @@ impl Batch {
             if tensor.dims() != [count, len, config.channels.len()] {
                 return Err(invalid("data", "输入或监督的批次、时间、通道与配置不符"));
             }
-            // 切片只在进入训练器时连续化一次，快照按实际视图而非原始存储计算。
-            *tensor = tensor.detach().contiguous().map_err(backend)?;
+            run.check()?;
+            // 连续视图也可能与外部 Var 共享存储。按逻辑视图只复制一次，再对私有副本取摘要。
+            *tensor = tensor.detach().force_contiguous().map_err(backend)?;
             check_finite(tensor).map_err(backend)?;
             for dim in tensor.dims() {
                 hash.update((*dim as u64).to_le_bytes());
@@ -131,8 +137,11 @@ impl Batch {
                 return Err(invalid("data", "仅接受 CPU float32 数据"));
             };
             let start = layout.start_offset();
-            for x in &values[start..start + tensor.elem_count()] {
-                hash.update(x.to_le_bytes());
+            for chunk in values[start..start + tensor.elem_count()].chunks(4096) {
+                run.check()?;
+                for x in chunk {
+                    hash.update(x.to_le_bytes());
+                }
             }
         }
         Ok(())
@@ -167,14 +176,32 @@ impl Trainer {
         Ok((weighted / samples as f64) as f32)
     }
 
-    pub fn new(model: DLinear, mut data: Data, settings: Settings) -> Result<Self, Error> {
+    /// 先核算输入、模型和冻结副本，恢复路径已持有相应分区的许可。
+    pub fn new(
+        run: &RunContext,
+        model: DLinear,
+        data: Data,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        run.check()?;
+        let _snapshot = run.reserve(workspace::snapshot(&data, Some(model.config()))?)?;
+        Self::initialize(run, model, data, settings)
+    }
+
+    fn initialize(
+        run: &RunContext,
+        model: DLinear,
+        mut data: Data,
+        settings: Settings,
+    ) -> Result<Self, Error> {
         if settings.batch_size == 0 {
             return Err(invalid("batch_size", "批次大小必须为正"));
         }
         let optimizer = Sgd::new(settings.lr, settings.momentum)?;
         let mut hash = Sha256::new();
-        data.train.prepare(model.config(), &mut hash)?;
-        data.validation.prepare(model.config(), &mut hash)?;
+        data.train.prepare(model.config(), &mut hash, run)?;
+        data.validation.prepare(model.config(), &mut hash, run)?;
+        run.check()?;
         Ok(Self {
             model,
             optimizer,
@@ -195,8 +222,17 @@ impl Trainer {
         self.best.as_ref().map(|best| &best.model)
     }
 
-    pub fn velocity(&self) -> &Named {
-        &self.optimizer.velocity
+    /// 只读动量，不向调用方交出可原地修改的 Candle 张量。
+    ///
+    /// ```compile_fail,E0599
+    /// use its_train::dlinear::Trainer;
+    /// fn rewrite(trainer: &Trainer, ids: &candle_core::Tensor, src: &candle_core::Tensor) {
+    ///     let bias = trainer.velocity().get("Linear_Trend.bias").unwrap();
+    ///     bias.scatter_set(ids, src, 0).unwrap();
+    /// }
+    /// ```
+    pub fn velocity(&self) -> NamedView<'_> {
+        NamedView::from(&self.optimizer.velocity)
     }
 
     fn samples(&self) -> usize {

@@ -50,7 +50,7 @@ fn tensors<T>(
     field: &str,
     ctx: &RunContext,
     decode: impl FnOnce(&[u8]) -> candle_core::Result<T>,
-) -> Result<T, Error> {
+) -> Result<(T, MemoryPermit), Error> {
     let error = || {
         Error::new(
             "invalid_package",
@@ -62,7 +62,7 @@ fn tensors<T>(
     // safetensors 的前八字节给出 JSON 头长。仅对头部按元数据展开计费，
     // 数值区另计文件、解码和构建训练变量时可能同时存在的副本。
     let size = usize::try_from(file.length).map_err(|_| error())?;
-    let _buffer = ctx.reserve(size.saturating_mul(3))?;
+    let mut buffer = ctx.reserve(size.saturating_mul(3))?;
     let bytes = payload(directory, file, ctx)?;
     let header = u64::from_le_bytes(bytes.first_chunk().copied().ok_or_else(error)?);
     if header > file.length - 8 {
@@ -71,7 +71,9 @@ fn tensors<T>(
     let _metadata = ctx.reserve((header as usize).saturating_mul(2 * size_of::<String>()))?;
     let result = decode(&bytes).map_err(|_| error())?;
     ctx.check()?;
-    Ok(result)
+    // 分区已经解码但后续分区尚未开始，交接底层数值区许可而不释放后重抢。
+    let data = size - 8 - header as usize;
+    Ok((result, buffer.split_off(data)?))
 }
 
 fn identity(directory: &Path) -> Result<&str, Error> {
@@ -81,11 +83,31 @@ fn identity(directory: &Path) -> Result<&str, Error> {
         .ok_or_else(|| invalid("package_id", "需要有效的包目录名"))
 }
 
+/// 训练状态交给恢复器后，整组许可保留至本次恢复校验结束。
 pub struct TrainingPackage {
-    pub model: DLinear,
-    pub best: DLinear,
-    pub velocity: Named,
-    pub state: Value,
+    model: DLinear,
+    best: DLinear,
+    velocity: Named,
+    state: Value,
+    _reservation: [MemoryPermit; 4],
+}
+
+impl TrainingPackage {
+    /// 一次性交付当前模型、最佳模型、动量和状态。恢复器返回前不能单独释放分区许可。
+    /// 恢复后的训练器在下一次计算时按实际工作集计费。
+    pub fn restore<T>(
+        self,
+        initialize: impl FnOnce(DLinear, DLinear, Named, Value) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        initialize(self.model, self.best, self.velocity, self.state)
+    }
+}
+
+struct Bundle {
+    model: DLinear,
+    manifest: Manifest,
+    _manifest: Option<MemoryPermit>,
+    weights: MemoryPermit,
 }
 
 struct Training<'a> {
@@ -200,13 +222,13 @@ impl DLinear {
         config: &Config,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        let (model, _, _) = Self::load_bundle(
+        let bundle = Self::load_bundle(
             directory,
             &expected(config, PackageKind::Inference, &["weights".into()]),
             config,
             ctx,
         )?;
-        Ok(model)
+        Ok(bundle.model)
     }
 
     pub fn load_training(
@@ -214,7 +236,12 @@ impl DLinear {
         config: &Config,
         ctx: &RunContext,
     ) -> Result<TrainingPackage, Error> {
-        let (model, manifest, _manifest) = Self::load_bundle(
+        let Bundle {
+            model,
+            manifest,
+            _manifest,
+            weights,
+        } = Self::load_bundle(
             directory,
             &expected(
                 config,
@@ -224,7 +251,7 @@ impl DLinear {
             config,
             ctx,
         )?;
-        let best = tensors(
+        let (best, best_permit) = tensors(
             directory,
             &manifest.partitions[1].0.file.0,
             "best",
@@ -234,10 +261,24 @@ impl DLinear {
         let files = manifest
             .training_state
             .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
-        let velocity = tensors(directory, &files.optimizer.0, "optimizer", ctx, |bytes| {
-            candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)
-                .map(|map| map.into_iter().collect())
-        })?;
+        let (velocity, velocity_permit) =
+            tensors(directory, &files.optimizer.0, "optimizer", ctx, |bytes| {
+                let velocity: Named =
+                    candle_core::safetensors::load_buffer(bytes, &candle_core::Device::Cpu)?
+                        .into_iter()
+                        .collect();
+                if !velocity.is_empty()
+                    && !model
+                        .parameters()
+                        .same_shapes(super::NamedView::from(&velocity))
+                {
+                    candle_core::bail!("动量的参数名或形状与模型不符")
+                }
+                for value in velocity.values() {
+                    super::check_finite(value)?;
+                }
+                Ok(velocity)
+            })?;
         let sections = [
             ("scheduler", files.scheduler),
             ("scaler", files.scaler),
@@ -255,7 +296,7 @@ impl DLinear {
                 total.checked_add(usize::try_from(file.length).ok()?)
             })
             .ok_or_else(|| invalid("training_state", "训练状态大小溢出"))?;
-        let _state = ctx.reserve(state_bytes.saturating_mul(4 * size_of::<Value>()))?;
+        let state_permit = ctx.reserve(state_bytes.saturating_mul(4 * size_of::<Value>()))?;
         let mut state = json!({});
         for (name, Object(file)) in sections {
             state[name] = state::decode(&payload(directory, &file, ctx)?).map_err(|_| {
@@ -273,6 +314,7 @@ impl DLinear {
             best,
             velocity,
             state,
+            _reservation: [weights, best_permit, velocity_permit, state_permit],
         })
     }
 
@@ -281,7 +323,7 @@ impl DLinear {
         wanted: &Expected<'_>,
         config: &Config,
         ctx: &RunContext,
-    ) -> Result<(Self, Manifest, Option<MemoryPermit>), Error> {
+    ) -> Result<Bundle, Error> {
         ctx.check()?;
         let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx))?;
         #[cfg(test)]
@@ -298,13 +340,18 @@ impl DLinear {
                 "模型结构与配置不一致",
             ));
         }
-        let model = tensors(
+        let (model, weights) = tensors(
             directory,
             &manifest.partitions[0].0.file.0,
             "weights",
             ctx,
             |bytes| Self::decode(structure, bytes),
         )?;
-        Ok((model, manifest, permit))
+        Ok(Bundle {
+            model,
+            manifest,
+            _manifest: permit,
+            weights,
+        })
     }
 }

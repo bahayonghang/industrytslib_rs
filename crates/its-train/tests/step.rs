@@ -63,6 +63,53 @@ fn step_reserves_backprop_before_mutation_and_charges_the_result()
 }
 
 #[test]
+fn momentum_cannot_follow_different_names_or_shapes() -> Result<(), Box<dyn std::error::Error>> {
+    let run = RunContext::new(1 << 20, None);
+    let mut model = scalar_model(1)?;
+    let x = Tensor::new(&[[[2f32]]], &Device::Cpu)?;
+    let target = x.zeros_like()?;
+    let mut optimizer = Sgd::new(0.1, 0.8)?;
+    optimizer.step(&run, &mut model, &x, &target)?;
+    let mut expected = model.clone();
+    let mut control = optimizer.clone();
+    for (individual, length) in [(true, 1), (false, 2)] {
+        let mut config = model.config().clone();
+        config.individual = individual;
+        config.seq_len = length;
+        let mut weights = Named::new();
+        for branch in ["Linear_Trend", "Linear_Seasonal"] {
+            let prefix = if individual {
+                format!("{branch}.0")
+            } else {
+                branch.to_string()
+            };
+            weights.insert(
+                format!("{prefix}.weight"),
+                Tensor::from_vec(vec![1f32; length], (1, length), &Device::Cpu)?,
+            );
+            weights.insert(
+                format!("{prefix}.bias"),
+                Tensor::new(&[0f32], &Device::Cpu)?,
+            );
+        }
+        let mut other = DLinear::from_named(config, weights)?;
+        let before = other.encode()?;
+        let input = Tensor::from_vec(vec![1f32; length], (1, length, 1), &Device::Cpu)?;
+        let error = optimizer
+            .step(&run, &mut other, &input, &target)
+            .err()
+            .unwrap();
+        assert_eq!(error.field, "optimizer");
+        assert_eq!(other.encode()?, before);
+        assert_eq!(run.used_bytes(), 0);
+    }
+    optimizer.step(&run, &mut model, &x, &target)?;
+    control.step(&run, &mut expected, &x, &target)?;
+    assert_eq!(model.encode()?, expected.encode()?);
+    Ok(())
+}
+
+#[test]
 fn step_does_not_share_padding_with_a_mutable_input() -> Result<(), Box<dyn std::error::Error>> {
     let mut model = scalar_model(1)?;
     let run = RunContext::new(1 << 20, None);
@@ -80,6 +127,20 @@ fn batch_mean_gradient_updates_both_biases() -> Result<(), Box<dyn std::error::E
     let mut optimizer = Sgd::new(0.1, 0.)?;
     let x = Tensor::new(&[[[1f32]], [[2.]]], &Device::Cpu)?;
     let run = RunContext::new(1 << 20, None);
+    // 公开预测仍能对输入求导，遍历求导图却不能取得写入模型的变量。
+    let input = candle_core::Var::from_tensor(&x)?;
+    let output = model.forward(&input)?.prediction.sum_all()?;
+    let variables: Vec<_> = output
+        .sorted_nodes()
+        .into_iter()
+        .filter(|node| node.is_variable())
+        .map(Tensor::id)
+        .collect();
+    assert_eq!(variables, [input.id()]);
+    assert_eq!(
+        output.backward()?.get(&input).unwrap().to_vec3::<f32>()?,
+        [[[1.]], [[1.]]]
+    );
     let step = optimizer.step(&run, &mut model, &x, &x.zeros_like()?)?;
     assert_eq!(step.loss(), 2.5);
     assert_eq!(step.input_gradient().to_vec3()?, [[[1.]], [[2.]]]);
@@ -139,7 +200,11 @@ fn strided_training_preserves_input_gradient_and_named_updates()
         [[[2., 0.], [2., 0.], [-1., 0.]]]
     );
     assert_eq!(
-        model.parameters()["Linear_Trend.weight"].to_vec2::<f32>()?,
+        model
+            .parameters()
+            .get("Linear_Trend.weight")
+            .unwrap()
+            .to_vec2()?,
         [[-1.25, -3., -3.75]]
     );
     drop(step);
