@@ -124,8 +124,9 @@ def _record_key(record, ids):
             raise ValueError(f'无效摘要：{key}')
     if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only'):
         raise ValueError('参考记录不得代签算法通过')
-    if record['status'] in ('failed', 'blocked') and not record['reason']:
-        raise ValueError('缺少失败原因')
+    if record['status'] in ('failed', 'blocked'):
+        if not isinstance(record['reason'], str) or not record['reason'].strip():
+            raise ValueError('缺少失败原因')
     return tuple(record[k] for k in IDENTITY) + (tuple(sorted(record['features'])),)
 
 
@@ -167,13 +168,16 @@ def verify(path, ids, controlled=None):
         raise ValueError('证据格式、票号或记录数组不符')
     seen, packs = set(), {}
     pending = 0
+    public = path.parent.parent
+    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if index['issue'] == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
-        public = path.parent.parent
         ref = _case(record['reference'], record, public, controlled, packs)
+        if ref is not None and book is not None:
+            _check_outputs(book, record, ref['outputs'])
         if ref is not None and (not ref.get('inputs') or digest(ref['inputs']) != record['input_sha256']):
             raise ValueError(f'输入摘要不符：{key}')
         result = record['result']
@@ -208,6 +212,21 @@ def _fields(outputs):
                 yield from (f'selected.{mode}.{field}' for field in selection)
         else:
             yield key
+
+
+def _check_outputs(book, record, outputs):
+    name = record['id']
+    sample_unit = book['sample_units'][record['scenario']]
+    for field in _fields(outputs):
+        binding = book['bindings'][name].get(field)
+        if not binding:
+            raise ValueError(f'输出未绑定：{name}/{field}')
+        if binding['output'] == 'exact':
+            continue
+        unit = binding['unit'].replace('$sample', sample_unit)
+        scope = dict(record, unit=unit, output=binding['output'])
+        if not any(all(scope[k] == row[k] for k in SCOPE) for row in book['rules']):
+            raise ValueError(f'首批输出缺少规则：{name}/{field}')
 
 
 def verify_model(root, controlled):
@@ -257,21 +276,10 @@ def verify_freeze(root):
         raise ValueError('合成和受控分支未完整配对')
     targets = {'synthetic': 'references/synthetic.json', 'yangquan': 'controlled:yangquan.json'}
     for record in records:
-        scenario, name = record['scenario'], record['id']
-        if record['reference'] != targets[scenario] or record['result'] != record['reference']:
+        if record['reference'] != targets[record['scenario']] or record['result'] != record['reference']:
             raise ValueError('场景与参考来源不符')
         if record['rule_version'] != book['version']:
             raise ValueError('规则版本不匹配')
-        for field in _fields(items[name][record['branch']]['outputs']):
-            binding = book['bindings'][name].get(field)
-            if not binding:
-                raise ValueError(f'输出未绑定：{name}/{field}')
-            if binding['output'] == 'exact':
-                continue
-            unit = binding['unit'].replace('$sample', book['sample_units'][scenario])
-            scope = dict(record, unit=unit, output=binding['output'])
-            if tuple(scope[k] for k in sorted(SCOPE)) not in scopes:
-                raise ValueError(f'首批输出缺少规则：{name}/{field}')
 
 
 if __name__ == '__main__':

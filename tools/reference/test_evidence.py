@@ -52,8 +52,9 @@ class EvidenceTest(unittest.TestCase):
         record = dict(self.record, result=None, result_sha256=None, reason='缺受控运行环境')
         for status in ('blocked', 'failed'):
             self.assertEqual(self.check([dict(record, status=status)]), (1, 0))
-        with self.assertRaises(ValueError):
-            self.check([dict(record, status='blocked', reason=None)])
+        for reason in (None, '  ', True):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                self.check([dict(record, status='blocked', reason=reason)])
         with self.assertRaises(ValueError):
             self.check([record])
 

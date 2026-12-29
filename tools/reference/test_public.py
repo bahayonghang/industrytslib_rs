@@ -56,6 +56,35 @@ class ReleasedPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '场景'):
                 verify_freeze(root)
 
+    def test_controlled_output_cannot_inherit_missing_bindings_from_the_public_case(self):
+        from samples import CHANNEL, SOURCES
+        # 仅在临时副本中给合成数据附加受控场景元数据，模拟新增的私有输出。
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'package'
+            shutil.copytree(ROOT / 'evidence', root)
+            path = root / 'issues/3.json'
+            index = load(path)
+            pack = load(root / 'references/synthetic.json')
+            pack['source'] = dict(files=SOURCES, first_line=2, length=64, channel=CHANNEL,
+                                  unit='degC', quality_used=False)
+            outputs = pack['items']['MLTrainer:regressor:Ridge']['rank_deficient']['outputs']
+            del outputs['joblib_sha256']
+            outputs['unbound'] = 1.0
+            save(Path(directory) / 'yangquan.json', pack)
+            checksum = digest(pack)
+            for record in index['records']:
+                if record['scenario'] == 'yangquan':
+                    case = pack['items'][record['id']][record['branch']]
+                    record.update(reference_sha256=checksum, input_sha256=digest(case['inputs']),
+                                  result_sha256=digest(case['outputs']))
+            save(path, index)
+            manifest = load(root / 'freeze.json')
+            manifest['files']['issues/3.json'] = digest(index)
+            save(root / 'freeze.json', manifest)
+            verify_freeze(root)
+            with self.assertRaisesRegex(ValueError, '输出未绑定'):
+                verify(path, set(inventory()), Path(directory))
+
     def test_model_bytes_are_checked_without_unpickling(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
