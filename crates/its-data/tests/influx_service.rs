@@ -98,7 +98,26 @@ fn check_service(service: Deployment<'static>, protocol: Protocol, other: Protoc
     db.write(&req, &rows[..2], &ctx).unwrap();
     let mut other_segment = request(&signals);
     other_segment.segment = "other";
-    db.write(&other_segment, &rows[..1], &ctx).unwrap();
+    let first = rows[0].clone();
+    let mut conflict = first.clone();
+    conflict.values[0] = None;
+    assert_eq!(
+        db.write(&other_segment, &[first.clone(), conflict.clone()], &ctx)
+            .unwrap_err()
+            .code,
+        "revision_conflict"
+    );
+    db.write(&other_segment, &[first.clone(), first], &ctx)
+        .unwrap();
+    let single = db.history(protocol, 1).unwrap();
+    let previous = single.scan(&other_segment, &ctx).unwrap();
+    assert_eq!(previous.rows()[0].reading(0), Reading::Valid(10.));
+    // 第二批省略 value：同点覆盖会保留上批的旧值，必须能读出冲突。
+    db.write(&other_segment, &[conflict], &ctx).unwrap();
+    assert_eq!(
+        single.scan(&other_segment, &ctx).unwrap_err().code,
+        "revision_conflict"
+    );
     db.write(&request(&[Signal::new("value", "g")]), &rows[..1], &ctx)
         .unwrap();
     let outside =

@@ -2,7 +2,10 @@
 
 use its_core::RunContext;
 use its_data::influx::{Deployment, Influx, Protocol};
-use its_data::{Reading, Scan, Signal};
+use its_data::{Observation, Reading, Scan, Signal};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
 
 const START: i64 = 1_735_689_600_000;
 
@@ -64,6 +67,162 @@ fn request(projection: &[Signal]) -> Scan<'_> {
     }
 }
 
+fn observation(value: Option<f64>) -> Observation {
+    Observation {
+        sample_id: 1,
+        revision_id: 0,
+        sample_at: START,
+        available_at: START,
+        revised_at: None,
+        quality: true,
+        values: Box::new([value]),
+        source_row: 1,
+    }
+}
+
+#[test]
+fn writes_check_conflicts_and_page_size_before_transport() {
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    let deployment = Deployment::V2 {
+        org: "its",
+        bucket: "history",
+    };
+    // 同步客户端不能在异步任务内发请求。入参错误必须先于传输层返回。
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let _guard = runtime.enter();
+    let db = Influx::new("plant", "http://127.0.0.1", deployment, "test").unwrap();
+    let ctx = RunContext::new(1 << 20, None);
+    let rows = [observation(Some(10.)), observation(None)];
+    let mut delayed = rows[0].clone();
+    delayed.available_at += 1;
+    req.visible_at = START;
+    assert_eq!(
+        db.write(&req, &[rows[0].clone(), delayed], &ctx)
+            .unwrap_err()
+            .code,
+        "revision_conflict"
+    );
+    assert_eq!(
+        db.write(&req, &rows, &ctx).unwrap_err().code,
+        "revision_conflict"
+    );
+    req.page_bytes = 64;
+    assert_eq!(
+        db.write(&req, &rows[..1], &ctx).unwrap_err().field,
+        "page_bytes"
+    );
+    let large = "x".repeat(10_000);
+    req.entity = &large;
+    let limited = RunContext::new(512, None);
+    for batch in [&rows[..1], &rows[..]] {
+        assert_eq!(
+            db.write(&req, batch, &limited).unwrap_err().field,
+            "page_bytes"
+        );
+    }
+    assert_eq!(ctx.used_bytes(), 0);
+    ctx.cancel();
+    assert_eq!(db.write(&req, &rows, &ctx).unwrap_err().code, "cancelled");
+}
+
+#[test]
+fn raw_write_accounts_for_the_whole_allocation() {
+    let mut lp = String::with_capacity(4096);
+    lp.push_str("its_history value=1 1");
+    let ctx = RunContext::new(lp.len(), None);
+    let deployment = Deployment::V3 {
+        database: "history",
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let _guard = runtime.enter();
+    let db = Influx::new("plant", "http://127.0.0.1", deployment, "test").unwrap();
+    assert_eq!(db.write_lp(lp, &ctx).unwrap_err().code, "resource_exhausted");
+    let lp = String::from("its_history value=1 1");
+    let exact = RunContext::new(lp.capacity(), None);
+    assert_eq!(
+        db.write_lp(lp, &exact).unwrap_err().code,
+        "unsupported_capability"
+    );
+    assert_eq!(exact.used_bytes(), 0);
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+// 只捕获回环地址上的实际请求体，不模拟数据库的合并或冲突行为。
+fn capture(rows: &[Observation], ctx: &RunContext) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let deployment = Deployment::V3 {
+        database: "history",
+    };
+    let db = Influx::new("plant", &url, deployment, "test").unwrap();
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| db.write(&req, rows, ctx));
+        listener.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let socket = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            socket.into_std().unwrap()
+        });
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut length = None;
+        for header in reader.by_ref().lines() {
+            let header = header.unwrap();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        sender.join().unwrap().unwrap();
+        String::from_utf8(body).unwrap()
+    })
+}
+
+#[test]
+fn replays_send_one_point() {
+    let ctx = RunContext::new(8192, None);
+    let first = observation(Some(10.));
+    let replay = capture(&[first.clone(), first.clone()], &ctx);
+    assert_eq!(replay.lines().count(), 1);
+    let exact = RunContext::new(replay.len(), None);
+    let original = capture(&[first], &exact);
+    assert_eq!(replay, original);
+    assert_eq!(exact.used_bytes(), 0);
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn conflicting_payloads_cannot_overwrite_the_same_point() {
+    let ctx = RunContext::new(8192, None);
+    let original = capture(&[observation(Some(10.))], &ctx);
+    for value in [Some(11.), None] {
+        let other = capture(&[observation(value)], &ctx);
+        assert_ne!(other.split(' ').next(), original.split(' ').next());
+    }
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
 #[test]
 fn sql_jsonl_requires_every_record_even_if_cut_after_a_line() {
     let ctx = RunContext::new(1 << 20, None);
@@ -84,6 +243,31 @@ fn sql_jsonl_requires_every_record_even_if_cut_after_a_line() {
             "truncated"
         );
     }
+    let (first, last) = page.split_once('\n').unwrap();
+    assert_eq!(
+        decode(format!("{first}\n{first}\n").as_bytes())
+            .unwrap_err()
+            .code,
+        "truncated"
+    );
+    let mut early = request(&signals);
+    early.visible_at = START;
+    let freeze = |text: &str| Protocol::Sql.decode("plant", &early, 2, text.as_bytes(), &ctx);
+    let replay = format!("{page}{last}");
+    let frozen = freeze(&replay).unwrap();
+    assert_eq!(frozen.rows().len(), 1);
+    assert_eq!(frozen.rows()[0].reading(0), Reading::Valid(10.5));
+    assert_eq!(
+        freeze(&replay.replacen("null", "9", 1)).unwrap_err().code,
+        "revision_conflict"
+    );
+    assert_eq!(
+        Protocol::Sql
+            .decode("plant", &early, 1, page.as_bytes(), &ctx)
+            .unwrap_err()
+            .code,
+        "version_changed"
+    );
 }
 
 #[test]
@@ -101,7 +285,7 @@ fn flux_tables_keep_distinct_revisions_and_reject_partial_or_mistyped_data() {
     let last =
         ",,1,2025-01-01T00:00:00Z,kiln,run,value,kg,1,1,1735689720000,1735689720000,false,11,2\r\n";
     let page = format!("{header}{first}{first}\r\n{header}{last}");
-    let decode = |text: &str| Protocol::Flux.decode("plant", &req, 3, text.as_bytes(), &ctx);
+    let decode = |text: &str| Protocol::Flux.decode("plant", &req, 2, text.as_bytes(), &ctx);
     let result = decode(&page).unwrap();
     assert_eq!(result.rows().len(), 2);
     assert_eq!(

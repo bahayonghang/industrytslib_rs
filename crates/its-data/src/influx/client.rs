@@ -1,9 +1,10 @@
-use super::{Protocol, truncated};
-use crate::{Access, Capability, HistorySource, Observation, Scan, Snapshot, Source};
-use its_core::{Error, RunContext};
+use super::{Protocol, all_revisions, truncated};
+use crate::{Access, Capability, HistorySource, Observation, Scan, Snapshot, SnapshotBuilder, Source};
+use its_core::{Error, MemoryPermit, RunContext};
 use reqwest::{Client, RequestBuilder, Response, Url, header};
 use serde_json::json;
-use std::{fmt::Write, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{fmt, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,65 @@ fn validate(id: &str, req: &Scan<'_>) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+// 首遍仅计字节，超过页上限就停止，不为超长标签或浮点展开分配字符串。
+struct Remaining(usize);
+
+impl fmt::Write for Remaining {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_sub(text.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
+}
+
+// 摘要只覆盖快照判定同版异值的字段，源行号不属于载荷。可空字段单独编码存在位。
+fn payload(row: &Observation) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(row.available_at.to_le_bytes());
+    hash.update([
+        u8::from(row.quality),
+        u8::from(row.revised_at.is_some()),
+        u8::from(row.values[0].is_some()),
+    ]);
+    if let Some(time) = row.revised_at {
+        hash.update(time.to_le_bytes());
+    }
+    if let Some(value) = row.values[0] {
+        hash.update(value.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn line(
+    lp: &mut impl fmt::Write,
+    req: &Scan<'_>,
+    row: &Observation,
+    digest: &[u8; 32],
+) -> fmt::Result {
+    let signal = &req.projection[0];
+    write!(
+        lp,
+        "its_history,entity={},segment={},signal={},unit={},sample_id={},revision_id={},payload=",
+        req.entity, req.segment, signal.name, signal.unit, row.sample_id, row.revision_id,
+    )?;
+    for byte in digest {
+        write!(lp, "{byte:02x}")?;
+    }
+    write!(
+        lp,
+        " available_at={}i,source_row={}i,quality={}",
+        row.available_at,
+        row.source_row,
+        row.quality
+    )?;
+    if let Some(t) = row.revised_at {
+        write!(lp, ",revised_at={t}i")?;
+    }
+    if let Some(v) = row.values[0] {
+        write!(lp, ",value={v}")?;
+    }
+    writeln!(lp, " {}", row.sample_at)
 }
 
 impl Deployment<'_> {
@@ -274,17 +334,29 @@ impl<'a> Influx<'a> {
         Ok(bytes)
     }
 
-    /// 测点身份与修订号进入标签，避免同一时刻的新版本覆盖旧版本。
+    /// 身份、修订号和载荷摘要共同标识存储点，跨批同版异值留给查询端拒绝，不能互相覆盖。
     pub fn write(
         &self,
         req: &Scan<'_>,
         rows: &[Observation],
         ctx: &RunContext,
     ) -> Result<(), Error> {
+        ctx.check()?;
         validate(self.id, req)?;
-        let signal = &req.projection[0];
-        let _permit = ctx.reserve(req.page_bytes)?;
-        let mut lp = String::new();
+        let too_large = || Error::new("resource_exhausted", "page_bytes", self.id, "写入超页");
+        // 单行没有批内冲突，直接借用；多行才需要快照的身份核对和重投合并。
+        let mut batch = if rows.len() > 1 {
+            let signal = &req.projection[0];
+            let mut tags = Remaining(req.page_bytes);
+            for tag in [req.entity, req.segment, &signal.name, &signal.unit] {
+                fmt::Write::write_str(&mut tags, tag).map_err(|_| too_large())?;
+            }
+            let mut full = all_revisions(req);
+            full.version = None;
+            Some(SnapshotBuilder::new(self.id, &full, [0; 32], ctx)?)
+        } else {
+            None
+        };
         for row in rows {
             ctx.check()?;
             if row.values.len() != 1
@@ -300,42 +372,38 @@ impl<'a> Influx<'a> {
                     "写入行无效",
                 ));
             }
-            write!(
-                lp,
-                "its_history,entity={},segment={},signal={},unit={},sample_id={},revision_id={} \
-                 available_at={}i,source_row={}i,quality={}",
-                req.entity,
-                req.segment,
-                signal.name,
-                signal.unit,
-                row.sample_id,
-                row.revision_id,
-                row.available_at,
-                row.source_row,
-                row.quality
-            )
-            .unwrap();
-            if let Some(t) = row.revised_at {
-                write!(lp, ",revised_at={t}i").unwrap();
-            }
-            if let Some(v) = row.values[0] {
-                write!(lp, ",value={v}").unwrap();
-            }
-            writeln!(lp, " {}", row.sample_at).unwrap();
-            if lp.len() > req.page_bytes {
-                return Err(Error::new(
-                    "resource_exhausted",
-                    "page_bytes",
-                    self.id,
-                    "写入超页",
-                ));
+            if let Some(batch) = &mut batch {
+                batch.push(row.clone())?;
             }
         }
-        self.write_lp(lp, ctx)
+        let batch = batch.map(SnapshotBuilder::finish).transpose()?;
+        let rows = batch.as_ref().map_or(rows, Snapshot::rows);
+        let mut remaining = Remaining(req.page_bytes);
+        for row in rows {
+            ctx.check()?;
+            line(&mut remaining, req, row, &[0; 32]).map_err(|_| too_large())?;
+        }
+        let size = req.page_bytes - remaining.0;
+        let permit = ctx.reserve(size)?;
+        let mut lp = String::new();
+        lp.try_reserve_exact(size).map_err(|_| {
+            Error::new("resource_exhausted", "memory_bytes", self.id, "写入内存不足")
+        })?;
+        for row in rows {
+            ctx.check()?;
+            line(&mut lp, req, row, &payload(row)).unwrap();
+        }
+        drop(batch);
+        self.send_lp(lp, permit, ctx)
     }
 
     /// 原始 LP 接口只提交一次。部分成功或结果未知时，由调用方核对已入库的点。
     pub fn write_lp(&self, lp: String, ctx: &RunContext) -> Result<(), Error> {
+        let permit = ctx.reserve(lp.capacity())?;
+        self.send_lp(lp, permit, ctx)
+    }
+
+    fn send_lp(&self, lp: String, _permit: MemoryPermit, ctx: &RunContext) -> Result<(), Error> {
         ctx.check()?;
         if lp.is_empty() {
             return Err(Error::new(

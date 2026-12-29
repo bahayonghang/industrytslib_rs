@@ -1,4 +1,4 @@
-//! InfluxDB 的历史导出以指定区间的物理行数校验完整性，先核对再按可见时刻冻结。
+//! InfluxDB 历史导出先按区间内的不同修订核对清单，再按可见时刻冻结。
 use super::{Observation, Scan, Snapshot, SnapshotBuilder};
 use chrono::{DateTime, NaiveDateTime};
 use its_core::{Error, Object, RunContext};
@@ -44,10 +44,18 @@ fn truncated(id: &str) -> Error {
     Error::new("truncated", "history", id, "历史响应未完整交付")
 }
 
+// 批内校验不能按历史读取的可见截止丢掉尚不可见的修订。
+fn all_revisions<'a>(req: &Scan<'a>) -> Scan<'a> {
+    Scan {
+        samples: req.samples.clone(),
+        visible_at: i64::MAX,
+        ..*req
+    }
+}
+
 struct Export<'a> {
     id: &'a str,
     req: &'a Scan<'a>,
-    rows: usize,
     builder: SnapshotBuilder<'a>,
 }
 
@@ -85,9 +93,7 @@ impl Export<'_> {
             quality: point.quality,
             values: Box::new([point.value]),
             source_row: point.source_row,
-        })?;
-        self.rows += 1;
-        Ok(())
+        })
     }
 
     fn flux(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -216,7 +222,7 @@ impl Protocol {
         )
     }
 
-    /// `expected_rows` 是导出清单中区间内、过滤不可见修订前的记录数，而非从响应推算。
+    /// `expected_rows` 是独立清单中区间内的不同修订数，含尚不可见的修订。
     pub fn decode(
         self,
         id: &str,
@@ -243,20 +249,22 @@ impl Protocol {
             ));
         }
         let version = Sha256::digest(bytes).into();
+        // 由快照的统一身份规则先检查冲突、合并重投，不能用物理行数抵消缺失。
+        let full = all_revisions(req);
         let mut export = Export {
             id,
             req,
-            rows: 0,
-            builder: SnapshotBuilder::new(id, req, version, ctx)?,
+            builder: SnapshotBuilder::new(id, &full, version, ctx)?,
         };
         match self {
             Self::Flux => export.flux(bytes)?,
             Self::Sql => export.sql(bytes)?,
         }
-        if export.rows < expected_rows {
+        let history = export.builder.finish()?;
+        if history.rows().len() < expected_rows {
             return Err(truncated(id));
         }
-        if export.rows > expected_rows {
+        if history.rows().len() > expected_rows {
             return Err(Error::new(
                 "version_changed",
                 "rows",
@@ -264,6 +272,16 @@ impl Protocol {
                 "区间记录数超过导出清单",
             ));
         }
-        export.builder.finish()
+        if req.visible_at == full.visible_at {
+            return Ok(history);
+        }
+        let mut visible = SnapshotBuilder::new(id, req, version, ctx)?;
+        for row in history.rows() {
+            ctx.check()?;
+            if row.known_at() <= req.visible_at {
+                visible.push(row.clone())?;
+            }
+        }
+        visible.finish()
     }
 }
