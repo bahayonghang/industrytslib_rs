@@ -135,6 +135,40 @@ fn survivor_history_charges_the_whole_population_for_each_small_batch() -> Resul
 }
 
 #[test]
+fn history_capacity_stays_charged_after_moving_rows_out_of_the_report() -> Result<()> {
+    let context = ctx();
+    let mut report = Grid.solve(&mut Square(spec()), Config::new(6, 7), context.clone())?;
+    let survivors = report.snapshots.pop().unwrap().survivors;
+    let mut events = std::mem::take(&mut report.events);
+    drop(report);
+    events.clear();
+    assert_eq!(survivors.len(), 3);
+    let event_bytes = events.capacity() * size_of::<Event>();
+    let id_bytes = survivors.len() * size_of::<EventId>();
+    assert!(context.used_bytes() >= event_bytes + id_bytes);
+    drop(events);
+    assert!(context.used_bytes() >= id_bytes);
+    drop(survivors);
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn issued_fixed_width_evaluation_already_has_space_for_its_snapshot() -> Result<()> {
+    let context = ctx();
+    let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let elsewhere = context.reserve((1 << 20) - context.used_bytes())?;
+    assert!(session.tell(vec![score(&batch[0])])?);
+    assert_eq!(session.report().snapshots[0].survivors[0], batch[0].id);
+    drop(elsewhere);
+    drop(batch);
+    drop(session);
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn fixed_population_cannot_hide_a_second_large_dictionary() -> Result<()> {
     let mut problem = spec();
     problem.variables[0].domain = Domain::Choice(vec!["x".repeat(40 * 1024)]);

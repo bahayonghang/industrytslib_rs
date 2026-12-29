@@ -1,15 +1,15 @@
 use crate::{
-    ArchiveDedup, AskTell, Candidate, Event, Individual, Individuals, Order, Outcome, ProblemSpec,
-    Random, Ranked, Report, Result, Snapshot, Solver, error,
+    ArchiveDedup, AskTell, Candidate, Event, Individual, Order, Outcome, ProblemSpec, Random,
+    Ranked, Report, Result, SharedRows, Snapshot, Solver, error,
 };
 use its_core::MemoryPermit;
 use std::collections::HashSet;
 
 pub(crate) struct Update {
-    population: Individuals,
-    archive: Individuals,
-    full_archive: Option<Individuals>,
-    infeasible: Individuals,
+    population: SharedRows<Individual>,
+    archive: SharedRows<Individual>,
+    full_archive: Option<SharedRows<Individual>>,
+    infeasible: SharedRows<Individual>,
     snapshot: Snapshot,
 }
 
@@ -30,7 +30,11 @@ fn rank(spec: &ProblemSpec, pool: &mut [Individual]) -> Result<Vec<Ranked>> {
 }
 
 impl Update {
-    pub(crate) fn reserve<S: Solver>(session: &AskTell<S>, count: usize) -> Result<MemoryPermit> {
+    pub(crate) fn reserve<S: Solver>(
+        session: &AskTell<S>,
+        count: usize,
+        limit: usize,
+    ) -> Result<MemoryPermit> {
         let report = session.report();
         let rows = count + report.population.len() + session.archive_front().len();
         // 联合池、幸存者、完整前沿和代表集可能同时存在。无种群时诊断集仍跨批累积。
@@ -41,9 +45,12 @@ impl Update {
             .infeasible
             .len()
             .saturating_mul(size_of::<Individual>() + size_of::<&Individual>());
+        let survivors = limit.min(count + report.population.len());
+        let snapshot =
+            size_of::<crate::History<crate::EventId>>() + survivors * size_of::<crate::EventId>();
         session
             .context()
-            .reserve(search.saturating_add(diagnostics))
+            .reserve(search.saturating_add(diagnostics).saturating_add(snapshot))
     }
 
     pub(crate) fn prepare<'a, S: Solver>(
@@ -124,7 +131,7 @@ impl Update {
                 a.cv.total_cmp(&b.cv).then_with(|| key(a).cmp(&key(b)))
             });
             rows.truncate(config.infeasible_capacity);
-            Individuals::retain(rows.into_iter().cloned().collect(), workspace)?
+            SharedRows::retain(rows.into_iter().cloned().collect(), workspace)?
         };
         let old = session.archive_front();
         let mut candidates = Vec::with_capacity(old.len() + (added.len() - invalid));
@@ -172,26 +179,25 @@ impl Update {
                 (candidates, None)
             };
         // 稳态算法每次可能只评价一行，却要保存完整种群的事件身份。
-        let snapshot_permit = session
-            .context()
-            .reserve(size_of::<Snapshot>() + population.len() * size_of::<crate::EventId>())?;
         let snapshot = Snapshot {
-            survivors: population.iter().map(|p| p.candidate.id).collect(),
+            survivors: SharedRows::retain(
+                population.iter().map(|p| p.candidate.id).collect(),
+                workspace,
+            )?,
             archive_before: before,
             archive_after: archive.len(),
-            _permit: Some(snapshot_permit),
         };
         Ok(Self {
-            population: Individuals::retain(population, workspace)?,
-            archive: Individuals::retain(archive, workspace)?,
+            population: SharedRows::retain(population, workspace)?,
+            archive: SharedRows::retain(archive, workspace)?,
             full_archive: full_archive
-                .map(|v| Individuals::retain(v, workspace))
+                .map(|v| SharedRows::retain(v, workspace))
                 .transpose()?,
             infeasible,
             snapshot,
         })
     }
-    pub(crate) fn publish(self, report: &mut Report) -> Option<Individuals> {
+    pub(crate) fn publish(self, report: &mut Report) -> Option<SharedRows<Individual>> {
         let same = report
             .archive
             .iter()

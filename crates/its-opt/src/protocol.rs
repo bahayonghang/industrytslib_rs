@@ -356,57 +356,130 @@ pub enum Stop {
     NoValidRows,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub survivors: Vec<EventId>,
+    pub survivors: SharedRows<EventId>,
     pub archive_before: usize,
     pub archive_after: usize,
-    pub(crate) _permit: Option<MemoryPermit>,
 }
-impl Clone for Snapshot {
-    fn clone(&self) -> Self {
+
+/// 报告的可增长历史。移出、清空或逐行取走后，原缓冲区仍按容量持有配额。
+#[derive(Debug)]
+pub struct History<T> {
+    rows: Vec<T>,
+    permit: Option<MemoryPermit>,
+}
+
+impl<T> Default for History<T> {
+    fn default() -> Self {
         Self {
-            survivors: self.survivors.clone(),
-            archive_before: self.archive_before,
-            archive_after: self.archive_after,
-            _permit: None,
+            rows: Vec::new(),
+            permit: None,
         }
     }
 }
 
-/// 只读个体集合。独立保留或复制报告时，底层行缓冲和许可一起共享。
-#[derive(Debug, Clone, Default)]
-pub struct Individuals(Option<Arc<RetainedRows>>);
-
-#[derive(Debug)]
-struct RetainedRows {
-    rows: Vec<Individual>,
-    _permit: MemoryPermit,
+impl<T: Clone> Clone for History<T> {
+    fn clone(&self) -> Self {
+        // 行表深复制归调用方。行内共享的结果及许可仍由各自的引用持有。
+        Self {
+            rows: self.rows.clone(),
+            permit: None,
+        }
+    }
 }
 
-impl Individuals {
-    pub(crate) fn retain(rows: Vec<Individual>, workspace: &mut MemoryPermit) -> Result<Self> {
+impl<T> History<T> {
+    pub fn capacity(&self) -> usize {
+        self.rows.capacity()
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        self.rows.pop()
+    }
+
+    fn growth(&self, count: usize, ctx: &RunContext) -> Result<Option<(usize, MemoryPermit)>> {
+        let needed = self.rows.len().saturating_add(count);
+        if needed <= self.capacity() {
+            return Ok(None);
+        }
+        // 扩容时新旧两块可能同时存在，成功后才能释放旧许可。
+        let capacity = needed.max(self.capacity().saturating_mul(2));
+        Ok(Some((
+            capacity,
+            ctx.reserve(capacity.saturating_mul(size_of::<T>()))?,
+        )))
+    }
+
+    fn grow(&mut self, growth: Option<(usize, MemoryPermit)>) {
+        if let Some((capacity, permit)) = growth {
+            self.rows.reserve_exact(capacity - self.rows.len());
+            self.permit = Some(permit);
+        }
+    }
+
+    pub(crate) fn push(&mut self, row: T) {
+        assert!(self.rows.len() < self.capacity());
+        self.rows.push(row);
+    }
+
+    pub(crate) fn rows_mut(&mut self) -> &mut [T] {
+        &mut self.rows
+    }
+}
+
+impl<T> std::ops::Deref for History<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.rows
+    }
+}
+
+impl<'a, T> IntoIterator for &'a History<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// 只读集合。复制视图时，底层行缓冲和许可一起共享。
+#[derive(Debug, Clone)]
+pub struct SharedRows<T>(Option<Arc<History<T>>>);
+
+impl<T> Default for SharedRows<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> SharedRows<T> {
+    pub(crate) fn retain(rows: Vec<T>, workspace: &mut MemoryPermit) -> Result<Self> {
         if rows.is_empty() {
             return Ok(Self::default());
         }
-        let bytes = size_of::<RetainedRows>() + rows.capacity() * size_of::<Individual>();
-        Ok(Self(Some(Arc::new(RetainedRows {
+        let bytes = size_of::<History<T>>() + rows.capacity() * size_of::<T>();
+        Ok(Self(Some(Arc::new(History {
             rows,
-            _permit: workspace.split_off(bytes)?,
+            permit: Some(workspace.split_off(bytes)?),
         }))))
     }
 }
 
-impl std::ops::Deref for Individuals {
-    type Target = [Individual];
-    fn deref(&self) -> &[Individual] {
+impl<T> std::ops::Deref for SharedRows<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
         self.0.as_ref().map_or(&[], |buffer| &buffer.rows)
     }
 }
 
-impl<'a> IntoIterator for &'a Individuals {
-    type Item = &'a Individual;
-    type IntoIter = std::slice::Iter<'a, Individual>;
+impl<'a, T> IntoIterator for &'a SharedRows<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
@@ -417,11 +490,11 @@ pub struct Report {
     pub budget: usize,
     pub stop: Option<Stop>,
     pub stats: Stats,
-    pub events: Vec<Event>,
-    pub snapshots: Vec<Snapshot>,
-    pub population: Individuals,
-    pub archive: Individuals,
-    pub infeasible: Individuals,
+    pub events: History<Event>,
+    pub snapshots: History<Snapshot>,
+    pub population: SharedRows<Individual>,
+    pub archive: SharedRows<Individual>,
+    pub infeasible: SharedRows<Individual>,
     pub stagnant_generations: usize,
 }
 impl Report {
@@ -430,13 +503,20 @@ impl Report {
             budget,
             stop: None,
             stats: Stats::default(),
-            events: vec![],
-            snapshots: vec![],
-            population: Individuals::default(),
-            archive: Individuals::default(),
-            infeasible: Individuals::default(),
+            events: History::default(),
+            snapshots: History::default(),
+            population: SharedRows::default(),
+            archive: SharedRows::default(),
+            infeasible: SharedRows::default(),
             stagnant_generations: 0,
         }
+    }
+    pub(crate) fn reserve_batch(&mut self, count: usize, ctx: &RunContext) -> Result<()> {
+        let events = self.events.growth(count, ctx)?;
+        let snapshots = self.snapshots.growth(1, ctx)?;
+        self.events.grow(events);
+        self.snapshots.grow(snapshots);
+        Ok(())
     }
     pub fn remaining(&self) -> usize {
         self.budget - self.stats.issued

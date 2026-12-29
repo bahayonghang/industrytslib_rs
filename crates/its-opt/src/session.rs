@@ -73,7 +73,7 @@ pub struct AskTell<S> {
     rng: Random,
     report: Report,
     // 只有发生截断才另存完整前沿；代表集不能作为下一批的支配基准。
-    full_archive: Option<Individuals>,
+    full_archive: Option<SharedRows<Individual>>,
     pending: Option<Pending<S>>,
     late: Option<LateBatch>,
     unique: HashSet<ContentId>,
@@ -321,8 +321,7 @@ impl<S: Solver> AskTell<S> {
             // 在提议前为批量数值与事件表预留空间，缓存只存事件索引，不复制目标矩阵。
             let spec = self.spec();
             let width = spec.objectives.len() + spec.g.len() + spec.h.len();
-            let bytes = size_of::<Event>()
-                + size_of::<Evaluation>()
+            let bytes = size_of::<Evaluation>()
                 + size_of::<Values>()
                 + 2 * size_of::<Gene>() * spec.variables.len()
                 + width * size_of::<f64>()
@@ -334,7 +333,7 @@ impl<S: Solver> AskTell<S> {
                         .ok_or_else(|| error("resource_exhausted", "batch", "批次字节数溢出"))?,
                 )?,
             );
-            let workspace = Update::reserve(self, count)?;
+            let workspace = Update::reserve(self, count, population)?;
             let marks = ShardMarks::new(count, &self.context)?;
             let proposals = solver.propose(
                 Search {
@@ -357,6 +356,7 @@ impl<S: Solver> AskTell<S> {
                 }
             }
             self.check()?;
+            self.report.reserve_batch(count, &self.context)?;
             let start = self.report.events.len();
             let mut requested = Vec::new();
             let mut first = HashMap::new();
@@ -570,8 +570,9 @@ impl<S: Solver> AskTell<S> {
                     .insert(self.report.events[i].candidate.content.clone(), i);
                 self.fifo.push_back(i);
             }
-            self.report.events[i].evaluation = p.results[i - p.start].take();
-            self.report.events[i].committed = true;
+            let event = &mut self.report.events.rows_mut()[i];
+            event.evaluation = p.results[i - p.start].take();
+            event.committed = true;
         }
         self.solver = p.solver;
         self.rng = p.rng;
