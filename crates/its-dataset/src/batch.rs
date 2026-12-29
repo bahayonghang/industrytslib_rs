@@ -50,17 +50,12 @@ pub(super) struct HistoryGrid<'a> {
 }
 
 impl HistoryGrid<'_> {
-    pub fn write_column(
-        &self,
-        input: &Input<'_>,
-        transforms: &[Transform],
-        scale: Scaling,
-        out: &mut [Cell],
-    ) -> Result<(), Error> {
+    // 校验与取值必须从同一格开始，窗口之外只消耗当前特征所需的预热区。
+    pub(super) fn start(&self, input: &Input<'_>) -> Result<i64, Error> {
         let available = ((self.first - self.floor) / self.step) as usize;
-        let mut grid = self.first - input.warmup.min(available) as i64 * self.step;
+        let start = self.first - input.warmup.min(available) as i64 * self.step;
         let source = input.binding.source;
-        if grid < source.samples().start {
+        if start < source.samples().start {
             return Err(Error::new(
                 "history_expired",
                 "samples",
@@ -68,6 +63,17 @@ impl HistoryGrid<'_> {
                 "历史或变换预热早于保留范围，须从可验证历史重建",
             ));
         }
+        Ok(start)
+    }
+
+    pub fn write_column(
+        &self,
+        input: &Input<'_>,
+        transforms: &[Transform],
+        scale: Scaling,
+        out: &mut [Cell],
+    ) -> Result<(), Error> {
+        let mut grid = self.start(input)?;
         let mut states = allocated(transforms.len())?;
         for transform in transforms {
             states.push(ColumnState::new(transform.clone())?);

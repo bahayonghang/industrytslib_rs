@@ -51,7 +51,7 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
     let at_minute = DecisionPlan {
         start_ms: START,
         step_ms: MIN,
-        history: 2,
+        history: 3,
         features: &[Feature {
             column: Column::new("lab", "value"),
             transforms: vec![],
@@ -117,6 +117,58 @@ fn two_partition_replay_matches_each_confirmed_decision_across_disconnect() {
         max_requests: 2,
         max_bytes: 512,
     };
+    // 同一锚点需要第 2、3 分钟。早于窗口的偏网格观测淘汰前后均不应影响它；
+    // 但两格均值的预热区会覆盖这条记录，不能静默忽略。
+    let short = DecisionPlan {
+        history: 2,
+        ..at_minute
+    };
+    let with_warmup = DecisionPlan {
+        features: &[make("lab", vec![Transform::Simple { window: 2 }])],
+        ..short
+    };
+    let rolling_path = dir.join("rolling");
+    let mut rolling = feed
+        .subscribe(
+            Subscribe {
+                lateness_ms: 0,
+                ..config("lab")
+            },
+            &rolling_path,
+            &run,
+        )
+        .unwrap();
+    rolling
+        .stage(1, START + 2 * MIN, &[row(3), row(4)])
+        .unwrap();
+    rolling.commit().unwrap();
+    let now = START + 3 * MIN;
+    rolling.stage(2, now, &[row(6)]).unwrap();
+    rolling.commit().unwrap();
+    let full = offline("lab", &[3, 4, 6]);
+    let expected = short.replay(&[&full], now, &run).unwrap();
+    assert_eq!(
+        with_warmup
+            .freeze(&mut [&mut rolling], now, &run)
+            .unwrap_err()
+            .field,
+        "step_ms"
+    );
+    let retained = short.freeze(&mut [&mut rolling], now, &run).unwrap();
+    assert_eq!(retained.history(), expected.history());
+    rolling.stage(3, now + MIN, &[]).unwrap();
+    rolling.commit().unwrap();
+    let evicted = short.freeze(&mut [&mut rolling], now, &run).unwrap();
+    assert_eq!(evicted.history(), retained.history());
+    assert_eq!(
+        with_warmup
+            .freeze(&mut [&mut rolling], now, &run)
+            .unwrap_err()
+            .code,
+        "history_expired"
+    );
+    drop(rolling);
+
     let mut p = feed
         .subscribe(config("process"), &process_path, &run)
         .unwrap();

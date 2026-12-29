@@ -153,17 +153,6 @@ impl DecisionPlan<'_> {
                     "读取范围未覆盖决策时刻",
                 ));
             }
-            for row in source.rows() {
-                if row.sample_at > anchor {
-                    break;
-                }
-                if row.known_at() <= anchor
-                    && row.sample_at >= self.start_ms
-                    && (row.sample_at - self.start_ms) % step != 0
-                {
-                    return Err(invalid("step_ms", "采样时刻不在指定网格上"));
-                }
-            }
             bytes = bytes.saturating_add(source.source().len());
         }
         let cells = self.history.saturating_mul(width);
@@ -189,6 +178,18 @@ impl DecisionPlan<'_> {
         };
         for (k, feature) in self.features.iter().enumerate() {
             let input = Input::new(sources, feature, rows)?;
+            let start = grid.start(&input)?;
+            let observations = input.binding.source.rows();
+            let first = observations.partition_point(|row| row.sample_at < start);
+            for row in &observations[first..] {
+                if row.sample_at > anchor {
+                    break;
+                }
+                ctx.check()?;
+                if row.known_at() <= anchor && (row.sample_at - start) % step != 0 {
+                    return Err(invalid("step_ms", "采样时刻不在指定网格上"));
+                }
+            }
             let _states = ctx.reserve(input.state_bytes)?;
             let scale = self
                 .stats
