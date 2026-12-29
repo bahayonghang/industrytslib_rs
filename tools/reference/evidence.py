@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +17,19 @@ FIELDS = set(IDENTITY) | {'features', 'related_ids', 'applicability', 'reference
                           'input_sha256', 'result_sha256', 'approval', 'command', 'status', 'reason',
                           'error', 'performance', 'result', 'comparison_at'}
 SCOPE = {'id', 'task', 'output', 'precision', 'device', 'unit'}
+
+
+def resolve_output(output, controlled):
+    public = output.resolve()
+    if controlled is None:
+        return public, None
+    private = controlled.resolve()
+    # 工作树内的 target 可能被构建器重定向到库外缓存；两个方向的链接都不能绕过隔离。
+    for path in (Path(os.path.abspath(controlled)), private):
+        if (any((p / '.git').exists() for p in (path, *path.parents))
+                or public.is_relative_to(path) or path.is_relative_to(public)):
+            raise ValueError('受控结果必须与 Git 工作树和公开目录隔离')
+    return public, private
 
 
 def _unique(pairs):
@@ -48,18 +62,44 @@ def save(path, value):
     path.write_text(encode(value) + '\n', encoding='utf-8', newline='\n')
 
 
-def _matches(ref, actual, rule):
-    if isinstance(ref, dict):
-        return (isinstance(actual, dict) and ref.keys() == actual.keys()
-                and all(_matches(value, actual[key], rule) for key, value in ref.items()))
-    if isinstance(ref, list):
-        return (isinstance(actual, list) and len(ref) == len(actual)
-                and all(_matches(x, y, rule) for x, y in zip(ref, actual)))
-    if type(ref) is float:
-        return (type(actual) is float and math.isfinite(ref) and math.isfinite(actual)
-                and abs(ref - actual) <= rule['atol'] + rule['rtol'] * abs(ref))
-    # 时间、掩码、离散判定和位置编号不走浮点容差。
-    return type(ref) is type(actual) and ref == actual
+def missing_field(reference, actual, path, order):
+    if reference.keys() == actual.keys():
+        return None
+    paths = (f'{path}.{key}' if path else key or 'outputs' for key in reference.keys() ^ actual.keys())
+    return min(paths, key=(lambda p: (order(p), p)) if order else None)
+
+
+def difference(reference, actual, path, rule, peak, order=None):
+    """精确项不接受类型转换；数值项保留首个偏离坐标和本字段的最大绝对误差。"""
+    if type(reference) is not type(actual):
+        return path
+    missing = None
+    if isinstance(reference, dict):
+        missing = missing_field(reference, actual, path, order)
+        pairs = ((v, actual[k], f'{path}.{k}') for k, v in reference.items() if k in actual)
+    elif isinstance(reference, list):
+        if len(reference) != len(actual):
+            missing = f'{path}[{min(len(reference), len(actual))}]'
+        pairs = ((x, y, f'{path}[{i}]') for i, (x, y) in enumerate(zip(reference, actual)))
+    elif type(reference) is float:
+        if not math.isfinite(reference) or not math.isfinite(actual):
+            return path
+        if rule is None:
+            return None if reference == actual else path
+        delta = abs(reference - actual)
+        field = path.partition('[')[0]
+        peak[field] = max(peak.get(field, 0.0), delta)
+        return None if delta <= rule['atol'] + rule['rtol'] * abs(reference) else path
+    else:
+        return None if reference == actual else path
+    first = None
+    for left, right, child in pairs:
+        issue = difference(left, right, child, rule, peak, order)
+        if issue and (not first or order and order(issue) < order(first)):
+            first = issue
+    if missing and (not first or order and order(missing) < order(first)):
+        return missing
+    return first
 
 
 def _instant(value):
@@ -73,28 +113,38 @@ def _instant(value):
 
 
 def _approved_at(book):
+    from rules import APPROVAL, VERSION
     approval = book.get('approval')
-    if (not isinstance(approval, dict)
-            or not isinstance(approval.get('reviewer'), str) or not approval['reviewer'].strip()
-            or approval.get('sha256') != digest({k: v for k, v in book.items() if k != 'approval'})):
+    if (book.get('version') != VERSION or approval != APPROVAL
+            or APPROVAL['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
         return None
     frozen, approved = map(_instant, (book.get('frozen_at'), approval.get('date')))
     return approved if frozen and approved and frozen <= approved <= datetime.now(UTC) else None
 
 
-def compare(book, scope, reference, actual, *, generated_at=None):
-    """按带时区的时刻核对冻结、预批、对照生成顺序。"""
-    approved, measured = _approved_at(book), _instant(generated_at)
-    if set(scope) != SCOPE or not (approved and measured and approved < measured <= datetime.now(UTC)):
-        return 'difference_only'
+def numerical_rule(book, scope):
+    if set(scope) != SCOPE:
+        return None
     rules = [r for r in book['rules'] if all(r[k] == v for k, v in scope.items())]
     if len(rules) != 1:
-        return 'difference_only'
+        return None
     rule = rules[0]
     for field in ('atol', 'rtol', 'near_zero', 'resolution'):
         if type(rule[field]) not in (int, float) or not math.isfinite(rule[field]) or rule[field] < 0:
             raise ValueError(f'非法容差：{field}')
-    return 'passed' if _matches(reference, actual, rule) else 'failed'
+    return rule
+
+
+def preapproved(book, generated_at):
+    approved, measured = _approved_at(book), _instant(generated_at)
+    return bool(approved and measured and approved < measured <= datetime.now(UTC))
+
+
+def compare(book, scope, reference, actual, *, generated_at=None):
+    """按带时区的时刻核对冻结、预批、对照生成顺序。"""
+    if not preapproved(book, generated_at) or (rule := numerical_rule(book, scope)) is None:
+        return 'difference_only'
+    return 'failed' if difference(reference, actual, 'output', rule, {}) else 'passed'
 
 
 def _record_key(record, ids):
@@ -127,7 +177,7 @@ def _record_key(record, ids):
             continue
         if not isinstance(record[key], str) or not re.fullmatch('[0-9a-f]{64}', record[key]):
             raise ValueError(f'无效摘要：{key}')
-    if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only'):
+    if record['status'] not in ('reference', 'build_verified', 'blocked', 'failed', 'difference_only', 'passed'):
         raise ValueError('参考记录不得代签算法通过')
     if record['status'] in ('failed', 'blocked'):
         if not isinstance(record['reason'], str) or not record['reason'].strip():
@@ -164,7 +214,7 @@ def _case(link, record, public, controlled, packs):
     return case
 
 
-def verify(path, ids, controlled=None):
+def verify(path, ids, controlled=None, *, frozen=None):
     index = load(path)
     if (set(index) != {'schema_version', 'issue', 'records'} or type(index['schema_version']) is not int
             or index['schema_version'] != 1
@@ -173,15 +223,25 @@ def verify(path, ids, controlled=None):
         raise ValueError('证据格式、票号或记录数组不符')
     seen, packs = set(), {}
     pending = 0
-    public = path.parent.parent
-    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if index['issue'] == 3 else None
+    results = path.parent.parent
+    public = frozen if frozen is not None else results
+    from native import TICKETS, validate_index, validate_measurement
+    number = index['issue']
+    native = number in TICKETS
+    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or number == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
+        if record['status'] == 'passed' and not native:
+            raise ValueError('参考记录不得代签算法通过')
+    if native:
+        validate_index(public, number, index['records'], book)
+    for record in index['records']:
+        key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
-        if ref is not None and book is not None:
+        if ref is not None and number == 3:
             _check_outputs(book, record, ref['outputs'])
         if ref is not None and (not ref.get('inputs') or digest(ref['inputs']) != record['input_sha256']):
             raise ValueError(f'输入摘要不符：{key}')
@@ -189,13 +249,15 @@ def verify(path, ids, controlled=None):
         if result is None:
             pending += ref is None
             continue
-        measured = ref if result == record['reference'] else _case(result, record, public, controlled, packs)
+        measured = ref if result == record['reference'] else _case(result, record, results, controlled, packs)
         if measured is not None:
             if measured is not ref and any(measured.get(field) != record[field]
                                            for field in ('client', 'batch', 'input_sha256', 'comparison_at')):
                 raise ValueError(f'产物与调用端、批次或输入不符：{key}')
             if digest(measured['outputs']) != record['result_sha256']:
                 raise ValueError(f'实际结果摘要不符：{key}')
+            if native and ref is not None:
+                validate_measurement(book, record, ref, measured)
         pending += ref is None or measured is None
     return len(seen) - pending, pending
 
@@ -289,6 +351,15 @@ def verify_freeze(root):
             raise ValueError('规则版本不匹配')
 
 
+def issue_paths(root):
+    from native import TICKETS
+    paths = sorted((root / 'issues').glob('*.json'))
+    missing = {2, 3, *TICKETS} - {int(p.stem) for p in paths}
+    if missing:
+        raise ValueError(f'缺少分票记录：{sorted(missing)}')
+    return paths
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--controlled', type=Path, help='受控参考包所在目录，不提供时单列待复核数')
@@ -305,9 +376,8 @@ if __name__ == '__main__':
         print('合成 Ridge joblib 字节摘要一致')
     else:
         print('合成 Ridge joblib 待受控复核')
-    paths = sorted((args.root / 'issues').glob('*.json'))
-    if not paths:
-        parser.error('未找到分票记录')
-    for path in paths:
+    for path in issue_paths(args.root):
         verified, pending = verify(path, ids, args.controlled)
         print(f'#{path.stem} 摘要核对 {verified}，受控待复核 {pending}')
+        if any(row['status'] in ('blocked', 'failed') for row in load(path)['records']):
+            parser.error(f'#{path.stem} 仍有失败或受阻项')

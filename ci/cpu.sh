@@ -6,8 +6,12 @@ out=$(mktemp -d target/cpu/run.XXXXXXXX)
 
 # 只查发行依赖和动态库名，不把源码目录、开发依赖或配置中的算法名当成依赖。
 check_dependencies() {
-    awk '
+    awk -v opt="${2:-0}" '
         { sub(/^[0-9]+[[:space:]]*/, "") }
+        opt && tolower($1) ~ /candle|polars|its-(models|train|runtime|nn)/ {
+            print "独立优化库引入模型或数据框架：" $1 > "/dev/stderr"
+            failed = 1
+        }
         tolower($1) ~ /python|pyo3|numpy|cuda|cudnn|cublas|cufft|curand|cusparse|nvrtc|nvml|nvidia|rocm|hipblas|amdhip|opencl|vulkan|gpu|tensorrt|sql|postgres|libpq|odbc|influxdb|mongodb|redis|duckdb|mariadb|tiberius/ {
             print "CPU 构建含禁用依赖：" $0 > "/dev/stderr"
             failed = 1
@@ -29,7 +33,10 @@ check_workspace() {
         "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$package.normal-build.txt"
         "${tree[@]}" -e features > "$out/$package.features.txt"
         "${tree[@]}" -d -e normal,build > "$out/$package.duplicates.txt"
-        check_dependencies "$out/$package.normal-build.txt"
+        case "$package" in
+            its-opt|its-opt-consumer) check_dependencies "$out/$package.normal-build.txt" 1 ;;
+            *) check_dependencies "$out/$package.normal-build.txt" ;;
+        esac
     done
     "${cargo[@]}" fmt --all --manifest-path "$manifest" -- --check
     local args=(--locked --no-default-features --target "$target" --manifest-path "$manifest" --target-dir "$target_dir")
@@ -50,6 +57,7 @@ verify() {
     set -x
     cp Cargo.lock "$out/Cargo.lock"
     cp tests/consumer/Cargo.lock "$out/consumer.lock"
+    cp tests/opt-consumer/Cargo.lock "$out/opt-consumer.lock"
     cp tests/consumer/project.toml "$out/project.toml"
     git rev-parse --verify HEAD > "$out/HEAD.txt"
     : "${RUSTUP_TOOLCHAIN:?请指定 RUSTUP_TOOLCHAIN}"
@@ -60,10 +68,14 @@ verify() {
         rustfmt --version
     } > "$out/toolchain.txt"
     cat "$out/toolchain.txt"
-    local host target sysroot suffix='' objdump cli consumer linker tool
+    local host target sysroot suffix='' objdump cli consumer linker tool compiler artifacts
     host=$(awk '/^host:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
     target=${CPU_TARGET:-$host}
     [[ "$target" == "$host" ]]
+    # 同一 target 中的无哈希同名程序可能由另一版编译器留下。整组产物按编译器提交隔离。
+    compiler=$(awk '/^commit-hash:/ { sub(/\r$/, ""); print $2; exit }' "$out/toolchain.txt")
+    [[ "$compiler" =~ ^[0-9a-f]{40}$ ]]
+    artifacts="target/${compiler:0:16}"
     sysroot=$(rustc --print sysroot)
     local isolated=(env -i PATH="$PWD/$out/empty")
     mkdir "$out/empty"
@@ -89,22 +101,24 @@ verify() {
         build_path+=":$linker"
     fi
     local cargo=(env -u PYTHONHOME -u PYTHONPATH -u VIRTUAL_ENV -u CUDA_PATH -u CUDA_HOME
-        -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER PATH="$build_path" "$sysroot/bin/cargo$suffix")
+        -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTC -u RUSTDOC
+        PATH="$build_path" "$sysroot/bin/cargo$suffix")
     if PATH="$build_path" command -v python python3 py nvcc nvidia-smi > "$out/unexpected-tools.txt"; then
         echo "构建路径中存在 Python 或 GPU 工具" >&2
         return 1
     fi
 
-    check_workspace workspace Cargo.toml target its-core its-models its-runtime its-cli
-    cli="$PWD/target/$target/release/industryts-rs$suffix"
+    check_workspace workspace Cargo.toml "$artifacts" its-core its-models its-runtime its-cli \
+        its-data its-dataset its-preprocess its-opt its-nn
+    cli="$PWD/$artifacts/$target/release/industryts-rs$suffix"
     check_linkage "$cli" its-cli
     ITS_CLI=$cli
     if [[ -n "$suffix" ]]; then
         ITS_CLI=$(cygpath -aw "$cli")
     fi
     export ITS_CLI
-    check_workspace consumer tests/consumer/Cargo.toml target/consumer its-consumer
-    consumer="$PWD/target/consumer/$target/release/its-consumer$suffix"
+    check_workspace consumer tests/consumer/Cargo.toml "$artifacts/consumer" its-consumer
+    consumer="$PWD/$artifacts/consumer/$target/release/its-consumer$suffix"
     check_linkage "$consumer" its-consumer
 
     "${isolated[@]}" "$cli" list > "$out/list.json"
@@ -115,6 +129,59 @@ verify() {
     diff -u "$out/list.json" "$out/consumer-list.json"
     test -s "$out/cli.json"
     diff -u "$out/cli.json" "$out/consumer.json"
+
+    # 第三方优化消费者只链接独立求解库，不能由工作区其它成员带入模型后端。
+    check_workspace opt-consumer tests/opt-consumer/Cargo.toml "$artifacts/opt-consumer" its-opt-consumer
+    local opt="$PWD/$artifacts/opt-consumer/$target/release/its-opt-consumer$suffix"
+    check_linkage "$opt" its-opt-consumer
+    "${isolated[@]}" "$opt" > "$out/optimization.txt"
+    test -s "$out/optimization.txt"
+
+    local args=(--locked --no-default-features --target "$target" --target-dir "$artifacts")
+    local files=(-p its-data -p its-dataset --features its-dataset/files)
+    "${cargo[@]}" test "${args[@]}" "${files[@]}"
+    local python=python3 native_path="$build_path"
+    if [[ -n "$suffix" ]]; then
+        python=python
+        native_path=$(cygpath -aw "$build_path")
+    fi
+    export PYTHONUTF8=1
+    "${cargo[@]}" test "${args[@]}" --release "${files[@]}" --test windows --no-run \
+        --message-format=json-render-diagnostics > "$out/files.release.jsonl"
+    local windows
+    windows=$("$python" -B -S -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = map(json.loads, stream)
+    binary, = [e["executable"] for e in entries if e["reason"] == "compiler-artifact"
+               and e["target"]["name"] == "windows" and e["target"]["kind"] == ["test"]]
+    print(binary, end="")
+' "$out/files.release.jsonl")
+    if [[ -n "$suffix" ]]; then
+        windows=$(cygpath -u "$windows")
+    fi
+    check_linkage "$windows" files
+    PATH="$build_path" "$windows" --exact files_produce_identical_causal_windows_and_fitted_replay \
+        | tee "$out/files-replay.txt"
+    grep -q 'test result: ok. 1 passed;' "$out/files-replay.txt"
+    local tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${files[@]}")
+    "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/files.normal-build.txt"
+    "${tree[@]}" -e features > "$out/files.features.txt"
+    "${tree[@]}" -d -e normal,build > "$out/files.duplicates.txt"
+    check_dependencies "$out/files.normal-build.txt"
+
+    local examples=(-p its-nn -p its-preprocess -p its-opt --examples)
+    "${cargo[@]}" test "${args[@]}" "${examples[@]}"
+    "$python" -B -S tools/reference/build.py --build-path "$native_path"
+    local bin="$PWD/$artifacts/$target/release/examples" example
+    for example in preprocess_reference solver_reference scan_reference; do
+        check_linkage "$bin/$example$suffix" "$example"
+    done
+
+    # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
+    "$python" -B -S tools/reference/evidence.py
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog)
+    "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
 }
 
 verify 2>&1 | tee "$out/verify.log"

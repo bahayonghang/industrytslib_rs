@@ -7,6 +7,7 @@
 # can omit a history row. Preserve user-maintained index content.
 .trellis/workspace/*/journal-*.md merge=union
 
+/Cargo.lock text eol=lf
 /ci/cpu.sh text eol=lf
 /evidence/**/*.json text eol=lf
 /tools/reference/*.py text eol=lf

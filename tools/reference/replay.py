@@ -1,0 +1,132 @@
+"""用已封存输入驱动独立原生示例。标准库只负责计量、复核和分票归档。"""
+
+import argparse
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+from build import executable, receipts
+from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
+                      load, preapproved, resolve_output, save, verify, verify_freeze)
+from measure import HOST, checksum, describe, measure, statistics
+from native import TICKETS, evaluate, expected_records, workload
+from rules import VERSION
+
+
+def current_time():
+    return datetime.now(UTC).isoformat()
+
+
+def run_case(program, request, case, build, number, branch, *, scratch=None):
+    stage = 'execution'
+    try:
+        data, cost = measure(program, request, scratch=scratch)
+        stage = 'outputs'
+        outputs = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
+        if not isinstance(outputs, dict) or not outputs:
+            raise ValueError('原生结果不是非空对象')
+        digest(outputs)
+        cost.update(statistics(cost['wall_ns'], *workload(branch, case['inputs'])))
+        if number == 14:
+            cost['lengths'] = {}
+            for length in (7, 128, 1024, 4096):
+                stage = f'lengths.{length}'
+                data, sample = measure(program, request, '--length', str(length), scratch=scratch)
+                sample.update(statistics(sample['wall_ns'], length, 'steps'), checksum=checksum(data))
+                cost['lengths'][str(length)] = sample
+        return outputs, dict(build, **cost), None
+    except (OSError, RuntimeError, ValueError, OverflowError) as exc:
+        # 原始错误可能带有受控值；公开记录只保留阶段、错误类别和诊断摘要。
+        reason = str(exc) if isinstance(exc, RuntimeError) else (
+            f'{type(exc).__name__}，诊断摘要 {hashlib.sha256(str(exc).encode()).hexdigest()}')
+        return None, None, dict(first_difference=stage, reason=reason)
+
+
+def collect(root, binary, public, private, number, book, build):
+    program = executable(binary, number)
+    hardware = dict(describe(program), build=build)
+    if hardware['binary_sha256'] != build['binary_sha256']:
+        raise ValueError('原生程序在复核后发生变化')
+    sources, results, records = {}, {}, []
+    # 每次受控复算保留自己的时间、性能和输出，不能覆盖已封存的测量。
+    private_name = f'native-{number}-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.json'
+    for (name, branch, scenario), source in expected_records(root, number).items():
+        controlled = scenario == 'yangquan'
+        if controlled and private is None:
+            continue
+        case = _case(source['reference'], source, root, private, sources)
+        if digest(case['inputs']) != source['input_sha256']:
+            raise ValueError(f'输入摘要不同：{name}/{branch}')
+        request = encode(dict(id=name, branch=branch, inputs=case['inputs'])).encode()
+        if not preapproved(book, current_time()):
+            raise ValueError('生成结果前必须有有效预批')
+        outputs, performance, failure = run_case(program, request, case, hardware, number, branch,
+                                                 scratch=private if controlled else None)
+        stamp = current_time()
+        metadata = dict(client='rust-sdk', batch=private_name.removesuffix('.json'), comparison_at=stamp,
+                        platform=HOST, input_sha256=source['input_sha256'], performance=performance)
+        if failure:
+            status, errors, reason = 'failed', failure, failure['reason']
+            link = output_sha = None
+        else:
+            status, errors = evaluate(book, name, branch, scenario, case, outputs, stamp)
+            result = results.setdefault(scenario, {}).setdefault(name, {})
+            result[branch] = dict(metadata, outputs=outputs)
+            link = f'controlled:{private_name}' if controlled else f'runs/{number}.json'
+            output_sha = digest(outputs)
+            reason = None if status == 'passed' else '未通过预批判定'
+        cmd = ('python -B -S tools/reference/build.py && '
+               f'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue {number}')
+        if controlled:
+            cmd += ' --controlled "$PRIVATE"'
+        records.append({**source, **metadata, 'capability': TICKETS[number].capability,
+                        'implementation_version': build['version'], 'features': build['features'],
+                        'approval': book['approval'], 'command': cmd, 'status': status, 'error': errors,
+                        'reason': reason, 'result': link, 'result_sha256': output_sha})
+        print(number, scenario, name, branch, status, errors.get('first_difference') or '' if errors else '')
+    if 'synthetic' in results:
+        save(public / f'runs/{number}.json', {'items': results['synthetic']})
+    if 'yangquan' in results:
+        with (private / private_name).open('x', encoding='utf-8', newline='\n') as stream:
+            stream.write(encode({'items': results['yangquan']}) + '\n')
+    # 公开复算不允许用缺少受控分支的记录替换完整验收索引。
+    directory = 'issues' if private or number == 14 else 'public'
+    path = public / f'{directory}/{number}.json'
+    save(path, {'schema_version': 1, 'issue': number, 'records': records})
+    if directory == 'issues':
+        verified, pending = verify(path, set(inventory()), private, frozen=root)
+        if pending or verified != len(records):
+            raise ValueError('本轮实际测量有未复核的记录')
+    return all(r['status'] == 'passed' for r in records)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin', type=Path, required=True, help='已构建的示例二进制目录')
+    parser.add_argument('--output', type=Path, required=True, help='新的独立输出目录')
+    parser.add_argument('--controlled', type=Path, help='库外受控包目录，同时保存私有运行结果')
+    parser.add_argument('--issue', type=int, choices=TICKETS, action='append')
+    args = parser.parse_args()
+    root = ROOT / 'evidence'
+    public, private = resolve_output(args.output, args.controlled)
+    if public.is_relative_to(root) or root.is_relative_to(public):
+        parser.error('不得直接改写已发布证据')
+    numbers = args.issue or TICKETS
+    if len(set(numbers)) != len(numbers):
+        parser.error('重复票号会覆盖首次输出')
+    binary = args.bin.resolve()
+    builds = receipts(binary, numbers)
+    verify_freeze(root)
+    verify(root / 'issues/3.json', set(inventory()), private)
+    book = load(root / f'rules/{VERSION}.json')
+    public.mkdir(parents=True, exist_ok=False)
+    passed = True
+    for number in numbers:
+        passed &= collect(root, binary, public, private, number, book, builds[TICKETS[number].example])
+    if not passed:
+        raise SystemExit('原生对照未通过，保留本次报告和输出')
+
+
+if __name__ == '__main__':
+    main()

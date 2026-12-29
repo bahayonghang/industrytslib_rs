@@ -1,8 +1,11 @@
 """核对已发布规则。刻度为试验报告分辨率，不代表传感器标称精度。"""
 
-from evidence import ROOT, digest, inventory, load
+from evidence import ROOT, _approved_at, digest, inventory, load
 
 VERSION = '4.0.1-p1-candidate-1'
+# 维护者按此摘要批准了指定版本，不能通过一起改写表内摘要和冻结清单扩大范围。
+APPROVAL = {'reviewer': 'bahayonghang', 'date': '2026-12-29T10:14:15.551Z',
+            'sha256': '0ead2e808f030abf27960bd1e105a93abac39817c056de7643a05c8115898148'}
 
 
 def candidate(frozen_at):
@@ -92,6 +95,6 @@ def candidate(frozen_at):
 
 if __name__ == '__main__':
     book = load(ROOT / 'evidence/rules' / f'{VERSION}.json')
-    if digest(candidate(book['frozen_at'])) != digest(dict(book, approval=None)):
+    if not _approved_at(book) or digest(candidate(book['frozen_at'])) != digest(dict(book, approval=None)):
         raise ValueError('输出绑定与已发布的规则不同')
     print(VERSION, book['approval']['sha256'])

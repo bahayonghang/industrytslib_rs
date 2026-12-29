@@ -16,7 +16,7 @@ import neural
 import preprocessing
 import ridge
 import solver
-from evidence import ROOT, digest, inventory, save
+from evidence import ROOT, digest, inventory, resolve_output, save
 from samples import CHANNEL, SOURCES, synthetic, yangquan
 
 COMMIT = '6e4c6938bb58fdf5f7d747aea1da39b2f36c7254'
@@ -97,10 +97,12 @@ def main():
     parser.add_argument('--controlled', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    private, output, dataset = (p.resolve() for p in (args.controlled, args.output, args.dataset))
-    if (any((p / '.git').exists() for p in (private, *private.parents))
-            or private.is_relative_to(output) or output.is_relative_to(private)
-            or private.is_relative_to(dataset) or output.is_relative_to(dataset)
+    dataset = args.dataset.resolve()
+    try:
+        output, private = resolve_output(args.output, args.controlled)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if (private.is_relative_to(dataset) or output.is_relative_to(dataset)
             or (private / 'yangquan.json').is_symlink() or (private / 'synthetic.joblib').is_symlink()):
         parser.error('请分开指定库外受控目录、公开输出目录和只读数据源')
     env = environment()

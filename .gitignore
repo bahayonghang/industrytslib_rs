@@ -8,5 +8,6 @@ ref/
 /reports/
 /target/
 /tests/consumer/target/
+/tests/opt-consumer/target/
 /tools/reference/__pycache__/
 skills-lock.json

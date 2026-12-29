@@ -4,7 +4,21 @@
 
 目标是在没有 Python 的环境中独立完成数据接入、特征处理、训练、推理、优化和影子回放，并通过 PyO3 暴露同一套计算。以 [Python 4.0.1 固定提交](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为范围，3.7.8 只用于追溯变化。
 
-**当前阶段：P1.1，[#3](https://github.com/bahayonghang/industrytslib_rs/issues/3) 已获预批，按 [#75](https://github.com/bahayonghang/industrytslib_rs/pull/75) 交付。** [#2](https://github.com/bahayonghang/industrytslib_rs/issues/2) 已由 [#74](https://github.com/bahayonghang/industrytslib_rs/pull/74) 合入。[首批对照](../../../docs/迁移验收.md#复核-401-参考包)已在 Windows CPU 采集七组目录和 17 个 ID 的 40 对分支。维护者 `bahayonghang` 于 2026-12-29 确认已复核原阳泉受控结果并批准[指定摘要的规则表](../../../evidence/rules/4.0.1-p1-candidate-1.json)，不含 GPU、真实搜索或 S42。复验、合并并确认 #3 关闭后再按实时依赖领取 #4、#13、#14。
+**P1.1 已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74) 和 [#3](https://github.com/bahayonghang/industrytslib_rs/pull/75) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。当前并行核验 #4、#13、#14。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
+
+| 票和规范 ID | 本票的适用性与验收边界 |
+|---|---|
+| #4 `direct:preprocess:impute_forward_fill` | 业务验证适用：阳泉控制序列叠加缺口，验原始、填补和有效掩码；无发布时间的化验不作历史特征。 |
+| #4 `direct:preprocess:series_difference` | 业务验证适用：阳泉普通、季节差分和跨块恢复，自动定阶归 #40。 |
+| #4 `direct:preprocess:smooth_moving_average` | 业务验证适用：阳泉单向简单、加权和指数平滑；不验使用未来值的居中模式。 |
+| #13 `optimization:solver:NSGA2` | 业务验证适用：阳泉派生固定种群的可行性、前沿和离线选解行对应；通用算子与混合约束另验。随机协议仅限二维合成 ZDT1，不能替代现场搜索、工业轨迹复核或 S42。 |
+| #14 `time_series:forecasting:MambaSimple` | 仅测合成短序列 CPU 扫描的状态、梯度、更新和内存。该算子试验无历史模型包、独立 GPU 任务或业务输出，不裁决整模型的旧权重、设备和业务验证，留 #22 按模型核定。 |
+
+Windows x64 本地 SDK 按 `e205cbc` 的 release 构建复核以下范围。Rust 1.95.0 和 stable 分目录构建，各通过 22 项对照，输出摘要一致。公开索引记录 stable 实测，原始受控结果留在库外。合入与关单还要核对独立复审、四组 CPU 作业和维护者审查。
+
+- [#4](../../../evidence/issues/4.json)：合成和阳泉各 9 项。另用原控制表同一 64 分钟窗口做只读文件复验，时间按 UTC+8、控制量同刻可用作离线约定，不推定化验发布时间。历史 8、预测 2，前 48 分钟训练、随后各 8 分钟验证和测试。CSV 和 Parquet 各得 39、7、7 个窗口，批量 7 和 11 的尾批分别为 4 和 9。重载后历史、标签和训练拟合一致。
+- [#13](../../../evidence/issues/13.json)：合成和阳泉固定初代经实际提议、去重、外部回传与档案选解。另验合成五种子 ZDT1，末代超体积差中位数为 +0.00217159。
+- [#14](../../../evidence/issues/14.json)：合成短序列状态、梯度与一步更新通过，最大绝对误差 5.96e-8。另存 7、128、1024、4096 步的实测峰值。
 
 Q1 至 Q41 已确认，迁移基线为 Python 4.0.1。[GitHub 迁移规格 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 只跟踪进度。按[任务跟踪约定](../../../docs/agents/issue-tracker.md)用原生子票和阻塞关系管理以下 72 项交付。子票列出对应的用户故事、验收条件和负责的规范 ID。编号表示归属，不表示必须串行。
 
