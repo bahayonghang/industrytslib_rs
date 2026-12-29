@@ -83,8 +83,12 @@ fn duplicate_key(text: &str, span: std::ops::Range<usize>) -> Option<String> {
         .into_iter()
         .next()?
         .0;
-    let mut diagnostic = text.to_owned();
-    diagnostic.replace_range(span.clone(), &format!("__its_key_{}", span.start));
+    // TOML 单键不能跨行，解码也不会增加字节数。比最长行多一个字节就不会撞到任何已有键。
+    let width = text.lines().map(str::len).max()? + 1;
+    let mut diagnostic = String::with_capacity(text.len() - span.len() + width);
+    diagnostic.push_str(&text[..span.start]);
+    diagnostic.extend(std::iter::repeat_n('_', width));
+    diagnostic.push_str(&text[span.end..]);
     let (root, _) = toml::de::DeTable::parse_recoverable(&diagnostic);
     for (name, value) in root.get_ref() {
         if name.span().start == span.start {

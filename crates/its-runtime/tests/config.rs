@@ -116,6 +116,8 @@ fn duplicate_keys_use_their_decoded_table_path() {
         "runtime.device='cpu'\nruntime.device='cuda'",
         "[runtime]\ndevice='cpu'\n\"device\"='cuda'",
         "[model]\ndevice='cpu'\n[runtime]\ndevice='cpu'\ndevice='cuda'",
+        "[runtime]\n__its_key_38=1\ndevice='cpu'\ndevice='cuda'",
+        "[runtime]\n_=1\n'__'=2\n\"_\\u005f_\"=3\ndevice='cpu'\ndevice='cuda'",
         "runtime={ device='cpu', 'device'='cuda' }",
         "['runtime']\ndevice='cpu'\n\"dev\\u0069ce\"='cuda'",
     ] {
