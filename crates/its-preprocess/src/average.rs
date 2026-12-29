@@ -17,6 +17,8 @@ pub(super) struct Simple {
     // 只保存原始窗口。重载后用它重建和，不信任外部提供的中间统计量。
     #[serde(skip)]
     parts: Vec<f64>,
+    #[serde(skip)]
+    blocks: i128,
 }
 
 impl PartialEq for Simple {
@@ -30,9 +32,16 @@ impl Simple {
         self.values.len() < window && self.values.iter().all(|v| v.is_finite())
     }
 
+    // 用整数单独保留 2^1023 的倍数。中间和可能溢出，即使完整窗口的和很小。
+    const BLOCK: f64 = f64::from_bits(2046 << 52);
+
     // FastTwoSum：按绝对值从小到大合并，不把不同数量级的余量再挤进同一个 f64。
     // 因而加入相反数能精确移除旧观测，累加工作量受浮点指数范围限制。
-    fn add(parts: &mut Vec<f64>, mut value: f64) -> Result<(), Error> {
+    fn add(parts: &mut Vec<f64>, blocks: &mut i128, mut value: f64) {
+        if value.abs() >= Self::BLOCK {
+            *blocks += value.signum() as i128;
+            value -= value.signum() * Self::BLOCK;
+        }
         let mut kept = 0;
         for i in 0..parts.len() {
             let mut other = parts[i];
@@ -40,10 +49,6 @@ impl Simple {
                 std::mem::swap(&mut value, &mut other);
             }
             let high = value + other;
-            if !high.is_finite() {
-                parts.clear();
-                return Err(invalid("average", "移动平均溢出"));
-            }
             let low = other - (high - value);
             if low != 0. {
                 parts[kept] = low;
@@ -51,9 +56,15 @@ impl Simple {
             }
             value = high;
         }
+        // 高位余量保持在半块以内；和下一项相加时不会溢出。
+        if value.abs() >= Self::BLOCK / 2. {
+            *blocks += value.signum() as i128;
+            value -= value.signum() * Self::BLOCK;
+        }
         parts.truncate(kept);
-        parts.push(value);
-        Ok(())
+        if value != 0. || kept == 0 {
+            parts.push(value);
+        }
     }
 
     fn total(&self) -> f64 {
@@ -77,7 +88,11 @@ impl Simple {
                 break;
             }
         }
-        sum
+        if self.blocks == 0 {
+            sum
+        } else {
+            (self.blocks as f64 * (Self::BLOCK / 2.) + sum / 2.) * 2.
+        }
     }
 
     pub(super) fn update(
@@ -88,6 +103,7 @@ impl Simple {
         let Some(value) = value else {
             self.values.clear();
             self.parts.clear();
+            self.blocks = 0;
             return Ok(None);
         };
         if window == 1 {
@@ -95,13 +111,16 @@ impl Simple {
         }
         if self.parts.is_empty() {
             for &x in &self.values {
-                Self::add(&mut self.parts, x)?;
+                Self::add(&mut self.parts, &mut self.blocks, x);
             }
         }
-        Self::add(&mut self.parts, value)?;
+        Self::add(&mut self.parts, &mut self.blocks, value);
         let result = if self.values.len() + 1 == window {
-            let mean = self.total() / window as f64;
-            Self::add(&mut self.parts, -self.values[0])?;
+            let mean = finite(self.total()).inspect_err(|_| {
+                self.parts.clear();
+                self.blocks = 0;
+            })? / window as f64;
+            Self::add(&mut self.parts, &mut self.blocks, -self.values[0]);
             self.values.pop_front();
             Some(mean)
         } else {

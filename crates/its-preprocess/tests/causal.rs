@@ -243,6 +243,16 @@ fn cancellation_in_the_window_does_not_depend_on_the_stream_start() {
 }
 
 #[test]
+fn restoring_a_cancelled_sum_does_not_overflow_on_a_partial_window() {
+    let a = 2_f64.powi(1023);
+    let values = [-a, a, a, -a, -a].map(Some);
+    for chunk in 1..=5 {
+        let (out, _) = run(Transform::Simple { window: 4 }, &values, chunk);
+        assert_eq!(out, [None, None, None, Some(0.), Some(0.)]);
+    }
+}
+
+#[test]
 fn a_rejected_mean_does_not_consume_the_oldest_value() {
     let mut state = ColumnState::new(Transform::Simple { window: 2 }).unwrap();
     state.update(Some(f64::MAX)).unwrap();
