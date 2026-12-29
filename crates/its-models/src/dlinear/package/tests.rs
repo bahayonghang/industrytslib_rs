@@ -32,7 +32,10 @@ fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
             format!("{branch}.weight"),
             Tensor::new(&[[1f32]], &Device::Cpu)?,
         );
-        weights.insert(format!("{branch}.bias"), Tensor::new(&[1f32], &Device::Cpu)?);
+        weights.insert(
+            format!("{branch}.bias"),
+            Tensor::new(&[1f32], &Device::Cpu)?,
+        );
     }
     let model = DLinear::from_named(config.clone(), weights)?;
     let state = json!({

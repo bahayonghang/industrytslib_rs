@@ -25,7 +25,8 @@ fn encode(field: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, Error> 
 
 // 预验只冻结清单，不冻结文件。限读到声明长度再多一个字节，只解码本次核验的缓冲区。
 fn payload(directory: &Path, spec: &FileSpec) -> Result<Vec<u8>, Error> {
-    let error = |field: &str, reason: &str| Error::new("invalid_package", field, &spec.path, reason);
+    let error =
+        |field: &str, reason: &str| Error::new("invalid_package", field, &spec.path, reason);
     let mut path = directory.to_owned();
     let mut parts = spec.path.split('/').peekable();
     while let Some(part) = parts.next() {

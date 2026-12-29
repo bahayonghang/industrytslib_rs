@@ -316,7 +316,14 @@ impl CleanPlan {
                 } if self.mode == Mode::Offline => {
                     let axis = impute::axis(*consider_trend, times)?;
                     if impute::eligible(&values, *missing_threshold) {
-                        impute::linear(ctx, &mut values, axis, *limit_direction, *limit, &mut filled)?;
+                        impute::linear(
+                            ctx,
+                            &mut values,
+                            axis,
+                            *limit_direction,
+                            *limit,
+                            &mut filled,
+                        )?;
                     }
                 }
                 CleanStep::Iqr { iqr_factor } => {

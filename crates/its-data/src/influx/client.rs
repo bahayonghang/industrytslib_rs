@@ -1,5 +1,7 @@
 use super::{Protocol, all_revisions, truncated};
-use crate::{Access, Capability, HistorySource, Observation, Scan, Snapshot, SnapshotBuilder, Source};
+use crate::{
+    Access, Capability, HistorySource, Observation, Scan, Snapshot, SnapshotBuilder, Source,
+};
 use its_core::{Error, MemoryPermit, RunContext};
 use reqwest::{Client, RequestBuilder, Response, Url, header};
 use serde_json::json;
@@ -107,9 +109,7 @@ fn line(
     write!(
         lp,
         " available_at={}i,source_row={}i,quality={}",
-        row.available_at,
-        row.source_row,
-        row.quality
+        row.available_at, row.source_row, row.quality
     )?;
     if let Some(t) = row.revised_at {
         write!(lp, ",revised_at={t}i")?;
@@ -387,7 +387,12 @@ impl<'a> Influx<'a> {
         let permit = ctx.reserve(size)?;
         let mut lp = String::new();
         lp.try_reserve_exact(size).map_err(|_| {
-            Error::new("resource_exhausted", "memory_bytes", self.id, "写入内存不足")
+            Error::new(
+                "resource_exhausted",
+                "memory_bytes",
+                self.id,
+                "写入内存不足",
+            )
         })?;
         for row in rows {
             ctx.check()?;

@@ -17,7 +17,10 @@ fn shared_model() -> candle_core::Result<DLinear> {
             format!("{branch}.weight"),
             Tensor::new(&[[1f32, 0.]], &Device::Cpu)?,
         );
-        weights.insert(format!("{branch}.bias"), Tensor::new(&[0f32], &Device::Cpu)?);
+        weights.insert(
+            format!("{branch}.bias"),
+            Tensor::new(&[0f32], &Device::Cpu)?,
+        );
     }
     DLinear::from_named(
         Config {

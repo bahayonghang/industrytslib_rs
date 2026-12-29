@@ -22,7 +22,11 @@ pub(crate) fn workspace(rows: usize, degree: usize) -> Result<usize, Error> {
     if work > i32::MAX as usize {
         return Err(invalid("spline", "样条工作区超出长度上限"));
     }
-    let extra = if degree == 1 { 2 * rows + 3 * nest + 8 } else { 0 };
+    let extra = if degree == 1 {
+        2 * rows + 3 * nest + 8
+    } else {
+        0
+    };
     let floats = work + 3 * rows + 4 * nest + extra;
     Ok(floats
         .saturating_mul(size_of::<f64>())

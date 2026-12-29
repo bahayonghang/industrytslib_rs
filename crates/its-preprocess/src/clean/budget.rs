@@ -8,7 +8,10 @@ fn storage<T>(count: usize) -> usize {
 
 // 动态窗口的队列和已排序视图都按倍增后的容量预留。
 fn growing(count: usize) -> usize {
-    count.max(4).checked_next_power_of_two().unwrap_or(usize::MAX)
+    count
+        .max(4)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
 }
 
 fn reserve(ctx: &RunContext, bytes: usize) -> Result<MemoryPermit, Error> {
@@ -39,12 +42,16 @@ impl CleanStep {
                     .saturating_add(storage::<f64>(growing(rows)))
             }
             Self::Loess { .. } => storage::<Option<f64>>(rows),
-            Self::GaussianKernel { .. } => storage::<Option<f64>>(rows)
-                .saturating_add(storage::<f64>(growing(rows))),
+            Self::GaussianKernel { .. } => {
+                storage::<Option<f64>>(rows).saturating_add(storage::<f64>(growing(rows)))
+            }
             Self::SmoothSpline { degree, .. } | Self::ImputeSpline { degree, .. } => {
                 crate::spline::workspace(rows, *degree)?
             }
-            Self::SavitzkyGolay { .. } | Self::Linear { .. } | Self::Iqr { .. } | Self::ZScore { .. } => 0,
+            Self::SavitzkyGolay { .. }
+            | Self::Linear { .. }
+            | Self::Iqr { .. }
+            | Self::ZScore { .. } => 0,
         })
     }
 }

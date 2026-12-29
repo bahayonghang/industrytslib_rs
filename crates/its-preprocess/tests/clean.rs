@@ -291,7 +291,10 @@ fn online_median_after_forward_fill_matches_stream_without_future_rows() {
         &plan.run(&context(), None, changed).unwrap().values()[..5],
         &expected[..5]
     );
-    assert_eq!(plan.run(&context(), None, input).unwrap().values(), expected);
+    assert_eq!(
+        plan.run(&context(), None, input).unwrap().values(),
+        expected
+    );
     steps.push(CleanStep::Median {
         window_size: 3,
         center: true,
@@ -385,9 +388,15 @@ fn linear_distinguishes_elapsed_time_from_row_and_keeps_boundary_kind() {
     let out = time
         .run(&context(), Some(&[0, 1, 2, 6, 7, 8]), input.clone())
         .unwrap();
-    assert_eq!(&out.values()[1..5], &[Some(2.), Some(3.), Some(7.), Some(8.)]);
+    assert_eq!(
+        &out.values()[1..5],
+        &[Some(2.), Some(3.), Some(7.), Some(8.)]
+    );
     assert!(out.values()[0].unwrap().is_nan() && out.values()[5].unwrap().is_nan());
-    assert_eq!(out.original_missing(), [true, false, true, true, false, true]);
+    assert_eq!(
+        out.original_missing(),
+        [true, false, true, true, false, true]
+    );
     assert_eq!(out.filled(), [false, false, true, true, false, false]);
     assert!(time.run(&context(), None, input.clone()).is_err());
     for step in [
@@ -582,12 +591,22 @@ fn row_forward_uses_null_only_and_forbids_global_threshold_online() {
     let mut stream = plan.stream(&context()).unwrap();
     assert_eq!(stream.update(None).unwrap().value, None);
     assert_eq!(stream.update(Some(2.)).unwrap().value, Some(2.));
-    assert!(stream.update(Some(f64::NAN)).unwrap().value.unwrap().is_nan());
+    assert!(
+        stream
+            .update(Some(f64::NAN))
+            .unwrap()
+            .value
+            .unwrap()
+            .is_nan()
+    );
     assert!(stream.update(None).unwrap().value.unwrap().is_nan());
     let steps: Vec<CleanStep> =
         serde_json::from_slice(&serde_json::to_vec(plan.steps()).unwrap()).unwrap();
     assert_eq!(steps, plan.steps());
     let plan = CleanPlan::new(Mode::Offline, vec![step(0.5)]).unwrap();
     let sparse = vec![Some(2.), None, None];
-    assert_eq!(plan.run(&context(), None, sparse.clone()).unwrap().values(), sparse);
+    assert_eq!(
+        plan.run(&context(), None, sparse.clone()).unwrap().values(),
+        sparse
+    );
 }

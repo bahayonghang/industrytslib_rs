@@ -106,7 +106,11 @@ pub(crate) fn linear(
                         Some(t) => t[j].abs_diff(t[start - 1]) as f64,
                         None => (j + 1 - start) as f64,
                     };
-                    Some(crate::rolling::interpolate(a, b, distance(i) / distance(end)))
+                    Some(crate::rolling::interpolate(
+                        a,
+                        b,
+                        distance(i) / distance(end),
+                    ))
                 }
                 (Some(_), _, _, _) => edge,
                 _ => None,

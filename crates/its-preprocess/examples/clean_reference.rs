@@ -255,9 +255,10 @@ fn process(request: Request) -> Result<Frame> {
             frame
                 .missing
                 .insert(flag.clone(), vec![false; detection.flags.len()]);
-            frame
-                .values
-                .insert(flag, detection.flags.iter().copied().map(Value::Bool).collect());
+            frame.values.insert(
+                flag,
+                detection.flags.iter().copied().map(Value::Bool).collect(),
+            );
             frame.set_numeric(score, detection.scores.iter().copied().map(Some))?;
         } else {
             frame.set_numeric(name, output.values().iter().copied())?;

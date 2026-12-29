@@ -89,7 +89,9 @@ fn writes_check_conflicts_and_page_size_before_transport() {
         bucket: "history",
     };
     // 同步客户端不能在异步任务内发请求。入参错误必须先于传输层返回。
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
     let db = Influx::new("plant", "http://127.0.0.1", deployment, "test").unwrap();
     let ctx = RunContext::new(1 << 20, None);
@@ -134,10 +136,15 @@ fn raw_write_accounts_for_the_whole_allocation() {
     let deployment = Deployment::V3 {
         database: "history",
     };
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
     let db = Influx::new("plant", "http://127.0.0.1", deployment, "test").unwrap();
-    assert_eq!(db.write_lp(lp, &ctx).unwrap_err().code, "resource_exhausted");
+    assert_eq!(
+        db.write_lp(lp, &ctx).unwrap_err().code,
+        "resource_exhausted"
+    );
     let lp = String::from("its_history value=1 1");
     let exact = RunContext::new(lp.capacity(), None);
     assert_eq!(
@@ -174,7 +181,9 @@ fn capture(rows: &[Observation], ctx: &RunContext) -> String {
             socket.into_std().unwrap()
         });
         socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut reader = BufReader::new(socket);
         let mut length = None;
         for header in reader.by_ref().lines() {
