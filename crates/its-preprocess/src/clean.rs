@@ -351,7 +351,8 @@ impl CleanPlan {
                         if i.is_multiple_of(1024) {
                             ctx.check()?;
                         }
-                        let next = stage.update(values[i])?;
+                        let next = stage.prepare(values[i])?;
+                        stage.commit();
                         if let Some(row) = i.checked_sub(shift) {
                             replace(&mut values[row], next, &mut filled[row]);
                         }
@@ -392,16 +393,33 @@ fn replace(value: &mut Option<f64>, next: Option<f64>, filled: &mut bool) {
 }
 
 impl OnlineCleaner {
+    /// 整行成功才推进历史。输入或计算错误不消耗该行，取消或超时释放整条流。
     pub fn update(&mut self, mut value: Option<f64>) -> Result<Point, Error> {
         let result = self.ctx.check().and_then(|()| {
             // 取消与超时不可逆；未停止的流始终持有自己的历史和许可。
             let (stages, _) = self.history.as_mut().unwrap();
-            let original_missing = input_missing(value, matches!(stages[0], Stage::Causal(_)))?;
+            let original_missing = input_missing(
+                value,
+                matches!(stages[0], Stage::Column { linear: false, .. }),
+            )?;
             let mut filled = false;
-            for stage in stages {
+            for i in 0..stages.len() {
                 self.ctx.check()?;
-                let next = stage.update(value)?;
+                let next = match stages[i].prepare(value) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        // 失败步骤已撤回自身试算；此前各步也不能消耗本行。
+                        for stage in &mut stages[..i] {
+                            stage.discard();
+                        }
+                        return Err(error);
+                    }
+                };
                 replace(&mut value, next, &mut filled);
+            }
+            self.ctx.check()?;
+            for stage in stages {
+                stage.commit();
             }
             self.ctx.check()?;
             Ok(Point {
@@ -418,11 +436,10 @@ impl OnlineCleaner {
 }
 
 enum Stage {
-    Causal(ColumnState),
-    Forward {
-        last: Option<f64>,
-        filled: usize,
-        limit: Option<usize>,
+    Column {
+        state: ColumnState,
+        linear: bool,
+        pending: Option<crate::ColumnChange>,
     },
     Rolling(Window),
 }
@@ -430,11 +447,15 @@ enum Stage {
 impl Stage {
     fn new(step: &CleanStep) -> Result<Self, Error> {
         match step {
-            CleanStep::Causal(t) => ColumnState::new(t.clone()).map(Self::Causal),
-            CleanStep::Linear { limit, .. } => Ok(Self::Forward {
-                last: None,
-                filled: 0,
-                limit: *limit,
+            CleanStep::Causal(t) => Ok(Self::Column {
+                state: ColumnState::new(t.clone())?,
+                linear: false,
+                pending: None,
+            }),
+            CleanStep::Linear { limit, .. } => Ok(Self::Column {
+                state: ColumnState::new(Transform::ForwardFill { limit: *limit })?,
+                linear: true,
+                pending: None,
             }),
             CleanStep::Median { window_size, .. } => Ok(Self::Rolling(Window::new(
                 *window_size,
@@ -455,22 +476,44 @@ impl Stage {
         }
     }
 
-    fn update(&mut self, value: Option<f64>) -> Result<Option<f64>, Error> {
+    fn prepare(&mut self, value: Option<f64>) -> Result<Option<f64>, Error> {
         match self {
-            Self::Causal(state) => state.advance(value),
-            Self::Forward {
-                last,
-                filled,
-                limit,
+            Self::Column {
+                state,
+                linear,
+                pending,
             } => {
-                let next = impute::forward(last, filled, *limit, value);
-                Ok(if limit.is_some() {
-                    Some(next.unwrap_or(f64::NAN))
-                } else {
-                    next
-                })
+                let (next, change) = state.prepare(value)?;
+                *pending = Some(change);
+                // 仅带 limit 的线性插补将未填的 null 转为浮点缺失。
+                Ok(
+                    if *linear
+                        && matches!(state.transform(), Transform::ForwardFill { limit: Some(_) })
+                    {
+                        Some(next.unwrap_or(f64::NAN))
+                    } else {
+                        next
+                    },
+                )
             }
-            Self::Rolling(window) => Ok(window.push(value)),
+            Self::Rolling(window) => Ok(window.prepare(value)),
+        }
+    }
+
+    fn commit(&mut self) {
+        match self {
+            Self::Column { state, pending, .. } => state.commit(pending.take().unwrap()),
+            Self::Rolling(window) => window.commit(),
+        }
+    }
+
+    fn discard(&mut self) {
+        match self {
+            Self::Column { state, pending, .. } => {
+                state.discard();
+                *pending = None;
+            }
+            Self::Rolling(window) => window.discard(),
         }
     }
 }

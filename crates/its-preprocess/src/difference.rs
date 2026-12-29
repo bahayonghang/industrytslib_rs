@@ -57,18 +57,17 @@ impl Difference {
                 .all(|v| v.is_finite())
     }
 
-    pub(super) fn update(
+    // 各阶输入暂存在旧行之后；只有整行成功时才淘汰旧行和推进季节窗口。
+    pub(super) fn prepare(
         &mut self,
         mut value: Option<f64>,
         order: usize,
         period: Option<usize>,
-    ) -> Result<Option<f64>, Error> {
-        let rows = self
-            .rows
+    ) -> Result<(Option<f64>, Option<f64>), Error> {
+        self.rows
             .checked_add(1)
             .ok_or_else(|| invalid("rows", "行数溢出"))?;
         let previous = self.levels.len();
-        // 将各阶本行输入追加在上一行之后。所有差值都有效时才移除旧行，溢出不改变历史。
         let result = (|| {
             for i in 0..previous {
                 self.levels.push_back(value);
@@ -76,31 +75,43 @@ impl Difference {
             }
             if previous < order {
                 self.levels.push_back(value);
-                return Ok(None);
+                return Ok((None, None));
             }
             let lag = lag(period);
-            if lag == 0 {
-                return Ok(value);
-            }
-            // 季节窗口以采样行计数，空值也占一个位置，不能提前压缩。
-            let output = if self.seasonal.len() == lag {
-                let diff = subtract(value, self.seasonal[0])?;
-                self.seasonal.pop_front();
-                diff
+            let output = if lag == 0 {
+                value
+            } else if self.seasonal.len() == lag {
+                subtract(value, self.seasonal[0])?
             } else {
                 None
             };
-            self.seasonal.push_back(value);
-            Ok(output)
+            Ok((output, value))
         })();
-        if result.is_err() {
-            self.levels.truncate(previous);
-        } else {
-            self.levels.drain(..previous);
-            self.rows = rows;
-            self.valid += usize::from(matches!(result, Ok(Some(_))));
+        result.inspect_err(|_| self.discard(order))
+    }
+
+    pub(super) fn discard(&mut self, order: usize) {
+        self.levels.truncate(self.rows.min(order));
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        order: usize,
+        period: Option<usize>,
+        seasonal: Option<f64>,
+        valid: bool,
+    ) {
+        self.levels.drain(..self.rows.min(order));
+        let lag = lag(period);
+        // 季节窗口以采样行计数，空值也占一个位置，不能提前压缩。
+        if self.rows >= order && lag > 0 {
+            if self.seasonal.len() == lag {
+                self.seasonal.pop_front();
+            }
+            self.seasonal.push_back(seasonal);
         }
-        result
+        self.rows += 1;
+        self.valid += usize::from(valid);
     }
 
     pub(super) fn info(&self, column: &str, order: usize, period: Option<usize>) -> DifferenceInfo {

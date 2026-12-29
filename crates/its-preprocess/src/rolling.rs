@@ -49,6 +49,7 @@ pub(crate) struct Window {
     method: Interpolation,
     queue: VecDeque<Option<f64>>,
     sorted: Vec<f64>,
+    pending: Option<f64>,
 }
 
 impl Window {
@@ -59,26 +60,49 @@ impl Window {
             method,
             queue: VecDeque::new(),
             sorted: Vec::new(),
+            pending: None,
         }
     }
 
-    pub fn push(&mut self, value: Option<f64>) -> Option<f64> {
-        // Polars 将所有 NaN 排在有限值之后。入队前统一表示，保证淘汰时使用同一排序键。
-        let value = value.map(|x| if x.is_nan() { f64::NAN } else { x });
-        if self.queue.len() == self.width
-            && let Some(Some(old)) = self.queue.pop_front()
-        {
+    fn replace_sorted(&mut self, old: Option<f64>, new: Option<f64>) {
+        if let Some(old) = old {
             let index = self.sorted.binary_search_by(|x| x.total_cmp(&old)).unwrap();
             self.sorted.remove(index);
         }
-        self.queue.push_back(value);
-        if let Some(v) = value {
+        if let Some(v) = new {
             let index = self.sorted.partition_point(|x| x.total_cmp(&v).is_lt());
             self.sorted.insert(index, v);
         }
+    }
+
+    fn expired(&self) -> Option<f64> {
+        if self.queue.len() == self.width {
+            self.queue[0]
+        } else {
+            None
+        }
+    }
+
+    // 试算只更新有序视图，保留队首，供后续步骤拒绝本行时还原。
+    pub fn prepare(&mut self, value: Option<f64>) -> Option<f64> {
+        // Polars 将所有 NaN 排在有限值之后。入队前统一表示，保证淘汰时使用同一排序键。
+        self.pending = value.map(|x| if x.is_nan() { f64::NAN } else { x });
+        self.replace_sorted(self.expired(), self.pending);
         if self.sorted.len() != self.width {
             return None;
         }
         Some(self.method.quantile(&self.sorted, self.quantile))
+    }
+
+    pub fn commit(&mut self) {
+        if self.queue.len() == self.width {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(self.pending.take());
+    }
+
+    pub fn discard(&mut self) {
+        self.replace_sorted(self.pending, self.expired());
+        self.pending = None;
     }
 }

@@ -102,6 +102,150 @@ fn limited_forward() -> CleanStep {
 }
 
 #[test]
+fn rejected_difference_keeps_the_last_accepted_forward_fill() {
+    let plan = CleanPlan::new(
+        Mode::Online,
+        vec![
+            CleanStep::Linear {
+                missing_threshold: 1.,
+                consider_trend: false,
+                limit_direction: its_preprocess::Direction::Forward,
+                limit: None,
+            },
+            CleanStep::Causal(Transform::Difference {
+                order: 1,
+                seasonal_periods: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let mut stream = plan.stream(&context()).unwrap();
+    assert_eq!(stream.update(Some(-f64::MAX)).unwrap().value, None);
+    assert_eq!(
+        stream.update(Some(f64::MAX)).unwrap_err().code,
+        "invalid_preprocess"
+    );
+    let next = stream.update(None).unwrap();
+    assert_eq!(next.value, Some(0.));
+    assert!(next.original_missing && next.filled);
+    assert_eq!(stream.update(Some(0.)).unwrap().value, Some(f64::MAX));
+}
+
+#[test]
+fn rejected_difference_does_not_evict_the_oldest_rolling_sample() {
+    let plan = CleanPlan::new(
+        Mode::Online,
+        vec![
+            CleanStep::Median {
+                window_size: 3,
+                center: false,
+                min_periods: None,
+            },
+            CleanStep::Causal(Transform::Difference {
+                order: 1,
+                seasonal_periods: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let ctx = context();
+    let mut stream = plan.stream(&ctx).unwrap();
+    let held = ctx.used_bytes();
+    for value in [-f64::MAX, -f64::MAX, f64::MAX] {
+        assert_eq!(stream.update(Some(value)).unwrap().value, None);
+    }
+    // 接受的窗口仍是 [-MAX, -MAX, MAX]，下一行移入 -MAX 后中位数不变。
+    assert_eq!(
+        stream.update(Some(f64::MAX)).unwrap_err().field,
+        "difference"
+    );
+    assert_eq!(stream.update(Some(-f64::MAX)).unwrap().value, Some(0.));
+    assert_eq!(stream.update(Some(0.)).unwrap().value, Some(f64::MAX));
+    assert_eq!(ctx.used_bytes(), held);
+    assert_eq!(ctx.peak_bytes(), held);
+    ctx.cancel();
+    assert_eq!(stream.update(None).unwrap_err().code, "cancelled");
+    assert_eq!(ctx.used_bytes(), 0);
+    assert_eq!(stream.update(None).unwrap_err().code, "cancelled");
+}
+
+#[test]
+fn rejected_second_difference_preserves_the_average_and_both_difference_levels() {
+    let max = f64::MAX;
+    for (average, prefix, rejected, expected) in [
+        (Transform::Simple { window: 2 }, [max, 0., -max], max, max),
+        (
+            Transform::Weighted {
+                weights: vec![1., 1.],
+            },
+            [max, 0., -max],
+            max,
+            max,
+        ),
+        (
+            Transform::Exponential {
+                alpha: 0.5,
+                adjust: false,
+            },
+            [0., 0., max],
+            -max,
+            -0.75 * max,
+        ),
+    ] {
+        let plan = CleanPlan::new(
+            Mode::Online,
+            vec![
+                CleanStep::Causal(average),
+                CleanStep::Causal(Transform::Difference {
+                    order: 2,
+                    seasonal_periods: None,
+                }),
+            ],
+        )
+        .unwrap();
+        let mut stream = plan.stream(&context()).unwrap();
+        for value in prefix {
+            stream.update(Some(value)).unwrap();
+        }
+        assert_eq!(
+            stream.update(Some(rejected)).unwrap_err().field,
+            "difference"
+        );
+        assert_eq!(stream.update(Some(0.)).unwrap().value, Some(expected));
+    }
+}
+
+#[test]
+fn rejected_row_keeps_the_seasonal_lag_and_the_previous_level() {
+    let plan = CleanPlan::new(
+        Mode::Online,
+        vec![
+            CleanStep::Causal(Transform::Difference {
+                order: 1,
+                seasonal_periods: Some(2),
+            }),
+            CleanStep::Causal(Transform::Difference {
+                order: 1,
+                seasonal_periods: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let mut stream = plan.stream(&context()).unwrap();
+    for value in [0., 0., 0., f64::MAX] {
+        assert_eq!(stream.update(Some(value)).unwrap().value, None);
+    }
+    assert_eq!(stream.update(Some(0.)).unwrap_err().field, "difference");
+    // 排除被拒的行后，季节差分依次为 MAX、0、-MAX。
+    for _ in 0..2 {
+        assert_eq!(
+            stream.update(Some(f64::MAX)).unwrap().value,
+            Some(-f64::MAX)
+        );
+    }
+}
+
+#[test]
 fn limited_forward_keeps_nan_windows_distinct_from_warmup() {
     let steps = vec![
         limited_forward(),

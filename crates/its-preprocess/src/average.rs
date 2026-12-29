@@ -98,16 +98,19 @@ impl Simple {
         }
     }
 
-    pub(super) fn update(
+    // 试算只改累加器，提交前保留原始窗口。拒绝后与重载一样按需重建。
+    pub(super) fn discard(&mut self) {
+        self.parts.clear();
+        self.blocks = 0;
+        self.nan_count = 0;
+    }
+
+    pub(super) fn prepare(
         &mut self,
         value: Option<f64>,
         window: usize,
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
-            self.values.clear();
-            self.parts.clear();
-            self.blocks = 0;
-            self.nan_count = 0;
             return Ok(None);
         };
         if window == 1 {
@@ -115,7 +118,11 @@ impl Simple {
         }
         if self.parts.is_empty() && self.nan_count == 0 {
             for &x in &self.values {
-                Self::add(&mut self.parts, &mut self.blocks, x);
+                if x.is_nan() {
+                    self.nan_count += 1;
+                } else {
+                    Self::add(&mut self.parts, &mut self.blocks, x);
+                }
             }
         }
         if value.is_nan() {
@@ -123,27 +130,35 @@ impl Simple {
         } else {
             Self::add(&mut self.parts, &mut self.blocks, value);
         }
-        let result = if self.values.len() + 1 == window {
-            let mean = if self.nan_count > 0 {
-                f64::NAN
-            } else {
-                finite(self.total()).inspect_err(|_| {
-                    self.parts.clear();
-                    self.blocks = 0;
-                })? / window as f64
-            };
+        if self.values.len() + 1 < window {
+            return Ok(None);
+        }
+        if self.nan_count > 0 {
+            return Ok(Some(f64::NAN));
+        }
+        Ok(Some(
+            finite(self.total()).inspect_err(|_| self.discard())? / window as f64,
+        ))
+    }
+
+    pub(super) fn commit(&mut self, value: Option<f64>, window: usize) {
+        let Some(value) = value else {
+            self.values.clear();
+            self.discard();
+            return;
+        };
+        if window == 1 {
+            return;
+        }
+        if self.values.len() + 1 == window {
             let expired = self.values.pop_front().unwrap();
             if expired.is_nan() {
                 self.nan_count -= 1;
             } else {
                 Self::add(&mut self.parts, &mut self.blocks, -expired);
             }
-            Some(mean)
-        } else {
-            None
-        };
+        }
         self.values.push_back(value);
-        Ok(result)
     }
 }
 
@@ -172,13 +187,12 @@ impl Weighted {
             && Self::new(weights).is_ok_and(|w| self.total_weight == w.total_weight)
     }
 
-    pub(super) fn update(
-        &mut self,
+    pub(super) fn prepare(
+        &self,
         value: Option<f64>,
         weights: &[f64],
     ) -> Result<Option<f64>, Error> {
         let Some(value) = value else {
-            self.values.clear();
             return Ok(None);
         };
         if weights.len() == 1 {
@@ -196,13 +210,25 @@ impl Weighted {
             if !mean.is_nan() || !(value.is_nan() || self.values.iter().any(|x| x.is_nan())) {
                 finite(mean)?;
             }
-            self.values.pop_front();
             Some(mean)
         } else {
             None
         };
-        self.values.push_back(value);
         Ok(result)
+    }
+
+    pub(super) fn commit(&mut self, value: Option<f64>, window: usize) {
+        let Some(value) = value else {
+            self.values.clear();
+            return;
+        };
+        if window == 1 {
+            return;
+        }
+        if self.values.len() + 1 == window {
+            self.values.pop_front();
+        }
+        self.values.push_back(value);
     }
 }
 
