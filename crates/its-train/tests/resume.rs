@@ -519,6 +519,60 @@ fn latest_score_cannot_beat_a_recorded_earlier_best() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn epoch_refuses_unrepresentable_steps_or_rng_before_shuffling()
+-> Result<(), Box<dyn std::error::Error>> {
+    let zeros = || -> candle_core::Result<Data> {
+        let batch = Batch {
+            input: Tensor::zeros((3, 2, 2), DType::F32, &Device::Cpu)?,
+            target: Tensor::zeros((3, 1, 2), DType::F32, &Device::Cpu)?,
+        };
+        Ok(Data {
+            train: batch,
+            validation: data()?.validation,
+        })
+    };
+    let run = RunContext::new(1 << 20, None);
+    for (batch_size, completed, steps) in
+        [(1, u64::MAX / 3, u64::MAX), (3, u64::MAX / 2, u64::MAX / 2)]
+    {
+        let settings = Settings {
+            batch_size,
+            momentum: 0.,
+            ..settings()
+        };
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let boundary = root.path().join("boundary");
+        let mut trainer = Trainer::new(&run, model()?, zeros()?, settings)?;
+        trainer.epoch(&run)?;
+        trainer.save(&original)?;
+        DLinear::load_training(&original, &config(), &run)?.restore(
+            |current, best, velocity, mut state| {
+                state["progress"]["epochs"] = completed.into();
+                state["progress"]["steps"] = steps.into();
+                state["rng"]["word_pos"] = (completed * 2).into();
+                state["sampler"]["next_epoch"] = (completed + 1).into();
+                state["selection"]["stale_epochs"] = (completed - 1).into();
+                current.save_training(&boundary, &best, &velocity, &state)
+            },
+        )?;
+        let mut restored = Trainer::resume(&run, &boundary, &config(), zeros()?, settings)?;
+        assert_eq!(restored.steps(), steps);
+        let attempt = RunContext::new(1 << 20, None);
+        assert_eq!(restored.epoch(&attempt).unwrap_err().field, "progress");
+        assert_eq!(attempt.peak_bytes(), 0);
+        assert_eq!(restored.steps(), steps);
+        let saved = root.path().join("unchanged");
+        restored.save(&saved)?;
+        assert_eq!(
+            Trainer::resume(&run, &saved, &config(), zeros()?, settings)?.steps(),
+            steps
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn plain_sgd_restores_without_inventing_momentum() -> Result<(), Box<dyn std::error::Error>> {
     let run = RunContext::new(1 << 20, None);
     let root = tempfile::tempdir()?;

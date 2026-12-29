@@ -247,6 +247,14 @@ impl Trainer {
         self.samples().div_ceil(self.settings.batch_size)
     }
 
+    // 每轮主随机流消耗两个 32 位字。提交和恢复共用同一组可序列化的计数器边界。
+    fn checked_position(&self, epochs: u64) -> Result<u64, Error> {
+        epochs
+            .checked_mul(self.batches() as u64)
+            .and_then(|_| epochs.checked_mul(2))
+            .ok_or_else(|| invalid("progress", "累计训练步数或随机流位置溢出"))
+    }
+
     pub fn steps(&self) -> u64 {
         self.completed * self.batches() as u64
     }
@@ -254,6 +262,8 @@ impl Trainer {
     /// 只提交完整轮次。模型和优化器共享只读旧张量，途中取消不会推进随机流或覆盖最佳结果。
     pub fn epoch(&mut self, run: &RunContext) -> Result<Epoch, Error> {
         run.check()?;
+        let number = self.completed + 1;
+        self.checked_position(number)?;
         let plan = workspace::epoch(
             self.model.config(),
             &self.data,
@@ -263,7 +273,6 @@ impl Trainer {
         )?;
         let mut workspace = Workspace::reserve(run, plan.peak)?;
         let permit = workspace.split_off(plan.result)?;
-        let number = self.completed + 1;
         let mut rng = self.rng.clone();
         let mut order: Vec<_> = (0..self.samples() as u32).collect();
         // 每轮恰好从主流取一个种子，洗牌所需随机字数不影响后续轮次。

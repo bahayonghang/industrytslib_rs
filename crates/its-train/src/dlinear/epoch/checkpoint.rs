@@ -61,10 +61,8 @@ impl Trainer {
                 };
                 let completed = integer("progress", "epochs")?;
                 let best_epoch = integer("selection", "best_epoch")?;
-                let position = integer("rng", "word_pos")?;
-                if !(1..=completed).contains(&best_epoch)
-                    || completed.checked_mul(2) != Some(position)
-                    || completed.checked_mul(trainer.batches() as u64).is_none()
+                let position = trainer.checked_position(completed)?;
+                if !(1..=completed).contains(&best_epoch) || integer("rng", "word_pos")? != position
                 {
                     return Err(invalid("progress", "轮次、随机流和训练步数不一致"));
                 }
