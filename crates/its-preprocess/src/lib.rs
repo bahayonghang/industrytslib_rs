@@ -3,6 +3,18 @@
 use its_core::Error;
 use serde::{Deserialize, Serialize};
 
+mod clean;
+pub use clean::{CleanPlan, CleanStep, Cleaned, Mode, OnlineCleaner};
+mod impute;
+pub use impute::Direction;
+mod outliers;
+pub use outliers::Detection;
+mod rolling;
+mod savgol;
+pub use savgol::Boundary;
+mod smooth;
+mod spline;
+pub use rolling::Interpolation;
 mod average;
 use average::{Exponential, Simple, Weighted};
 mod difference;
@@ -258,19 +270,7 @@ impl ColumnState {
                 History::Difference(diff),
             ) => diff.update(value, *order, *seasonal_periods)?,
             (Transform::ForwardFill { limit }, History::Forward { last, filled }) => {
-                if value.is_some() {
-                    *last = value;
-                    *filled = 0;
-                    value
-                } else if last.is_none() || limit.is_some_and(|n| *filled >= n) {
-                    None
-                } else {
-                    // 无上限时不需要维护可能无限增长的计数。
-                    if limit.is_some() {
-                        *filled += 1;
-                    }
-                    *last
-                }
+                impute::forward(last, filled, *limit, value)
             }
             _ => unreachable!("构造和重载时已验证变换与历史匹配"),
         };
