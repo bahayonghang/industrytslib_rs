@@ -186,6 +186,10 @@ with open(sys.argv[1], encoding="utf-8") as stream:
         "${tree[@]}" -d -e normal,build > "$out/$backend.duplicates.txt"
         check_dependencies "$out/$backend.normal-build.txt"
         "${cargo[@]}" test "${args[@]}" "${packages[@]}" --tests --examples
+        if [[ "$backend" == dlinear ]]; then
+            # 默认工作区关闭模型特性，无法覆盖训练结果和参数视图的编译期反例。
+            "${cargo[@]}" test "${args[@]}" "${packages[@]}" --doc
+        fi
     done
     grep -Eq '^[0-9]+faer ' "$out/ridge.normal-build.txt"
     grep -Eq '^[0-9]+candle-core ' "$out/dlinear.normal-build.txt"
