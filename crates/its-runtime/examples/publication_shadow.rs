@@ -7,7 +7,9 @@ use candle_core::{Device, Tensor};
 use its_core::RunContext;
 use its_models::dlinear::{Config, DLinear, Named};
 use its_models::ridge::{RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
-use its_runtime::publication::{Contract, LocalStore, Network, Predictor, Revision, Validation};
+use its_runtime::publication::{
+    Best, Contract, LocalStore, Network, Predictor, Revision, Validation,
+};
 use serde_json::json;
 
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -61,6 +63,36 @@ fn projection(weights: [f32; 2]) -> Result<DLinear> {
         );
     }
     Ok(DLinear::from_named(config(), parameters)?)
+}
+
+// 用相同的验证优胜者导出两个不同版本。谁先提交都不影响本次测试区的模型和评价。
+fn competing_writers(
+    store: &LocalStore,
+    old: &Revision,
+    winner: &Best<'_>,
+    sample: &[f64],
+    ctx: &RunContext,
+) -> Result<Revision> {
+    let left = store.prepare("left", winner, sample, ctx)?;
+    let right = store.prepare("right", winner, sample, ctx)?;
+    let ready = std::sync::Barrier::new(2);
+    let publish = |candidate| {
+        ready.wait();
+        store.publish(candidate, Some(old), ctx)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let task = scope.spawn(|| publish(&left));
+        let b = publish(&right);
+        (task.join().unwrap(), b)
+    });
+    match (a, b) {
+        (Ok(revision), Err(error)) | (Err(error), Ok(revision))
+            if error.code == "version_conflict" =>
+        {
+            Ok(revision)
+        }
+        _ => Err("两个写者必须恰好一次成功、一次版本冲突".into()),
+    }
 }
 
 fn replay(
@@ -119,6 +151,29 @@ fn replay(
     let current = store.bind(columns, sample, ctx)?;
     if current.revision() != &restored || current.predict(ctx)?.values() != before.values() {
         return Err("回滚未恢复原预测".into());
+    }
+    let active = competing_writers(&store, &restored, &winner, sample, ctx)?;
+    let version = active.version();
+    let pinned = store.bind_version(version, columns, sample, ctx)?;
+    if pinned.revision() != &active || current.predict(ctx)?.values() != before.values() {
+        return Err("竞争后的读者未绑定正确版本".into());
+    }
+    let expected = pinned.predict(ctx)?;
+    std::fs::remove_file(
+        root.join("versions")
+            .join(version)
+            .join(version)
+            .join("manifest.json"),
+    )?;
+    if store.bind_version(version, columns, sample, ctx).is_ok()
+        || pinned.predict(ctx)?.values() != expected.values()
+    {
+        return Err("指定损坏版本时替换了模型或改变了已绑定请求".into());
+    }
+    let recovered = store.rollback("baseline", &active, ctx)?;
+    let request = store.bind(columns, sample, ctx)?;
+    if request.revision() != &recovered || request.predict(ctx)?.values() != before.values() {
+        return Err("损坏版本回滚后无法复现原预测".into());
     }
     Ok((revision, loss / 8.))
 }
