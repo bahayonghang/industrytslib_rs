@@ -8,6 +8,10 @@ publish = false
 [features]
 default = []
 ridge = ["dep:its-ml", "its-ml/ridge", "serde_json/float_roundtrip"]
+dlinear = [
+    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/dlinear",
+    "dep:tempfile",
+]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }

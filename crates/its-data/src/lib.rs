@@ -11,6 +11,9 @@ pub trait HistorySource: Source {
 #[cfg(feature = "files")]
 pub mod files;
 
+#[cfg(feature = "influx")]
+pub mod influx;
+
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod sql;
 

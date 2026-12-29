@@ -7,6 +7,8 @@ use its_core::{Error, Object};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "dlinear")]
+pub mod dlinear;
 #[cfg(feature = "ridge")]
 pub mod ridge;
 
