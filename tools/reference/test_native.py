@@ -56,6 +56,26 @@ class NativeComparisonTest(unittest.TestCase):
                 self.assertEqual(status, 'failed')
                 self.assertEqual(error['first_difference'], expected)
 
+    def test_scan_uses_each_modes_block_starts_and_the_first_step_of_a_missing_group(self):
+        name = 'time_series:forecasting:MambaSimple'
+        def missing_gradients(out):
+            del out['whole']['scan_gradients']
+            out['whole']['state_gradients'][0][5][0][0] += 1.
+        def extra_block(out):
+            starts = out['whole']['block_initial_states'][0]
+            starts.append(starts[0])
+            out['whole']['states'][0][5][0][0] += 1.
+        def chunk_start(out):
+            out['chunk_diagnostic']['block_initial_states'][0][1][0][0] += 1.
+            out['chunk_diagnostic']['states'][0][5][0][0] += 1.
+        for change, first in [(missing_gradients, 'whole.scan_gradients'),
+                              (extra_block, 'whole.states[0][5][0][0]'),
+                              (chunk_start, 'chunk_diagnostic.block_initial_states[0][1][0][0]')]:
+            with self.subTest(first=first):
+                status, report = self.assess(name, 'selective_scan', change)
+                self.assertEqual(status, 'failed')
+                self.assertEqual(report['first_difference'], first)
+
     def test_missing_scan_fields_do_not_hide_an_earlier_discrepancy(self):
         name = 'time_series:forecasting:MambaSimple'
         for field in ('states', 'state_gradients'):

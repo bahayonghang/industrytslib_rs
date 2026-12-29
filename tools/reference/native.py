@@ -42,21 +42,24 @@ def workload(branch, inputs):
 
 def _scan_order(path, blocks):
     # A、D 不带时间轴。前向按采样步定位，反传先报告局部梯度，再看参数汇总。
-    if path in ('whole', 'chunk_diagnostic') or re.search(r'\.scan_inputs(?:$|\.[AD](?:\[|$))', path):
+    mode, _, tensor = path.partition('.')
+    name, _, axes = tensor.partition('[')
+    field, _, member = name.partition('.')
+    if not field or field == 'scan_inputs' and member in ('', 'A', 'D'):
         return 0, -1, 0
-    match = re.search(r'\.(scan_(?:inputs|gradients)\.(?:u|B|C|delta)|block_initial_states|states|'
-                      r'prediction|state_gradients|input_gradient)(?:\[0\]\[(\d+)\]|\[0\]$|$)', path)
-    if match:
-        field, index = match.groups()
-        step = int(index) if index is not None else 0
-        if field == 'block_initial_states':
-            return 0, sum(blocks[:step]), 0
-        if 'gradient' in field:
-            return 2, step, 0 if field == 'state_gradients' else 1
-        return 0, step, {'states': 2, 'prediction': 3}.get(field, 1)
-    if '.final_state' in path or '.loss' in path:
-        return 1, 0, int('.loss' in path)
-    return 3, 0, int('.updated_weights' in path)
+    # 整组缺失时，以组内最早的采样步为准。两个模式使用各自的块起点。
+    index = re.match(r'0\]\[(\d+)\]', axes)
+    step = int(index[1]) if index else 0
+    if field == 'block_initial_states':
+        lengths = (sum(blocks),) if mode == 'whole' else blocks
+        return 0, sum(lengths[:step]), 0
+    if field in ('scan_inputs', 'states', 'prediction'):
+        return 0, step, {'scan_inputs': 1, 'states': 2, 'prediction': 3}[field]
+    if field in ('final_state', 'loss'):
+        return 1, 0, int(field == 'loss')
+    if field in ('state_gradients', 'scan_gradients', 'input_gradient') and member not in ('A', 'D'):
+        return 2, step, int(field != 'state_gradients')
+    return 3, 0, int(field == 'updated_weights')
 
 
 def evaluate(book, name, branch, scenario, case, outputs, stamp):
