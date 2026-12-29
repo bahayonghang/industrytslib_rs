@@ -65,12 +65,36 @@ pub(crate) fn offset(time: i64, origin: i64) -> Result<f64, Error> {
     Ok(value)
 }
 
-// TwoDiff：两个可表示坐标相减也可能丢失低位，保留舍入余量参与加权。
-fn difference(x: f64, y: f64) -> (f64, f64) {
-    let high = x - y;
-    let part = x - high;
-    let low = (x - (high + part)) + (part - y);
-    (high, low)
+// 四个乘积各拆成高、低两项。用 FastTwoSum 从小到大合并，保留每次相加的
+// 舍入余量，直到全部抵消结束。每项至多增加一个分量，整个过程只用栈空间。
+fn sum_products(terms: [(f64, f64); 4]) -> f64 {
+    let mut parts = [0_f64; 8];
+    let mut len = 0;
+    for (x, y) in terms {
+        let product = x * y;
+        for mut high in [product, x.mul_add(y, -product)] {
+            if high == 0. {
+                continue;
+            }
+            let mut kept = 0;
+            for i in 0..len {
+                let mut part = parts[i];
+                if high.abs() < part.abs() {
+                    std::mem::swap(&mut high, &mut part);
+                }
+                let sum = high + part;
+                let low = part - (sum - high);
+                if low != 0. {
+                    parts[kept] = low;
+                    kept += 1;
+                }
+                high = sum;
+            }
+            parts[kept] = high;
+            len = kept + 1;
+        }
+    }
+    parts[..len].iter().sum()
 }
 
 // 线性插补和 de Boor 递推共用两端的直接距离，不从已舍入的比例反推另一端。
@@ -97,14 +121,11 @@ pub(crate) fn blend(left: f64, right: f64, x: f64, a: f64, b: f64) -> f64 {
     } else {
         1.
     };
-    let (from_left, left_tail) = difference(x, left);
-    let (from_right, right_tail) = difference(right, x);
-    // 异号内插或区间外推可能发生抵消。先补回乘积和距离的低位，最后才归一化。
+    // 异号内插或区间外推可能发生抵消。展开 a(right - x) + b(x - left)，
+    // 不先把两端距离各自舍入为一个浮点数。
     let a = a * scale;
     let b = b * scale;
-    let product = from_left * b;
-    let sum = from_right.mul_add(a, product) + from_left.mul_add(b, -product);
-    (sum + right_tail.mul_add(a, left_tail * b)) / (span * scale)
+    sum_products([(a, right), (-a, x), (b, x), (-b, left)]) / (span * scale)
 }
 
 pub(crate) fn linear(

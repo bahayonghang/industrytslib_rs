@@ -621,6 +621,44 @@ fn time_interpolators() -> [CleanStep; 2] {
 }
 
 #[test]
+fn spline_keeps_adjacent_extrapolations_when_both_distances_round() {
+    // 两点确定 y = s - 1 - t，最后两刻须分开。
+    let s = 1_i64 << 54;
+    let [_, spline] = time_interpolators();
+    let plan = CleanPlan::new(Mode::Offline, vec![spline]).unwrap();
+    let out = plan
+        .run(
+            &context(),
+            Some(&[0, 1, 3, s - 1, s]),
+            vec![None, Some((s - 2) as f64), Some((s - 4) as f64), None, None],
+        )
+        .unwrap();
+    assert_eq!(&out.values()[3..], &[Some(0.), Some(-1.)]);
+    assert_eq!(out.filled(), [true, false, false, true, true]);
+}
+
+#[test]
+fn extrapolated_zero_keeps_both_product_remainders_in_either_direction() {
+    // y = (4h - t) / 5。反转时间轴后在左侧求同一零点。
+    let h = 1_i64 << 53;
+    let [_, spline] = time_interpolators();
+    let plan = CleanPlan::new(Mode::Offline, vec![spline]).unwrap();
+    for direction in [1, -1] {
+        let mut times = [-4 * h, -h + 5, -h + 70, 4 * h];
+        let mut values = vec![None, Some((h - 1) as f64), Some((h - 14) as f64), None];
+        if direction < 0 {
+            times = times.map(|t| -t);
+            times.reverse();
+            values.reverse();
+        }
+        let out = plan.run(&context(), Some(&times), values).unwrap();
+        let end = if direction > 0 { 3 } else { 0 };
+        assert_eq!(out.values()[end], Some(0.));
+        assert!(out.filled()[end]);
+    }
+}
+
+#[test]
 fn long_gap_keeps_neighboring_ticks_distinct_across_zero() {
     let a = 3_i64 << 51;
     let times = [0, a + 1, a + 2, 2 * a];
