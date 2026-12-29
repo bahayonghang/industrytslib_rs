@@ -5,9 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+ridge = ["dep:its-ml", "its-ml/ridge", "serde_json/float_roundtrip"]
+
 [dependencies]
 its-core.workspace = true
+its-ml = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 sha2.workspace = true
+
+[[example]]
+name = "ridge_reference"
+required-features = ["ridge"]

@@ -7,6 +7,9 @@ use its_core::{Error, Object};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "ridge")]
+pub mod ridge;
+
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -322,6 +325,10 @@ fn check_files(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
 
 /// 在读取模型之前检查指定的不可变目录，不反序列化模型和训练状态。
 pub fn check_package(directory: &Path, expected: &Expected<'_>) -> Result<(), Error> {
+    checked_manifest(directory, expected).map(|_| ())
+}
+
+fn checked_manifest(directory: &Path, expected: &Expected<'_>) -> Result<Manifest, Error> {
     let path = directory.join(MANIFEST);
     let file = open_file(&path, MANIFEST)?;
     let mut input = serde_json::Deserializer::from_reader(BufReader::new(file));
@@ -331,5 +338,6 @@ pub fn check_package(directory: &Path, expected: &Expected<'_>) -> Result<(), Er
         .end()
         .map_err(|e| json_error(MANIFEST, "清单末尾存在多余内容", &e))?;
     manifest.compatible(expected)?;
-    check_files(directory, &manifest)
+    check_files(directory, &manifest)?;
+    Ok(manifest)
 }
