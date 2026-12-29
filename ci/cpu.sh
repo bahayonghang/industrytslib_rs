@@ -176,9 +176,9 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     for backend in ridge dlinear; do
         local packages
         if [[ "$backend" == ridge ]]; then
-            packages=(-p its-ml -p its-models --features its-models/ridge)
+            packages=(-p its-ml -p its-models -p its-runtime --features its-runtime/ridge)
         else
-            packages=(-p its-nn -p its-models -p its-train --features its-train/dlinear)
+            packages=(-p its-nn -p its-models -p its-train -p its-runtime --features its-train/dlinear,its-runtime/dlinear)
         fi
         tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${packages[@]}")
         "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$backend.normal-build.txt"
@@ -209,6 +209,19 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     "$python" -B -S tools/reference/evidence.py
     (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
+
+    # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
+    local publication=(-p its-runtime --no-default-features --features ridge,dlinear --locked --target "$target")
+    tree=("${cargo[@]}" tree "${publication[@]}")
+    "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/publication.normal-build.txt"
+    "${tree[@]}" -e features > "$out/publication.features.txt"
+    "${tree[@]}" -d -e normal,build > "$out/publication.duplicates.txt"
+    check_dependencies "$out/publication.normal-build.txt"
+    "${cargo[@]}" build "${publication[@]}" --target-dir "$artifacts" --release --example publication_shadow
+    "$python" -B -S tools/reference/capture_publication.py --output "$out/publication"
+    check_linkage "$bin/publication_shadow$suffix" publication_shadow
+    check_linkage "$bin/../its-verify$suffix" its-verify
+    "$python" -B -S tools/reference/publication_shadow.py --output "$out/publication-shadow.json"
 }
 
 verify 2>&1 | tee "$out/verify.log"
