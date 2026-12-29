@@ -1,7 +1,7 @@
 //! Ridge 的单源时序适配。窗口维序为样本、时间、通道，矩阵按行展平。
 
 use its_core::{Error, MemoryPermit, RunContext};
-use its_ml::ridge::{Matrix, Ridge, Values};
+use its_ml::ridge::{Matrix, Ridge, Values, column_mean};
 use serde::{Deserialize, Serialize};
 
 mod package;
@@ -35,7 +35,7 @@ pub enum Space {
     Standardized,
 }
 
-/// 按输入列顺序保存总体标准差，拟合区间为左闭右开行号。
+/// 按输入列顺序保存总体标准差（近常量列取 1），拟合区间为左闭右开行号。
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Standardize {
@@ -99,36 +99,43 @@ impl Standardize {
             .filter(|rows| !rows.is_empty())
             .ok_or_else(|| invalid("fit_range", "训练区为空或越界"))?;
         let width = training[0].len();
+        for block in training.chunks(4096) {
+            ctx.check()?;
+            if width == 0 || block.iter().any(|row| row.len() != width) {
+                return Err(invalid("columns", "训练区列数为空或不一致"));
+            }
+        }
         let permit = ctx.reserve(
             width
                 .checked_mul(2 * size_of::<f64>())
                 .ok_or_else(overflow)?,
         )?;
-        let mut mean = vec![0.; width];
-        let mut scale = vec![0.; width];
-        for (i, row) in training.iter().enumerate() {
-            ctx.check()?;
-            if width == 0 || row.len() != width {
-                return Err(invalid("columns", "训练区列数为空或不一致"));
-            }
-            for (j, &value) in row.iter().enumerate() {
-                if j.is_multiple_of(4096) {
+        let mut mean = Vec::with_capacity(width);
+        let mut scale = Vec::with_capacity(width);
+        let n = training.len() as f64;
+        let roundoff = n * f64::EPSILON;
+        for j in 0..width {
+            let column = training.iter().map(|row| row[j]);
+            let center = column_mean(column.clone(), ctx)?;
+            let mut residual = 0.;
+            let mut squares = 0.;
+            for (i, value) in column.enumerate() {
+                if i.is_multiple_of(4096) {
                     ctx.check()?;
                 }
-                let delta = value - mean[j];
-                mean[j] += delta / (i + 1) as f64;
-                scale[j] += delta * (value - mean[j]);
+                let delta = value - center;
+                residual += delta;
+                squares += delta * delta;
             }
-        }
-        for (i, s) in scale.iter_mut().enumerate() {
-            if i.is_multiple_of(4096) {
-                ctx.check()?;
-            }
-            *s = if *s == 0. {
+            // 均值舍入使离差和不再为零，按 StandardScaler 的两遍算法修正总体方差。
+            let variance = (squares - residual * residual / n) / n;
+            let bound = roundoff * variance + (roundoff * center).powi(2);
+            mean.push(center);
+            scale.push(if variance.is_finite() && variance <= bound {
                 1.
             } else {
-                (*s / training.len() as f64).sqrt()
-            };
+                variance.sqrt()
+            });
         }
         let transform = Self {
             fit_range,

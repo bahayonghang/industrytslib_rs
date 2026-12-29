@@ -15,6 +15,34 @@ fn invalid(field: &str, reason: &str) -> Error {
     Error::new("invalid_ridge", field, "Ridge", reason)
 }
 
+/// 供矩阵中心化和训练区标准化共用，不分配列副本。
+pub fn column_mean(
+    values: impl ExactSizeIterator<Item = f64>,
+    ctx: &RunContext,
+) -> Result<f64, Error> {
+    let count = values.len() as f64;
+    let mut sum = 0_f64;
+    let mut correction = 0.;
+    for (i, value) in values.enumerate() {
+        checkpoint(i, ctx)?;
+        // Neumaier 补偿求和，保留大偏置列逐行累加丢失的低位。
+        let next = sum + value;
+        correction += if sum.abs() >= value.abs() {
+            (sum - next) + value
+        } else {
+            (value - next) + sum
+        };
+        sum = next;
+    }
+    // 先除再补回余数，避免把补偿加回大数时再次舍入，使常量列产生伪秩。
+    let mean = sum / count;
+    let mean = mean + ((-mean).mul_add(count, sum) + correction) / count;
+    if !mean.is_finite() {
+        return Err(invalid("mean", "列均值不是有限数"));
+    }
+    Ok(mean)
+}
+
 /// 非空、行连续的有限数矩阵；借用调用方提供的展平样本。
 #[derive(Debug, Clone, Copy)]
 pub struct Matrix<'a> {
@@ -43,18 +71,15 @@ impl<'a> Matrix<'a> {
 
     fn centered(self, ctx: &RunContext) -> Result<(Vec<f64>, Vec<f64>), Error> {
         ctx.check()?;
-        let mut means = vec![0.; self.cols];
-        for (i, &value) in self.data.iter().enumerate() {
-            checkpoint(i, ctx)?;
-            means[i % self.cols] += value;
-        }
-        let rows = self.view().nrows();
+        let mut means = Vec::with_capacity(self.cols);
         let mut centered = Vec::with_capacity(self.data.len());
-        for (j, mean) in means.iter_mut().enumerate() {
-            *mean /= rows as f64;
-            for row in self.data.chunks_exact(self.cols) {
+        for j in 0..self.cols {
+            let column = self.data.chunks_exact(self.cols).map(|row| row[j]);
+            let mean = column_mean(column.clone(), ctx)?;
+            means.push(mean);
+            for value in column {
                 checkpoint(centered.len(), ctx)?;
-                let value = row[j] - *mean;
+                let value = value - mean;
                 if !value.is_finite() {
                     return Err(invalid("data", "中心化结果超出有限数范围"));
                 }

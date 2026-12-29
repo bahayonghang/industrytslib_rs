@@ -58,6 +58,52 @@ fn standardization_and_flattening_hold_permits_and_fit_honors_deadlines() {
 }
 
 #[test]
+fn large_offset_population_scale_is_independent_of_row_order() {
+    let a = 4_503_599_627_370_496.;
+    let rows = [
+        vec![f64::NAN],
+        vec![a, a + 7.],
+        vec![a + 7., a],
+        vec![f64::INFINITY],
+    ];
+    let ctx = RunContext::new(4 * size_of::<f64>(), None);
+    let fitted = Standardize::fit(&rows, [1, 3], &ctx).unwrap();
+    // 两列互为逆序。真实均值 a + 3.5 不可表示，但总体标准差可以精确表示。
+    assert_eq!(fitted.mean, [a + 4.; 2]);
+    assert_eq!(fitted.scale, [3.5; 2]);
+}
+
+#[test]
+fn near_constant_scale_matches_standard_scaler_at_the_roundoff_bound() {
+    let a = 4_503_599_627_370_496.;
+    let mut rows = [vec![a; 3], vec![a + 3., a + 4., a + 5.]];
+    let ctx = RunContext::new(6 * size_of::<f64>(), None);
+    for _ in 0..2 {
+        let fitted = Standardize::fit(&rows, [0, 2], &ctx).unwrap();
+        // sklearn StandardScaler：方差为 2.25、4、6.25，前两列按近常量处理。
+        assert_eq!(fitted.scale, [1., 1., 2.5]);
+        rows.reverse();
+    }
+}
+
+#[test]
+fn non_finite_training_statistics_cannot_be_treated_as_constant() {
+    let ctx = RunContext::new(2 * size_of::<f64>(), None);
+    for (values, field) in [
+        ([0., f64::NAN], "mean"),
+        ([0., f64::INFINITY], "mean"),
+        ([1e180, 2e180], "scale"),
+    ] {
+        let rows = values.map(|value| vec![value]);
+        assert_eq!(
+            Standardize::fit(&rows, [0, 2], &ctx).unwrap_err().field,
+            field
+        );
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
 fn trained_on_only_the_requested_rows_and_the_last_steps_in_target_order() {
     let mut raw = [vec![0., 9.], vec![2., 12.], vec![4., 12.], vec![8., 0.]];
     let ctx = RunContext::new(1 << 20, None);

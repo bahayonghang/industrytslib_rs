@@ -83,6 +83,19 @@ fn close(actual: &[f64], expected: &[f64]) {
 }
 
 #[test]
+fn constant_large_feature_and_label_have_zero_rank_and_exact_intercept() {
+    let ctx = RunContext::new(1 << 20, None);
+    let constant = 4_503_599_627_370_499.;
+    let data = [constant; 16];
+    let column = Matrix::new(&data, 1, &ctx).unwrap();
+    let model = Ridge::fit(column, column, 1., true, &ctx).unwrap();
+    assert_eq!(model.coefficients()[0], [0.]);
+    assert_eq!(model.intercept(), [constant]);
+    let zero = Matrix::new(&[0.], 1, &ctx).unwrap();
+    assert_eq!(*model.predict(zero, &ctx).unwrap(), [constant]);
+}
+
+#[test]
 fn duplicated_features_share_penalty_but_intercepts_are_unpenalized() {
     // 中心化后两列都是 [-1, 0, 1]，正则项取 2，法方程每行之和为 6。
     let ctx = RunContext::new(1 << 20, None);
