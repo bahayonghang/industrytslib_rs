@@ -351,9 +351,9 @@ impl CleanPlan {
                         if i.is_multiple_of(1024) {
                             ctx.check()?;
                         }
-                        let next = stage.update(values[i], &mut filled[i])?;
-                        if i >= shift {
-                            values[i - shift] = next;
+                        let next = stage.update(values[i])?;
+                        if let Some(row) = i.checked_sub(shift) {
+                            replace(&mut values[row], next, &mut filled[row]);
                         }
                     }
                     values[rows.saturating_sub(shift)..].fill(None);
@@ -385,6 +385,12 @@ fn input_missing(value: Option<f64>, causal: bool) -> Result<bool, Error> {
     Ok(value.is_none_or(f64::is_nan))
 }
 
+// 居中窗口在右端采样到达后才写回。应比较输出时间格的旧值，而不是这次送入的采样。
+fn replace(value: &mut Option<f64>, next: Option<f64>, filled: &mut bool) {
+    *filled |= value.is_none_or(f64::is_nan) && next.is_some_and(f64::is_finite);
+    *value = next;
+}
+
 impl OnlineCleaner {
     pub fn update(&mut self, mut value: Option<f64>) -> Result<Point, Error> {
         let result = self.ctx.check().and_then(|()| {
@@ -394,7 +400,8 @@ impl OnlineCleaner {
             let mut filled = false;
             for stage in stages {
                 self.ctx.check()?;
-                value = stage.update(value, &mut filled)?;
+                let next = stage.update(value)?;
+                replace(&mut value, next, &mut filled);
             }
             self.ctx.check()?;
             Ok(Point {
@@ -448,24 +455,22 @@ impl Stage {
         }
     }
 
-    fn update(&mut self, value: Option<f64>, filled: &mut bool) -> Result<Option<f64>, Error> {
-        let next = match self {
-            Self::Causal(state) => state.advance(value)?,
+    fn update(&mut self, value: Option<f64>) -> Result<Option<f64>, Error> {
+        match self {
+            Self::Causal(state) => state.advance(value),
             Self::Forward {
                 last,
                 filled,
                 limit,
             } => {
                 let next = impute::forward(last, filled, *limit, value);
-                if limit.is_some() {
+                Ok(if limit.is_some() {
                     Some(next.unwrap_or(f64::NAN))
                 } else {
                     next
-                }
+                })
             }
-            Self::Rolling(window) => return Ok(window.push(value)),
-        };
-        *filled |= value.is_none() && next.is_some_and(f64::is_finite);
-        Ok(next)
+            Self::Rolling(window) => Ok(window.push(value)),
+        }
     }
 }

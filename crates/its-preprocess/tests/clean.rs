@@ -304,6 +304,52 @@ fn online_median_after_forward_fill_matches_stream_without_future_rows() {
 }
 
 #[test]
+fn rolling_marks_the_output_time_only_when_a_missing_value_becomes_finite() {
+    let steps = |center| {
+        [
+            CleanStep::Median {
+                window_size: 3,
+                center,
+                min_periods: None,
+            },
+            CleanStep::Quantile {
+                window_size: 3,
+                center,
+                min_periods: None,
+                quantile: 0.25,
+                interpolation: its_preprocess::Interpolation::Higher,
+            },
+        ]
+    };
+    let nan = Some(f64::NAN);
+    for step in steps(false) {
+        let plan = CleanPlan::new(Mode::Online, vec![step]).unwrap();
+        let input = [Some(1.), Some(2.), nan, Some(3.), None, nan];
+        let batch = plan.run(&context(), None, input.to_vec()).unwrap();
+        assert_eq!(
+            batch.values(),
+            &[None, None, Some(2.), Some(3.), None, None]
+        );
+        assert_eq!(batch.filled(), &[false, false, true, false, false, false]);
+        let mut stream = plan.stream(&context()).unwrap();
+        for (i, value) in input.into_iter().enumerate() {
+            let point = stream.update(value).unwrap();
+            assert_eq!(point.value, batch.values()[i]);
+            assert_eq!(point.filled, batch.filled()[i]);
+            assert_eq!(point.original_missing, batch.original_missing()[i]);
+        }
+    }
+    for step in steps(true) {
+        let plan = CleanPlan::new(Mode::Offline, vec![step]).unwrap();
+        let input = vec![Some(1.), nan, Some(2.), Some(3.), nan];
+        let out = plan.run(&context(), None, input).unwrap();
+        assert_eq!(out.values(), &[None, Some(2.), Some(3.), Some(3.), None]);
+        assert_eq!(out.original_missing(), &[false, true, false, false, true]);
+        assert_eq!(out.filled(), &[false, true, false, false, false]);
+    }
+}
+
+#[test]
 fn quantiles_keep_full_window_alignment_even_with_min_periods() {
     use its_preprocess::Interpolation::*;
     let step = |center, interpolation| CleanStep::Quantile {
