@@ -47,6 +47,42 @@ fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn training_rejects_duplicate_keys_at_any_depth() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    for (name, bytes) in [
+        (
+            "config",
+            br#"{"device":"private-device","device":"cpu"}"#.as_slice(),
+        ),
+        ("progress", br#"{"runs":[{"epoch":1,"\u0065poch":2}]}"#),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().join("run");
+        let config = checkpoint(&directory)?;
+        let path = directory.join(MANIFEST);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let file = &mut manifest["training_state"][name];
+        let mut digest = String::new();
+        for byte in Sha256::digest(bytes) {
+            write!(digest, "{byte:02x}")?;
+        }
+        file["length"] = json!(bytes.len());
+        file["sha256"] = json!(digest);
+        fs::write(directory.join(format!("{name}.json")), bytes)?;
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let err = DLinear::load_training(&directory, &config)
+            .err()
+            .expect("重复键不能由末项静默覆盖");
+        assert_eq!((err.code, err.field.as_str()), ("invalid_package", name));
+        assert_eq!(err.origin, format!("{name}.json"));
+        assert!(!err.to_string().contains("private-device"));
+    }
+    Ok(())
+}
+
+#[test]
 fn training_uses_the_original_checked_manifest() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let directory = temp.path().join("run");

@@ -3,12 +3,14 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
 
-use its_core::{Error, Object};
+use its_core::{Error, MemoryPermit, Object, RunContext};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "dlinear")]
 pub mod dlinear;
+#[cfg(any(feature = "ridge", feature = "dlinear"))]
+mod payload;
 #[cfg(feature = "ridge")]
 pub mod ridge;
 
@@ -225,42 +227,65 @@ fn open_file(path: &Path, field: &str) -> Result<File, Error> {
 }
 
 impl FileSpec {
-    fn verify(&self, mut file: File, field: &str) -> Result<(), Error> {
-        let io_error = |e: std::io::Error| invalid(format!("{field}.path"), e.to_string());
+    fn verify(
+        &self,
+        mut file: File,
+        field: Option<&str>,
+        ctx: Option<&RunContext>,
+        mut output: Option<&mut Vec<u8>>,
+    ) -> Result<(), Error> {
+        let error = |part: &str, reason: &str| match field {
+            Some(field) => invalid(format!("{field}.{part}"), reason),
+            None => Error::new("invalid_package", part, &self.path, reason),
+        };
+        let io_error = |e: std::io::Error| error("path", &e.to_string());
         if self.length == 0 || file.metadata().map_err(io_error)?.len() != self.length {
-            return Err(invalid(format!("{field}.length"), "文件为空或长度不符"));
+            return Err(error("length", "文件为空或长度不符"));
         }
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid(format!("{field}.sha256"), "需要 64 位十六进制摘要"));
+            return Err(error("sha256", "需要 64 位十六进制摘要"));
         }
 
         let mut sha = Sha256::new();
         let mut buffer = [0u8; 32 * 1024];
-        let mut total = 0;
+        let mut remaining = self.length;
         loop {
-            match file.read(&mut buffer) {
+            if let Some(ctx) = ctx {
+                ctx.check()?;
+            }
+            let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+            match file.read(&mut buffer[..limit]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    total += n as u64;
+                    remaining = remaining
+                        .checked_sub(n as u64)
+                        .ok_or_else(|| error("length", "读取期间文件长度改变"))?;
                     sha.update(&buffer[..n]);
+                    if let Some(bytes) = &mut output {
+                        bytes.extend_from_slice(&buffer[..n]);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(io_error(e)),
             }
         }
-        if total != self.length {
-            return Err(invalid(format!("{field}.length"), "读取期间文件长度改变"));
+        if remaining != 0 {
+            return Err(error("length", "读取期间文件长度改变"));
         }
         for (i, &byte) in sha.finalize().iter().enumerate() {
             if u8::from_str_radix(&self.sha256[2 * i..2 * i + 2], 16) != Ok(byte) {
-                return Err(invalid(format!("{field}.sha256"), "文件摘要不符"));
+                return Err(error("sha256", "文件摘要不符"));
             }
         }
         Ok(())
     }
 }
 
-fn check_files(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
+fn check_files(
+    directory: &Path,
+    manifest: &Manifest,
+    ctx: Option<&RunContext>,
+) -> Result<(), Error> {
     let mut files = HashSet::from([directory.join(MANIFEST)]);
     let mut dirs = HashSet::from([directory.to_owned()]);
     let mut check = |field: &str, Object(spec): &Object<FileSpec>| {
@@ -282,7 +307,7 @@ fn check_files(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
         if files.contains(&path) {
             return Err(invalid(key, "文件已被其他项占用"));
         }
-        spec.verify(open_file(&path, &key)?, field)?;
+        spec.verify(open_file(&path, &key)?, Some(field), ctx, None)?;
         files.insert(path);
         Ok(())
     };
@@ -313,6 +338,9 @@ fn check_files(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
     let io_error = |e: std::io::Error| invalid("files", e.to_string());
     for dir in &dirs {
         for entry in fs::read_dir(dir).map_err(io_error)? {
+            if let Some(ctx) = ctx {
+                ctx.check()?;
+            }
             let path = entry.map_err(io_error)?.path();
             if !files.remove(&path) && !dirs.contains(&path) {
                 return Err(invalid("files", "包中包含未声明的文件或目录"));
@@ -327,19 +355,50 @@ fn check_files(directory: &Path, manifest: &Manifest) -> Result<(), Error> {
 
 /// 在读取模型之前检查指定的不可变目录，不反序列化模型和训练状态。
 pub fn check_package(directory: &Path, expected: &Expected<'_>) -> Result<(), Error> {
-    checked_manifest(directory, expected).map(|_| ())
+    checked_manifest(directory, expected, None).map(|_| ())
 }
 
-fn checked_manifest(directory: &Path, expected: &Expected<'_>) -> Result<Manifest, Error> {
+fn checked_manifest(
+    directory: &Path,
+    expected: &Expected<'_>,
+    ctx: Option<&RunContext>,
+) -> Result<(Manifest, Option<MemoryPermit>), Error> {
     let path = directory.join(MANIFEST);
     let file = open_file(&path, MANIFEST)?;
-    let mut input = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let len = file
+        .metadata()
+        .map_err(|e| invalid(MANIFEST, e.to_string()))?
+        .len();
+    let permit = ctx
+        .map(|ctx| {
+            // 最密的字符串列表每个元素至少占两个引号和分隔符，预留扩容、解码和路径集合。
+            let bytes = usize::try_from(len)
+                .ok()
+                .and_then(|n| n.checked_mul(2 * size_of::<String>()))
+                .and_then(|n| n.checked_add(8192))
+                .ok_or_else(|| invalid(MANIFEST, "清单大小溢出"))?;
+            ctx.reserve(bytes)
+        })
+        .transpose()?;
+    // 限定预留时看到的长度，多读一字节以区别正常 EOF 与并发追加。
+    let mut source = file.take(
+        len.checked_add(1)
+            .ok_or_else(|| invalid(MANIFEST, "清单大小溢出"))?,
+    );
+    let mut input =
+        serde_json::Deserializer::from_reader(BufReader::with_capacity(8192, &mut source));
     let Object(manifest): Object<Manifest> =
         serde_path_to_error::deserialize(&mut input).map_err(parse_error)?;
     input
         .end()
         .map_err(|e| json_error(MANIFEST, "清单末尾存在多余内容", &e))?;
+    if source.limit() != 1 {
+        return Err(invalid(MANIFEST, "读取期间清单长度改变"));
+    }
+    if let Some(ctx) = ctx {
+        ctx.check()?;
+    }
     manifest.compatible(expected)?;
-    check_files(directory, &manifest)?;
-    Ok(manifest)
+    check_files(directory, &manifest, ctx)?;
+    Ok((manifest, permit))
 }

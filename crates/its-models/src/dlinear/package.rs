@@ -1,16 +1,17 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::Path;
 
 use its_core::{Error, Object};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{Config, DLinear, ID, Named};
 use crate::{
     Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
-    metadata, open_file, parse_error,
+    parse_error,
+    payload::{encode, payload, write},
 };
+
+mod state;
 
 #[cfg(test)]
 mod tests;
@@ -19,49 +20,8 @@ fn io(error: std::io::Error) -> Error {
     invalid("directory", error.to_string())
 }
 
-fn encode(field: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(value).map_err(|_| invalid(field, "无法编码 JSON"))
-}
-
-// 预验只冻结清单，不冻结文件。限读到声明长度再多一个字节，只解码本次核验的缓冲区。
-fn payload(directory: &Path, spec: &FileSpec) -> Result<Vec<u8>, Error> {
-    let error =
-        |field: &str, reason: &str| Error::new("invalid_package", field, &spec.path, reason);
-    let mut path = directory.to_owned();
-    let mut parts = spec.path.split('/').peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        if parts.peek().is_some() && !metadata(&path, &spec.path)?.is_dir() {
-            return Err(error("path", "路径中存在链接或非目录项"));
-        }
-    }
-    let file = open_file(&path, &spec.path)?;
-    let limit = spec
-        .length
-        .checked_add(1)
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| error("length", "文件长度超出可读取范围"))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(limit)
-        .map_err(|_| error("length", "无法分配文件缓冲区"))?;
-    file.take(limit as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| error("path", &e.to_string()))?;
-    if bytes.len() as u64 != spec.length {
-        return Err(error("length", "文件长度与清单不符"));
-    }
-    // checked_manifest 已检查摘要是 64 位十六进制，大小写均可。
-    for (i, &byte) in Sha256::digest(&bytes).iter().enumerate() {
-        if u8::from_str_radix(&spec.sha256[2 * i..2 * i + 2], 16) != Ok(byte) {
-            return Err(error("sha256", "文件摘要与清单不符"));
-        }
-    }
-    Ok(bytes)
-}
-
 fn structure(directory: &Path, file: &FileSpec) -> Result<Config, Error> {
-    let bytes = payload(directory, file)?;
+    let bytes = payload(directory, file, None)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
     let Object(config) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
         let mut error = parse_error(e);
@@ -88,7 +48,7 @@ fn load_model(
     field: &str,
     config: Config,
 ) -> Result<DLinear, Error> {
-    let bytes = payload(directory, file)?;
+    let bytes = payload(directory, file, None)?;
     DLinear::decode(config, &bytes).map_err(|_| {
         Error::new(
             "invalid_package",
@@ -97,18 +57,6 @@ fn load_model(
             "权重格式、参数名称、维度或数值无效",
         )
     })
-}
-
-fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
-    let mut file = File::create_new(dir.join(name)).map_err(io)?;
-    file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)?;
-    use std::fmt::Write as _;
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(digest, "{byte:02x}").expect("写入字符串不会失败");
-    }
-    Ok(json!({"path":name, "length":bytes.len(), "sha256":digest}))
 }
 
 fn identity(directory: &Path) -> Result<&str, Error> {
@@ -260,7 +208,7 @@ impl DLinear {
             .training_state
             .ok_or_else(|| invalid("training_state", "缺少训练状态"))?;
         let velocity = candle_core::safetensors::load_buffer(
-            &payload(directory, &files.optimizer.0)?,
+            &payload(directory, &files.optimizer.0, None)?,
             &candle_core::Device::Cpu,
         )
         .map_err(|_| {
@@ -284,12 +232,12 @@ impl DLinear {
             ("snapshot", files.snapshot),
             ("config", files.config),
         ] {
-            state[name] = serde_json::from_slice(&payload(directory, &file)?).map_err(|_| {
+            state[name] = state::decode(&payload(directory, &file, None)?).map_err(|_| {
                 Error::new(
                     "invalid_package",
                     name,
                     &file.path,
-                    "训练状态不是有效的 JSON",
+                    "训练状态不是有效的 JSON 或存在重复字段",
                 )
             })?;
         }
@@ -306,7 +254,7 @@ impl DLinear {
         wanted: &Expected<'_>,
         config: &Config,
     ) -> Result<(Self, Manifest), Error> {
-        let manifest = checked_manifest(directory, wanted)?;
+        let (manifest, _) = checked_manifest(directory, wanted, None)?;
         #[cfg(test)]
         tests::replace_after_check(directory);
         if manifest.package_id != identity(directory)? {
