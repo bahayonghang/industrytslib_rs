@@ -92,28 +92,33 @@ def trial(name, program, case):
     return dict(tests=tests, wall_ns=elapsed, peak_bytes=peak, runtime=runtime)
 
 
+# 一次脚本启动共用一个测试程序。停服验证沿用正常阶段的两个端点。
+PHASES = {
+    'postgres': {'connected': ('postgres',)},
+    'influx': {'connected': ('influx2', 'influx3'), 'disconnected': ('disconnected',)},
+}
+
+
 def worker(driver, directory, program, cases):
-    # 由引导脚本在认证完成后调用；停服验证沿用原来两个端点，不新建服务。
-    if driver == 'influx':
-        names = {'connected': ('influx2', 'influx3'),
-                 'disconnected': ('disconnected',)}[os.environ['ITS_INFLUX_PHASE']]
-    else:
-        names = ('postgres',)
-    for name in names:
+    phase = os.environ['ITS_INFLUX_PHASE'] if driver == 'influx' else 'connected'
+    for name in PHASES[driver][phase]:
         save(directory / f'{name}.json', trial(name, program, cases[name]))
 
 
 def samples(programs, compiler, cases):
     records = {key: [] for key in programs}
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir(compiler)), CARGO_BUILD_TARGET=PLATFORMS[HOST].target)
+    local = [name for name in programs if not SUITES[name].containers]
+    groups = []
+    for driver, phases in PHASES.items():
+        names = [name for phase in phases.values() for name in phase if name in programs]
+        if names:
+            program, = {programs[name][0] for name in names}
+            groups.append((driver, program, names))
     for _ in range(3):
-        for name, (program, _) in programs.items():
-            if name in ('influx3', 'disconnected'):
-                continue
-            if name not in ('postgres', 'influx2'):
-                records[name].append(trial(name, program, cases[name]))
-                continue
-            driver = 'postgres' if name == 'postgres' else 'influx'
+        for name in local:
+            records[name].append(trial(name, programs[name][0], cases[name]))
+        for driver, program, names in groups:
             with tempfile.TemporaryDirectory() as folder:
                 # Windows 直接执行裸 bash 会优先找到 System32 的 WSL 启动器。
                 bash = shutil.which('bash')
@@ -122,7 +127,7 @@ def samples(programs, compiler, cases):
                 subprocess.run([bash, f'ci/{driver}.sh', sys.executable, '-B', '-S',
                                 str(Path(__file__).resolve()), '--worker', driver, folder, str(program)],
                                cwd=ROOT, env=env, check=True)
-                for branch in (('postgres',) if driver == 'postgres' else ('influx2', 'influx3', 'disconnected')):
+                for branch in names:
                     records[branch].append(load(Path(folder) / f'{branch}.json'))
     return records
 
