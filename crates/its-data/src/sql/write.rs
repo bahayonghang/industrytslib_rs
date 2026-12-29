@@ -1,4 +1,4 @@
-use super::{Capability, Digest, Error, RunContext, Sha256, Source, SqlSource, Tx};
+use super::{Capability, Digest, Error, MemoryPermit, RunContext, Sha256, Source, SqlSource, Tx};
 
 /// 幂等键在结果表中唯一，不得跨任务或快照复用。
 pub struct Submission<'a> {
@@ -20,11 +20,12 @@ const VERIFY: &str = "SELECT run_id=$2 AND snapshot=$3 AND digest=$4
     FROM its_results WHERE idempotency_key=$1";
 
 impl SqlSource {
-    async fn submission(
+    fn submission(
         &self,
         batch: &Submission<'_>,
         ctx: &RunContext,
-    ) -> Result<(Tx, [u8; 32]), Error> {
+        bound_payload: usize,
+    ) -> Result<(MemoryPermit, [u8; 32]), Error> {
         self.require(Capability::Write, ctx)?;
         if batch.key.is_empty() || batch.run_id.is_empty() {
             return Err(Error::new(
@@ -34,9 +35,18 @@ impl SqlSource {
                 "缺少幂等键或任务 ID",
             ));
         }
-        let digest = Sha256::digest(batch.payload).into();
-        let tx = self.begin(ctx, false).await?;
-        Ok((tx, digest))
+        // 核对只绑定摘要，不发送原始载荷；重复写的两次语句串行复用同一份预算。
+        let permit = self.bindings(
+            ctx,
+            &[
+                batch.key.len(),
+                batch.run_id.len(),
+                batch.snapshot.len(),
+                size_of::<[u8; 32]>(),
+                bound_payload,
+            ],
+        )?;
+        Ok((permit, Sha256::digest(batch.payload).into()))
     }
 
     async fn verify(
@@ -44,15 +54,16 @@ impl SqlSource {
         tx: &mut Tx,
         batch: &Submission<'_>,
         digest: &[u8; 32],
+        ctx: &RunContext,
     ) -> Result<bool, Error> {
-        let same: Option<bool> = on_tx!(tx, |t| sqlx::query_scalar(VERIFY)
+        let result = on_tx!(tx, |t| sqlx::query_scalar(VERIFY)
             .bind(batch.key)
             .bind(batch.run_id)
             .bind(batch.snapshot.as_slice())
             .bind(digest.as_slice())
             .fetch_optional(&mut **t)
-            .await)
-        .map_err(|e| self.error("receipt", e))?;
+            .await);
+        let same: Option<bool> = self.completed("receipt", result, ctx)?;
         match same {
             Some(false) => Err(Error::new(
                 "idempotency_conflict",
@@ -70,16 +81,16 @@ impl SqlSource {
         batch: &Submission<'_>,
         ctx: &RunContext,
     ) -> Result<Option<[u8; 32]>, Error> {
-        let (mut tx, digest) = self.submission(batch, ctx).await?;
-        let found = self.verify(&mut tx, batch, &digest).await?;
-        on_tx!(tx, |t| t.rollback().await).map_err(|e| self.error("receipt", e))?;
-        ctx.check()?;
+        let (_bindings, digest) = self.submission(batch, ctx, 0)?;
+        let mut tx = self.begin(ctx, false).await?;
+        let found = self.verify(&mut tx, batch, &digest, ctx).await?;
+        self.completed("receipt", on_tx!(tx, |t| t.rollback().await), ctx)?;
         Ok(found.then_some(digest))
     }
 
     pub async fn write(&self, batch: &Submission<'_>, ctx: &RunContext) -> Result<Receipt, Error> {
-        let (mut tx, digest) = self.submission(batch, ctx).await?;
-        let _payload = ctx.reserve(batch.payload.len())?;
+        let (_bindings, digest) = self.submission(batch, ctx, batch.payload.len())?;
+        let mut tx = self.begin(ctx, false).await?;
         let inserted = on_tx!(&mut tx, |t| sqlx::query(INSERT)
             .bind(batch.key)
             .bind(batch.run_id)
@@ -90,7 +101,7 @@ impl SqlSource {
             .await
             .map(|result| result.rows_affected() == 1));
         let inserted = self.completed("write", inserted, ctx)?;
-        if !inserted && !self.verify(&mut tx, batch, &digest).await? {
+        if !inserted && !self.verify(&mut tx, batch, &digest, ctx).await? {
             return Err(Error::new(
                 "receipt_missing",
                 "write",

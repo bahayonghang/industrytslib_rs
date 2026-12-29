@@ -73,6 +73,14 @@ async fn check_bound_history(source: &SqlSource) {
     req.visible_at = START + 180_000;
     req.samples = START + 60_000..START + 180_000;
     matches_file(&source.scan_async(&req, &ctx).await.unwrap(), &frozen(&req));
+    let long = "x".repeat(3000);
+    let limited = RunContext::new(4096, None);
+    req.entity = &long;
+    assert_eq!(
+        source.scan_async(&req, &limited).await.unwrap_err().code,
+        "resource_exhausted"
+    );
+    assert_eq!(limited.used_bytes(), 0);
     req.entity = "kiln' OR TRUE --";
     assert!(
         source
@@ -147,9 +155,33 @@ async fn check_writes(reader: &SqlSource, denied: &SqlSource, writer: &SqlSource
         denied.write(&batch, &ctx).await.unwrap_err().code,
         "permission_denied"
     );
+    let long = "x".repeat(1 << 20);
+    for (key, run_id) in [(batch.key, long.as_str()), (long.as_str(), batch.run_id)] {
+        let oversized = Submission {
+            key,
+            run_id,
+            ..batch
+        };
+        let limited = RunContext::new(4096, None);
+        assert_eq!(
+            writer.write(&oversized, &limited).await.unwrap_err().code,
+            "resource_exhausted"
+        );
+        assert_eq!(
+            writer.receipt(&oversized, &limited).await.unwrap_err().code,
+            "resource_exhausted"
+        );
+        assert_eq!(limited.used_bytes(), 0);
+    }
     assert_eq!(writer.receipt(&batch, &ctx).await.unwrap(), None);
     let first = writer.write(&batch, &ctx).await.unwrap();
     assert!(first.inserted);
+    assert_eq!(ctx.used_bytes(), 0);
+    let tiny = RunContext::new(batch.payload.len(), None);
+    assert_eq!(
+        writer.receipt(&batch, &tiny).await.unwrap_err().code,
+        "resource_exhausted"
+    );
     let again = writer.write(&batch, &ctx).await.unwrap();
     assert!(!again.inserted);
     assert_eq!(again.digest, first.digest);
@@ -188,6 +220,7 @@ async fn check_locked(source: &SqlSource, release: impl Future<Output = Result<(
             .await
             .is_err()
     );
+    assert!(ctx.used_bytes() >= batch.key.len() + batch.run_id.len() + batch.payload.len() + 64);
     ctx.cancel();
     // 本次主动解锁，验证即使数据库随后执行成功，取消的事务也不会提交。
     release.await.unwrap();
@@ -253,6 +286,15 @@ mod sqlite {
         let reader = db.pool(true).await;
         let source = SqlSource::sqlite("test", reader.clone(), Access::READ_ONLY, 2).unwrap();
         check_boundaries!(source, &writer);
+        sqlx::query("UPDATE its_version SET token = zeroblob(1048576)")
+            .execute(&writer)
+            .await
+            .unwrap();
+        let signals = [Signal::new("value", "kg")];
+        let limited = RunContext::new(4096, None);
+        let err = source.open(&scan(&signals), &limited).await.err().unwrap();
+        assert_eq!(err.code, "invalid_version");
+        assert_eq!(limited.used_bytes(), 0);
         reader.close().await;
         writer.close().await;
     }
@@ -263,10 +305,23 @@ mod sqlite {
         let writer = db.pool(false).await;
         sqlx::raw_sql(SQLITE_SCHEMA).execute(&writer).await.unwrap();
         let reader = db.pool(true).await;
+        let sink = SqlSource::sqlite("writer", writer.clone(), WRITE, 2).unwrap();
+        let held = writer.acquire().await.unwrap();
+        let limited = RunContext::new(
+            1,
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        );
+        for err in [
+            sink.write(&result(), &limited).await.unwrap_err(),
+            sink.receipt(&result(), &limited).await.unwrap_err(),
+        ] {
+            assert_eq!(err.code, "resource_exhausted");
+        }
+        drop(held);
         check_writes(
             &SqlSource::sqlite("test", reader.clone(), Access::READ_ONLY, 2).unwrap(),
             &SqlSource::sqlite("denied", reader.clone(), WRITE, 2).unwrap(),
-            &SqlSource::sqlite("writer", writer.clone(), WRITE, 2).unwrap(),
+            &sink,
         )
         .await;
         reader.close().await;
@@ -316,6 +371,10 @@ mod sqlite {
         let ctx = RunContext::new(1 << 20, None);
         let mut reading = source.open(&req, &ctx).await.unwrap();
         reading.next_page().await.unwrap();
+        let large = [Signal::new("value", &"x".repeat(8192))];
+        let limited = RunContext::new(4096, Some(Instant::now() + Duration::from_millis(100)));
+        let err = source.open(&scan(&large), &limited).await.err().unwrap();
+        assert_eq!(err.code, "resource_exhausted");
         let waiting = RunContext::new(1 << 20, Some(Instant::now() + Duration::from_millis(30)));
         let err = tokio::time::timeout(Duration::from_secs(2), source.scan_async(&req, &waiting))
             .await
@@ -435,6 +494,16 @@ mod sqlite {
         let source = SqlSource::sqlite("test", pool.clone(), Access::READ_ONLY, 2).unwrap();
         let ctx = RunContext::new(1 << 20, None);
         matches_file(&source.scan(&req, &ctx).unwrap(), &file);
+        let long = "x".repeat(3000);
+        let oversized = Scan {
+            segment: &long,
+            ..scan(&signals)
+        };
+        let limited = RunContext::new(4096, None);
+        assert_eq!(
+            source.scan(&oversized, &limited).unwrap_err().code,
+            "resource_exhausted"
+        );
         let err = rt.block_on(async { source.scan(&req, &ctx) }).unwrap_err();
         assert_eq!(err.code, "nested_runtime");
         assert!(err.reason.contains("scan_async"));

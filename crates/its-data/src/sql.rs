@@ -1,7 +1,7 @@
 //! SQL 每次读取一个实体、工况段和测点，时间列为 UTC 毫秒。
 //! SQLx 连接池由调用方按身份装配；仅注册名进入快照和诊断。
 use super::{Access, Capability, Observation, Scan, Snapshot, SnapshotBuilder, Source};
-use its_core::{Error, RunContext};
+use its_core::{Error, MemoryPermit, RunContext};
 use sha2::{Digest, Sha256};
 
 enum Pool {
@@ -154,7 +154,7 @@ pub struct Checkpoint<'a> {
 
 pub struct SqlRead<'a> {
     checkpoint: Checkpoint<'a>,
-    tx: Option<Tx>,
+    tx: Option<(Tx, MemoryPermit)>,
 }
 
 impl SqlSource {
@@ -250,6 +250,23 @@ impl SqlSource {
         )
     }
 
+    // 参数编码与驱动发送/绑定的副本可同时存在，按两份预留；不计调用方借出的原值。
+    fn bindings(&self, ctx: &RunContext, sizes: &[usize]) -> Result<MemoryPermit, Error> {
+        let bytes = sizes
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| {
+                Error::new(
+                    "resource_exhausted",
+                    "memory_bytes",
+                    self.id(),
+                    "SQL 参数长度溢出",
+                )
+            })?;
+        ctx.reserve(bytes)
+    }
+
     async fn begin(&self, ctx: &RunContext, _read: bool) -> Result<Tx, Error> {
         wait(ctx, async {
             match &self.pool {
@@ -279,7 +296,23 @@ impl SqlSource {
         result.map_err(|e| self.error(op, e))
     }
 
-    async fn begin_read(&self, ctx: &RunContext) -> Result<(Tx, [u8; 32]), Error> {
+    async fn begin_read(
+        &self,
+        req: &Scan<'_>,
+        ctx: &RunContext,
+    ) -> Result<(Tx, MemoryPermit, [u8; 32]), Error> {
+        // 页查询的四个文本参数和八个整数先于连接申请；暂停时随事务释放。
+        let signal = &req.projection[0];
+        let bindings = self.bindings(
+            ctx,
+            &[
+                req.entity.len(),
+                req.segment.len(),
+                signal.name.len(),
+                signal.unit.len(),
+                size_of::<[i64; 8]>(),
+            ],
+        )?;
         let mut tx = self.begin(ctx, true).await?;
         // TRUNCATE 不保留旧视图的行。先锁历史表至事务结束，不阻塞普通写入；
         // 若排他锁已被占用则直接报告锁冲突，不依赖连接默认超时。
@@ -294,13 +327,21 @@ impl SqlSource {
             #[cfg(feature = "sqlite")]
             Tx::Sqlite(_) => {}
         }
+        // 两个后端都生成 16 字节令牌，异常大字段必须在数据库侧拒绝。
         let result = on_tx!(&mut tx, |t| sqlx::query_scalar(
-            "SELECT token FROM its_version WHERE id=1"
+            "SELECT token FROM its_version WHERE id=1 AND octet_length(token)=16"
         )
-        .fetch_one(&mut **t)
+        .fetch_optional(&mut **t)
         .await);
-        let token: Vec<u8> = self.completed("version", result, ctx)?;
-        Ok((tx, Sha256::digest(token).into()))
+        let token: Vec<u8> = self.completed("version", result, ctx)?.ok_or_else(|| {
+            Error::new(
+                "invalid_version",
+                "version",
+                self.id(),
+                "缺少有效的历史版本令牌",
+            )
+        })?;
+        Ok((tx, bindings, Sha256::digest(token).into()))
     }
 
     /// 第一次读版本号即冻结事务视图，后续提交的插入只对新建的扫描可见。
@@ -327,7 +368,7 @@ impl SqlSource {
                 "页预算不足一行",
             ));
         }
-        let (tx, version) = self.begin_read(ctx).await?;
+        let (tx, bindings, version) = self.begin_read(req, ctx).await?;
         let builder = SnapshotBuilder::new(self.id(), req, version, ctx)?;
         let checkpoint = Checkpoint {
             source: self,
@@ -340,7 +381,7 @@ impl SqlSource {
         };
         Ok(SqlRead {
             checkpoint,
-            tx: Some(tx),
+            tx: Some((tx, bindings)),
         })
     }
 
@@ -350,9 +391,34 @@ impl SqlSource {
 }
 
 impl<'a> Checkpoint<'a> {
+    fn push(&mut self, record: Record) -> Result<(), Error> {
+        let (sample_at, sample, revision, row, available_at, revised_at, quality, value) = record;
+        let next = (sample_at, sample, revision, row);
+        if next <= self.key || sample < 0 || revision < 0 || row < 0 {
+            return Err(Error::new(
+                "invalid_cursor",
+                "page",
+                self.source.id(),
+                "无效的全序键",
+            ));
+        }
+        self.builder.push(Observation {
+            sample_at,
+            sample_id: sample as u64,
+            revision_id: revision as u64,
+            source_row: row as u64,
+            available_at,
+            revised_at,
+            quality,
+            values: Box::new([value]),
+        })?;
+        self.key = next;
+        Ok(())
+    }
+
     pub async fn resume(self) -> Result<SqlRead<'a>, Error> {
         self.ctx.check()?;
-        let (tx, version) = self.source.begin_read(self.ctx).await?;
+        let (tx, bindings, version) = self.source.begin_read(self.req, self.ctx).await?;
         if self.version != version {
             return Err(Error::new(
                 "version_changed",
@@ -363,13 +429,13 @@ impl<'a> Checkpoint<'a> {
         }
         Ok(SqlRead {
             checkpoint: self,
-            tx: Some(tx),
+            tx: Some((tx, bindings)),
         })
     }
 }
 
 impl<'a> SqlRead<'a> {
-    fn take_tx(&mut self) -> Result<Tx, Error> {
+    fn take_tx(&mut self) -> Result<(Tx, MemoryPermit), Error> {
         self.tx.take().ok_or_else(|| {
             Error::new(
                 "invalid_cursor",
@@ -383,13 +449,13 @@ impl<'a> SqlRead<'a> {
     /// 一整页通过后才交出最后确认键；只有空页表示结束。
     pub async fn next_page(&mut self) -> Result<Option<PageKey>, Error> {
         // 中断时让事务随 future 丢弃，禁止从部分写入的前缀继续。
-        let mut tx = self.take_tx()?;
+        let (mut tx, bindings) = self.take_tx()?;
         let cp = &mut self.checkpoint;
         let _page = cp.ctx.reserve(cp.rows * size_of::<Record>())?;
         let req = cp.req;
         let signal = &req.projection[0];
         let key = cp.key;
-        let page = on_tx!(&mut tx, |t| sqlx::query_as::<_, Record>(PAGE)
+        let mut page = on_tx!(&mut tx, |t| sqlx::query_as::<_, Record>(PAGE)
             .bind(req.entity)
             .bind(req.segment)
             .bind(&signal.name)
@@ -402,47 +468,43 @@ impl<'a> SqlRead<'a> {
             .bind(key.2)
             .bind(key.3)
             .bind(cp.rows as i64)
-            .fetch_all(&mut **t)
-            .await);
-        let page = cp.source.completed("page", page, cp.ctx)?;
-        for (sample_at, sample, revision, row, available_at, revised_at, quality, value) in page {
-            let next = (sample_at, sample, revision, row);
-            if next <= cp.key || sample < 0 || revision < 0 || row < 0 {
-                return Err(Error::new(
-                    "invalid_cursor",
-                    "page",
-                    cp.source.id(),
-                    "无效的全序键",
-                ));
+            .fetch(&mut **t));
+        // 逐行处理，避免整页 Vec 扩容越过页预算。拒绝后只排空本页，不提前释放连接。
+        let mut accepted = Ok(());
+        while let Some(record) = std::future::poll_fn(|cx| page.as_mut().poll_next(cx)).await {
+            if accepted.is_ok() {
+                accepted = cp
+                    .source
+                    .completed("page", record, cp.ctx)
+                    .and_then(|r| cp.push(r));
             }
-            cp.builder.push(Observation {
-                sample_at,
-                sample_id: sample as u64,
-                revision_id: revision as u64,
-                source_row: row as u64,
-                available_at,
-                revised_at,
-                quality,
-                values: Box::new([value]),
-            })?;
-            cp.key = next;
         }
-        self.tx = Some(tx);
+        drop(page);
+        accepted?;
+        cp.ctx.check()?;
+        self.tx = Some((tx, bindings));
         Ok((cp.key != key).then_some(cp.key))
     }
 
     /// 释放数据库连接，保留已确认的前缀及其内存许可。
     pub async fn pause(mut self) -> Result<Checkpoint<'a>, Error> {
-        on_tx!(self.take_tx()?, |t| t.rollback().await)
-            .map_err(|e| self.checkpoint.source.error("pause", e))?;
-        self.checkpoint.ctx.check()?;
+        let (tx, _bindings) = self.take_tx()?;
+        self.checkpoint.source.completed(
+            "pause",
+            on_tx!(tx, |t| t.rollback().await),
+            self.checkpoint.ctx,
+        )?;
         Ok(self.checkpoint)
     }
 
     pub async fn finish(mut self) -> Result<Snapshot, Error> {
         while self.next_page().await?.is_some() {}
-        on_tx!(self.take_tx()?, |t| t.commit().await)
-            .map_err(|e| self.checkpoint.source.error("commit", e))?;
+        let (tx, _bindings) = self.take_tx()?;
+        self.checkpoint.source.completed(
+            "commit",
+            on_tx!(tx, |t| t.commit().await),
+            self.checkpoint.ctx,
+        )?;
         self.checkpoint.builder.finish()
     }
 }

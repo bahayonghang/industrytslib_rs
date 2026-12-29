@@ -153,6 +153,18 @@ async fn lock_timeout_cancellation_and_single_connection_reuse() {
         .execute(&mut *lock)
         .await
         .unwrap();
+    // 回执查询已经发出，数据库的锁超时不能覆盖先到达的任务取消。
+    let run = RunContext::new(4096, None);
+    let submission = result();
+    let mut receipt = std::pin::pin!(source.receipt(&submission, &run));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut receipt)
+            .await
+            .is_err()
+    );
+    run.cancel();
+    assert_eq!(receipt.await.unwrap_err().code, "cancelled");
+    assert_eq!(run.used_bytes(), 0);
     check_locked(&source, lock.rollback()).await;
     check_reusable(&source).await;
     let after: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
