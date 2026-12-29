@@ -1,14 +1,14 @@
 use std::fs;
 use std::path::Path;
 
-use its_core::{Error, MemoryPermit, Object, RunContext};
+use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::{ID, RidgeModel, RidgePlan, Standardize, Structure};
 use crate::{
-    Expected, FileSpec, MANIFEST, PackageKind, checked_manifest, invalid, parse_error,
-    payload::{encode, payload, write},
+    Expected, FileSpec, MANIFEST, PackageKind, checked_manifest, invalid,
+    payload::{encode, read_object, write},
 };
 
 mod weights;
@@ -45,23 +45,7 @@ fn read<T: DeserializeOwned>(
 ) -> Result<(T, MemoryPermit), Error> {
     // 元数据只含字符串列表和数值向量。按每个源字节两个 String 计，覆盖最短元素、扩容和解析暂存。
     let permit = reserve(file, 2 * size_of::<String>(), extra, ctx)?;
-    let bytes = payload(dir, file, ctx)?;
-    let mut input = serde_json::Deserializer::from_slice(&bytes);
-    let Object(value) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
-        let mut error = parse_error(e);
-        error.origin = file.path.clone();
-        error
-    })?;
-    input.end().map_err(|_| {
-        Error::new(
-            "invalid_package",
-            &file.path,
-            &file.path,
-            "文件末尾存在多余内容",
-        )
-    })?;
-    ctx.check()?;
-    Ok((value, permit))
+    Ok((read_object(dir, file, &file.path, ctx)?, permit))
 }
 
 impl RidgeModel {

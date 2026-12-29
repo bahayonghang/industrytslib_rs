@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use its_core::{Error, RunContext};
+use its_core::{Error, Object, RunContext};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{FileSpec, invalid, metadata, open_file};
+use crate::{FileSpec, MANIFEST, invalid, metadata, open_file, parse_error};
 
 // 预验只冻结清单。重新打开时再次检查路径，且只将本次核验的字节交给解码器。
 pub(super) fn payload(
@@ -35,6 +35,30 @@ pub(super) fn payload(
     spec.verify(file, None, Some(ctx), Some(&mut bytes))?;
     ctx.check()?;
     Ok(bytes)
+}
+
+// 结构和变换都必须是单个具名对象。调用方先为模型各自的解析和保留空间取许可。
+pub(super) fn read_object<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    file: &FileSpec,
+    field: &str,
+    ctx: &RunContext,
+) -> Result<T, Error> {
+    let bytes = payload(dir, file, ctx)?;
+    let mut input = serde_json::Deserializer::from_slice(&bytes);
+    let Object(value) = serde_path_to_error::deserialize(&mut input).map_err(|e| {
+        let mut error = parse_error(e);
+        if error.field == MANIFEST {
+            error.field = field.into();
+        }
+        error.origin = file.path.clone();
+        error
+    })?;
+    input
+        .end()
+        .map_err(|_| Error::new("invalid_package", field, &file.path, "文件末尾存在多余内容"))?;
+    ctx.check()?;
+    Ok(value)
 }
 
 pub(super) fn encode(field: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, Error> {
