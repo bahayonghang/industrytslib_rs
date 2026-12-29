@@ -2,9 +2,9 @@
 
 use its_core::RunContext;
 use its_data::influx::{Deployment, Influx, Protocol};
-use its_data::{Observation, Reading, Scan, Signal};
+use its_data::{HistorySource, Observation, Reading, Scan, Signal};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 const START: i64 = 1_735_689_600_000;
@@ -156,6 +156,128 @@ fn raw_write_accounts_for_the_whole_allocation() {
 }
 
 // 只捕获回环地址上的实际请求体，不模拟数据库的合并或冲突行为。
+fn receive(listener: &TcpListener) -> (TcpStream, String) {
+    let listener = listener.try_clone().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let socket = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.into_std().unwrap()
+    });
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut length = None;
+    for header in reader.by_ref().lines() {
+        let header = header.unwrap();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    (reader.into_inner(), String::from_utf8(body).unwrap())
+}
+
+const SERVICES: [(Deployment<'static>, Protocol); 2] = [
+    (
+        Deployment::V2 {
+            org: "its",
+            bucket: "history",
+        },
+        Protocol::Flux,
+    ),
+    (
+        Deployment::V3 {
+            database: "history",
+        },
+        Protocol::Sql,
+    ),
+];
+
+#[test]
+fn query_rejects_oversized_labels_before_sending_either_protocol() {
+    let entity = "x".repeat(10_000);
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.entity = &entity;
+    req.page_bytes = 64;
+    for (service, protocol) in SERVICES {
+        let db = Influx::new("plant", "http://127.0.0.1:0", service, "test").unwrap();
+        let history = db.history(protocol, 0).unwrap();
+        let ctx = RunContext::new(512, None);
+        let error = history.scan(&req, &ctx).unwrap_err();
+        assert_eq!(error.code, "resource_exhausted", "{error}");
+        assert_eq!(error.field, "memory_bytes");
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn query_keeps_the_encoded_body_charged_during_retry_and_honors_cancellation() {
+    let entity = "窑".repeat(3500);
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.entity = &entity;
+    req.page_bytes = 64;
+    for (service, protocol) in SERVICES {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let db = Influx::new("plant", &url, service, "test").unwrap();
+        let history = db.history(protocol, 0).unwrap();
+        let ctx = RunContext::new(16 * 1024, None);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| history.scan(&req, &ctx));
+            let (mut first, body) = receive(&listener);
+            let pending = ctx.used_bytes();
+            first.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut retry, replay) = receive(&listener);
+            let retry_pending = ctx.used_bytes();
+            retry
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            assert_eq!(client.join().unwrap().unwrap_err().code, "authentication");
+            assert_eq!(body, replay);
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            match protocol {
+                Protocol::Flux => assert!(json["query"].as_str().unwrap().contains(&entity)),
+                Protocol::Sql => assert_eq!(json["params"]["entity"], entity),
+            }
+            assert!(
+                pending >= body.len() + req.page_bytes,
+                "{protocol:?}: {pending}"
+            );
+            assert!(retry_pending >= body.len() + req.page_bytes);
+        });
+        assert_eq!(ctx.used_bytes(), 0);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| history.scan(&req, &ctx));
+            let (mut first, _) = receive(&listener);
+            ctx.cancel();
+            drop(listener);
+            first.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            assert_eq!(client.join().unwrap().unwrap_err().code, "cancelled");
+        });
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+}
+
 fn capture(rows: &[Observation], ctx: &RunContext) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -167,44 +289,12 @@ fn capture(rows: &[Observation], ctx: &RunContext) -> String {
     let req = request(&signals);
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| db.write(&req, rows, ctx));
-        listener.set_nonblocking(true).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let socket = runtime.block_on(async {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            socket.into_std().unwrap()
-        });
-        socket.set_nonblocking(false).unwrap();
+        let (mut socket, body) = receive(&listener);
         socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(socket);
-        let mut length = None;
-        for header in reader.by_ref().lines() {
-            let header = header.unwrap();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = Some(value.trim().parse::<usize>().unwrap());
-            }
-        }
-        let mut body = vec![0; length.unwrap()];
-        reader.read_exact(&mut body).unwrap();
-        reader
-            .get_mut()
             .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             .unwrap();
         sender.join().unwrap().unwrap();
-        String::from_utf8(body).unwrap()
+        body
     })
 }
 

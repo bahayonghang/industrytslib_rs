@@ -4,9 +4,9 @@ use crate::{
 };
 use its_core::{Error, MemoryPermit, RunContext};
 use reqwest::{Client, RequestBuilder, Response, Url, header};
-use serde_json::json;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::{fmt, time::Duration};
+use std::{fmt, io, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 #[derive(Clone, Copy)]
@@ -70,6 +70,75 @@ impl fmt::Write for Remaining {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.0 = self.0.checked_sub(text.len()).ok_or(fmt::Error)?;
         Ok(())
+    }
+}
+
+impl io::Write for Remaining {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// JSON 编码器直接转义格式化片段，不生成中间 Flux 字符串或复制查询参数。
+struct FluxText<'a>(fmt::Arguments<'a>);
+
+impl Serialize for FluxText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+#[derive(Serialize)]
+struct Dialect {
+    header: bool,
+    annotations: [&'static str; 3],
+}
+
+#[derive(Serialize)]
+struct Parameters<'a> {
+    entity: &'a str,
+    segment: &'a str,
+    signal: &'a str,
+    unit: &'a str,
+    lo: i64,
+    hi: i64,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Query<'a> {
+    Flux {
+        query: FluxText<'a>,
+        r#type: &'static str,
+        dialect: Dialect,
+    },
+    Sql {
+        db: &'a str,
+        format: &'static str,
+        q: &'static str,
+        params: Parameters<'a>,
+    },
+}
+
+impl Query<'_> {
+    fn encode(&self, id: &str, ctx: &RunContext) -> Result<(Vec<u8>, MemoryPermit), Error> {
+        let limit = || Error::new("resource_exhausted", "memory_bytes", id, "查询请求体过大");
+        let mut count = Remaining(usize::MAX);
+        serde_json::to_writer(&mut count, self).map_err(|_| limit())?;
+        let size = usize::MAX - count.0;
+        let permit = ctx.reserve(size)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(size).map_err(|_| limit())?;
+        serde_json::to_writer(&mut body, self).map_err(|_| limit())?;
+        Ok((body, permit))
     }
 }
 
@@ -224,58 +293,92 @@ impl<'a> Influx<'a> {
         }
     }
 
-    fn query(&self, req: &Scan<'_>) -> RequestBuilder {
+    fn query(
+        &self,
+        req: &Scan<'_>,
+        ctx: &RunContext,
+    ) -> Result<(RequestBuilder, MemoryPermit), Error> {
         let mut url = self.url.clone();
         let signal = &req.projection[0];
-        match self.deployment {
+        let (request, body, permit) = match self.deployment {
             Deployment::V2 { org, bucket } => {
-                url.set_path("/api/v2/query");
-                url.query_pairs_mut().append_pair("org", org);
-                let flux = format!(
-                    r#"from(bucket: "{bucket}")
+                let (body, permit) = Query::Flux {
+                    query: FluxText(format_args!(
+                        r#"from(bucket: "{bucket}")
                     |> range(start: time(v: {}), stop: time(v: {}))
                     |> filter(fn: (r) => r._measurement == "its_history" and
                         r.entity == "{}" and r.segment == "{}" and
                         r.signal == "{}" and r.unit == "{}")
                     |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")"#,
-                    req.samples.start * 1_000_000,
-                    req.samples.end * 1_000_000,
-                    req.entity,
-                    req.segment,
-                    signal.name,
-                    signal.unit
-                );
-                self.client
-                    .post(url)
-                    .header(header::ACCEPT, "application/csv")
-                    .json(&json!({
-                        "query": flux, "type": "flux",
-                        "dialect": {"header": true, "annotations": ["group", "datatype", "default"]}
-                    }))
+                        req.samples.start * 1_000_000,
+                        req.samples.end * 1_000_000,
+                        req.entity,
+                        req.segment,
+                        signal.name,
+                        signal.unit
+                    )),
+                    r#type: "flux",
+                    dialect: Dialect {
+                        header: true,
+                        annotations: ["group", "datatype", "default"],
+                    },
+                }
+                .encode(self.id, ctx)?;
+                url.set_path("/api/v2/query");
+                url.query_pairs_mut().append_pair("org", org);
+                (
+                    self.client
+                        .post(url)
+                        .header(header::ACCEPT, "application/csv"),
+                    body,
+                    permit,
+                )
             }
             Deployment::V3 { database } => {
-                url.set_path("/api/v3/query_sql");
                 // Core 3.5.0 对无类型占位符会在响应头送出后中断 JSONL；明确按毫秒整数绑定。
-                self.client.post(url).json(&json!({
-                    "db": database, "format": "jsonl",
-                    "q": "SELECT * FROM its_history WHERE entity = $entity AND segment = $segment \
+                let (body, permit) = Query::Sql {
+                    db: database,
+                    format: "jsonl",
+                    q: "SELECT * FROM its_history WHERE entity = $entity AND segment = $segment \
                           AND signal = $signal AND unit = $unit \
                           AND time >= to_timestamp_millis(CAST($lo AS BIGINT)) \
                           AND time < to_timestamp_millis(CAST($hi AS BIGINT)) \
                           ORDER BY time, sample_id, revision_id",
-                    "params": {"entity":req.entity, "segment":req.segment, "signal":signal.name,
-                               "unit":signal.unit, "lo":req.samples.start, "hi":req.samples.end}
-                }))
+                    params: Parameters {
+                        entity: req.entity,
+                        segment: req.segment,
+                        signal: &signal.name,
+                        unit: &signal.unit,
+                        lo: req.samples.start,
+                        hi: req.samples.end,
+                    },
+                }
+                .encode(self.id, ctx)?;
+                url.set_path("/api/v3/query_sql");
+                (self.client.post(url), body, permit)
             }
-        }
+        };
+        Ok((
+            request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body),
+            permit,
+        ))
     }
 
-    async fn response(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Response, Error> {
-        // 只在尚未接收成功响应头时重试一次；断页需重新核验清单。
+    async fn read_page(&self, req: &Scan<'_>, ctx: &RunContext) -> Result<Vec<u8>, Error> {
+        let (query, _body) = self.query(req, ctx)?;
+        // 只在尚未接收成功响应头时重试一次。两次发送共享不可变请求体和同一份许可。
         for attempt in 1..=2 {
             ctx.check()?;
-            match self.query(req).send().await {
-                Ok(response) if response.status().is_success() => return Ok(response),
+            let request = query
+                .try_clone()
+                .ok_or_else(|| Error::new("transport", "query", self.id, "无法构建查询请求"))?;
+            match request.send().await {
+                Ok(response) if response.status().is_success() => {
+                    ctx.check()?;
+                    return self.page(response, req.page_bytes, ctx).await;
+                }
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let code = match status {
@@ -488,8 +591,7 @@ impl History<'_> {
         self.require(Capability::Read, ctx)?;
         validate(self.id(), req)?;
         let _page = ctx.reserve(req.page_bytes)?;
-        let response = self.db.response(req, ctx).await?;
-        let data = self.db.page(response, req.page_bytes, ctx).await?;
+        let data = self.db.read_page(req, ctx).await?;
         self.db
             .deployment
             .protocol()
