@@ -55,6 +55,16 @@ pub(crate) fn axis(trend: bool, times: Option<&[i64]>) -> Result<Option<&[i64]>,
     Ok(Some(times))
 }
 
+// 先用整数消去时间原点。必须能精确还原每个偏移量，不能把相邻时刻并成一个点。
+pub(crate) fn offset(time: i64, origin: i64) -> Result<f64, Error> {
+    let ticks = i128::from(time) - i128::from(origin);
+    let value = ticks as f64;
+    if value as i128 != ticks {
+        return Err(invalid("times", "时间偏移量超出插值坐标的精确表示范围"));
+    }
+    Ok(value)
+}
+
 pub(crate) fn linear(
     ctx: &RunContext,
     values: &mut [Option<f64>],
@@ -103,13 +113,13 @@ pub(crate) fn linear(
                 (None, Direction::Backward, _, _) => right,
                 (_, _, Some(a), Some(b)) => {
                     let distance = |j: usize| match times {
-                        Some(t) => t[j].abs_diff(t[start - 1]) as f64,
-                        None => (j + 1 - start) as f64,
+                        Some(t) => offset(t[j], t[start - 1]),
+                        None => Ok((j + 1 - start) as f64),
                     };
                     Some(crate::rolling::interpolate(
                         a,
                         b,
-                        distance(i) / distance(end),
+                        distance(i)? / distance(end)?,
                     ))
                 }
                 (Some(_), _, _, _) => edge,

@@ -123,12 +123,18 @@ pub(crate) fn apply(
     if count <= degree || impute && count == values.len() {
         return Ok(());
     }
-    let coordinate = |i: usize| times.map_or(i as f64, |t| t[i].abs_diff(t[0]) as f64);
+    // 跨度很大时以区间中点为原点，使两端都能利用 f64 的精确整数范围。
+    let axis = times.map(|t| (t, t[0].midpoint(t[t.len() - 1])));
+    let coordinate = |i: usize| match axis {
+        Some((t, origin)) => crate::impute::offset(t[i], origin),
+        None => Ok(i as f64),
+    };
     let mut x = Vec::with_capacity(count);
     let mut y = Vec::with_capacity(count);
     for (i, value) in values.iter().enumerate() {
+        let tick = coordinate(i)?;
         if let Some(v) = value.filter(|v| v.is_finite()) {
-            x.push(coordinate(i));
+            x.push(tick);
             y.push(v);
         }
     }
@@ -147,7 +153,7 @@ pub(crate) fn apply(
             ctx.check()?;
         }
         if value.is_none_or(f64::is_nan) == impute {
-            *value = Some(curve.at(coordinate(i), &mut span, degree)?);
+            *value = Some(curve.at(coordinate(i)?, &mut span, degree)?);
             if let Some(mask) = &mut filled {
                 mask[i] = true;
             }

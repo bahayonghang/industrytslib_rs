@@ -604,6 +604,58 @@ fn linear_distinguishes_elapsed_time_from_row_and_keeps_boundary_kind() {
 }
 
 #[test]
+fn time_interpolation_does_not_merge_distinct_integer_ticks() {
+    let spline = CleanStep::ImputeSpline {
+        missing_threshold: 1.,
+        consider_trend: true,
+        degree: 1,
+        smoothing_factor: Some(0.),
+    };
+    let plan = CleanPlan::new(Mode::Offline, vec![spline]).unwrap();
+    let large = 1_i64 << 53;
+    let input = vec![Some(0.), Some(0.), None, Some(2.)];
+    let ctx = context();
+    for times in [
+        [0, large, large + 1, large + 2],
+        [i64::MAX - 4, i64::MAX - 2, i64::MAX - 1, i64::MAX],
+        [i64::MIN, i64::MIN + 2, i64::MIN + 3, i64::MIN + 4],
+    ] {
+        let out = plan.run(&ctx, Some(&times), input.clone()).unwrap();
+        assert_eq!(out.values()[2], Some(1.));
+        assert_eq!(out.filled(), [false, false, true, false]);
+    }
+    let err = plan
+        .run(
+            &ctx,
+            Some(&[i64::MIN, i64::MAX - 2, i64::MAX - 1, i64::MAX]),
+            input,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.field, "times");
+    let linear = CleanPlan::new(
+        Mode::Offline,
+        vec![CleanStep::Linear {
+            missing_threshold: 1.,
+            consider_trend: true,
+            limit_direction: its_preprocess::Direction::Both,
+            limit: None,
+        }],
+    )
+    .unwrap();
+    let err = linear
+        .run(
+            &ctx,
+            Some(&[i64::MIN, i64::MAX - 1, i64::MAX]),
+            vec![Some(0.), None, Some(2.)],
+        )
+        .err()
+        .unwrap();
+    assert_eq!(err.field, "times");
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
 fn spline_extrapolates_but_never_overwrites_observations() {
     let step = CleanStep::ImputeSpline {
         missing_threshold: 1.,
