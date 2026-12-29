@@ -220,6 +220,14 @@ class NativeComparisonTest(unittest.TestCase):
             self.assertEqual(result, b'4321')
             self.assertEqual(list(Path(private).iterdir()), [])
 
+    def test_checkpoint_temp_files_stay_in_the_same_private_scratch_as_inputs(self):
+        from measure import run
+        with tempfile.TemporaryDirectory() as private:
+            command = [sys.executable, '-B', '-S', '-c',
+                       'import tempfile; print(tempfile.gettempdir())']
+            data, _, _ = run(command, b'', scratch=Path(private))
+            self.assertEqual(Path(os.fsdecode(data.strip())).resolve(), Path(private).resolve())
+
     def test_unavailable_scan_keeps_input_and_error_without_a_passing_result(self):
         from replay import run_case
         case = self.ref['time_series:forecasting:MambaSimple']['selective_scan']
