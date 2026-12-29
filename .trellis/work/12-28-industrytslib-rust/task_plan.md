@@ -40,6 +40,9 @@ Windows x64 本地 SDK 按 `e205cbc` 的 release 构建复核以下范围。Rust
 | #11 `time_series:forecasting:DLinear` | 旧权重适用：映射 #3 固定的 PyTorch 具名参数，验证共享与逐列模型，不将权重视作训练状态。业务验证适用：阳泉奇偶长度多通道输入，核对分解、梯度和重载。GPU 推理适用但未验，待 #21 实机独立核对；本票仅放行 CPU f32。 |
 
 #6、#8、#9 是数据源和订阅能力，不新增清单 ID。以同一套可分发的测点和化验修订记录验证历史；已知发布时间由合成夹具提供，不能反推阳泉化验可见时刻。#6 固定 PostgreSQL 17.6 与随 SQLx 编译的 SQLite，核对事务续读、锁、取消、权限和幂等写入。#8 固定 InfluxDB 2.7.12 的 Flux/注释 CSV 与 3.5.0 Core 的 SQL/JSONL，分别验写入、截断和认证，另需维护者复核。#9 在每个决策时刻核对重启、断流、乱序、背压及失效原因。
+
+Windows x64 已用 Rust 1.95.0 和 stable 分别完成[清洗](../../../evidence/issues/5.json) 48 项、[Ridge](../../../evidence/issues/10.json) 3 项和 [DLinear](../../../evidence/issues/11.json) 8 项。合成 30 项、阳泉 29 项，两套工具链的结果摘要相同。Ridge 旧包只用合成权重，不导出阳泉参数。[实库与订阅](../../../docs/迁移验收.md#实库和订阅的证据)单列，不计入数值覆盖。#8 两代实库和本批高风险变更须由维护者复核后才能合并。
+
 Q1 至 Q41 已确认，迁移基线为 Python 4.0.1。[GitHub 迁移规格 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 只跟踪进度。按[任务跟踪约定](../../../docs/agents/issue-tracker.md)用原生子票和阻塞关系管理以下 72 项交付。子票列出对应的用户故事、验收条件和负责的规范 ID。编号表示归属，不表示必须串行。
 
 | 阶段 | 子票标识 | 独立验收的结果 |

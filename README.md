@@ -2,18 +2,24 @@
 
 本项目以 [IndustryTSLib 4.0.1](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为功能目标，计划将全部算法迁移到 Rust。Rust 要能在没有 Python 的环境中独立完成工业时序数据读取、预处理、模型训练、推理和决策优化。Python 通过 PyO3 调用同一套实现。
 
-当前 Rust SDK 可从 CSV、Parquet 重建训练窗口，逐列执行三类因果变换，独立求解约束问题，并在 CPU 运行短序列选择性扫描。CLI 仍用于目录查询、配置和模型包清单检查。扫描试验不能代表整模型训练或推理。[迁移规格和子任务 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 跟踪各项验收。设计见[总体架构与核心接口](docs/架构与接口.md)、[分阶段实施计划](.trellis/work/12-28-industrytslib-rust/task_plan.md)和[领域术语](GLOSSARY.md)。
+Rust SDK 可从文件、SQLite、PostgreSQL 和 InfluxDB 读取历史，按已确认的分区位点重建决策窗口。预处理区分离线清洗和在线因果变换。CPU 端可训练和重载 Ridge、DLinear，独立求解约束问题，运行短序列选择性扫描。扫描试验不能代表整模型。CLI 仍用于目录查询、配置和模型包清单检查。
+
+[迁移规格和子任务 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 跟踪各项验收。设计见[总体架构与核心接口](docs/架构与接口.md)、[分阶段实施计划](.trellis/work/12-28-industrytslib-rust/task_plan.md)和[领域术语](GLOSSARY.md)。
 
 ## 运行 Rust 示例与测试
 
 ```sh
 cargo test --locked -p its-data -p its-dataset --features its-dataset/files
 cargo test --locked -p its-preprocess --all-targets
+cargo test --locked -p its-models --features ridge --test ridge --example ridge_reference
+cargo test --locked -p its-train --features dlinear --test resume --test step --example dlinear_reference
 cargo run --release --locked --manifest-path tests/opt-consumer/Cargo.toml
 cargo test --locked -p its-nn --all-targets
 ```
 
 [文件与窗口测试](crates/its-dataset/tests/windows.rs)用两种格式表示同一组乱序、晚到和修订数据。[独立求解示例](tests/opt-consumer/src/main.rs)不依赖模型库。跨语言数值对照另见[复算命令](docs/迁移验收.md#核对原生分支)。
+
+数据库驱动默认关闭。[实库验收](docs/数据与性能.md#实库与分区回放)用本机临时服务和合成修订记录，不接生产库。模型特性也可分别启用，见[模型包与恢复](docs/模型与实验.md#训练和重载两个-cpu-模型)。
 
 ## 检查项目
 
