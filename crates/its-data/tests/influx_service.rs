@@ -118,6 +118,28 @@ fn check_service(service: Deployment<'static>, protocol: Protocol, other: Protoc
         single.scan(&other_segment, &ctx).unwrap_err().code,
         "revision_conflict"
     );
+    // 写入和读取都必须保持相邻 f64 不同。分批发送，不能只验证客户端批内检查。
+    for (segment, left, right) in [
+        ("adjacent_a", 0.1, 0.09999999999999999),
+        ("adjacent_b", 1.0000000000000007, 1.0000000000000009),
+    ] {
+        let mut nearby = request(&signals);
+        nearby.segment = segment;
+        let mut point = rows[0].clone();
+        point.values[0] = Some(left);
+        db.write(&nearby, std::slice::from_ref(&point), &ctx)
+            .unwrap();
+        assert_eq!(
+            single.scan(&nearby, &ctx).unwrap().rows()[0].values[0],
+            Some(left)
+        );
+        point.values[0] = Some(right);
+        db.write(&nearby, &[point], &ctx).unwrap();
+        assert_eq!(
+            single.scan(&nearby, &ctx).unwrap_err().code,
+            "revision_conflict"
+        );
+    }
     db.write(&request(&[Signal::new("value", "g")]), &rows[..1], &ctx)
         .unwrap();
     let outside =
