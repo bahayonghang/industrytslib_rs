@@ -586,7 +586,7 @@ impl<'a> Influx<'a> {
             }
             let protocol = self.deployment.protocol();
             if !matches!(status, 400 | 422) {
-                return Err(protocol.write_error(self.id, status, &[]));
+                return Err(protocol.write_error(self.id, status, &[], ctx));
             }
             const LIMIT: usize = 64 * 1024;
             let _permit = ctx.reserve(LIMIT).map_err(|_| unknown())?;
@@ -594,7 +594,7 @@ impl<'a> Influx<'a> {
                 .page(response, LIMIT, ctx)
                 .await
                 .map_err(|_| unknown())?;
-            Err(protocol.write_error(self.id, status, &body))
+            Err(protocol.write_error(self.id, status, &body, ctx))
         })
     }
 }
@@ -624,6 +624,6 @@ impl History<'_> {
         self.db
             .deployment
             .protocol()
-            .decode(self.id(), req, self.expected_rows, &data, ctx)
+            .decode_page(self.id(), req, self.expected_rows, &data, ctx)
     }
 }

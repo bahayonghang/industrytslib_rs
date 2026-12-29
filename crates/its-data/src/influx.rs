@@ -53,6 +53,55 @@ fn all_revisions<'a>(req: &Scan<'a>) -> Scan<'a> {
     }
 }
 
+// 与 csv 的默认方言一致：引号只在字段开头生效，连续双引号表示转义。
+// 按逻辑记录（含注释和未投影列）求上界，不把引号中的换行当作记录结束。
+fn flux_capacity(id: &str, bytes: &[u8]) -> Result<(usize, usize), Error> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let (mut max_bytes, mut max_fields) = (0, 0);
+    let (mut start, mut fields) = (0, 1);
+    let (mut quoted, mut field_start) = (false, true);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' && (field_start || quoted) {
+            quoted = !quoted;
+            // 闭引号紧跟的另一个引号会重新进入引号内。
+            field_start = !quoted;
+        } else if !quoted {
+            field_start = matches!(b, b',' | b'\r' | b'\n');
+            match b {
+                b',' => fields += 1,
+                b'\r' | b'\n' => {
+                    // 含终止符，保证最后一个字段写满时仍可读到记录结束。
+                    max_bytes = max_bytes.max(i + 1 - start);
+                    max_fields = max_fields.max(fields);
+                    start = i + 1;
+                    fields = 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if start != bytes.len() {
+        return Err(truncated(id));
+    }
+    Ok((max_bytes, max_fields))
+}
+
+fn sql_workspace(line: &[u8]) -> usize {
+    // 转义解码、长十进制和跳过嵌套列共用一个倍增的字节缓冲，初始容量至少 8。
+    let scratch = line.len().saturating_mul(2).max(8);
+    // 类型错误时 serde 还会把字符串写入临时诊断。只在确定不是转义的引号处分段，
+    // 求最长字符串上界；不可见字符的 Debug 转义至多膨胀四倍，再留倍增空间和固定前缀。
+    let (mut longest, mut span) = (0, 0);
+    for part in line.split_inclusive(|&b| b == b'"') {
+        span += part.len();
+        longest = longest.max(span);
+        if !part.ends_with(b"\\\"") {
+            span = 0;
+        }
+    }
+    scratch.saturating_add(longest.saturating_mul(8).saturating_add(128))
+}
+
 struct Export<'a> {
     id: &'a str,
     req: &'a Scan<'a>,
@@ -96,19 +145,30 @@ impl Export<'_> {
         })
     }
 
-    fn flux(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+    fn flux(&mut self, bytes: &[u8], ctx: &RunContext) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !bytes.ends_with(b"\n") {
             return Err(truncated(self.id));
         }
+        let (width, fields) = flux_capacity(self.id, bytes)?;
+        let buffer = bytes.len().min(512);
+        // csv 1.4 的解析状态和记录元数据另留 1 KiB；三个记录轮换，均须容纳最大行和索引。
+        let record = width.saturating_add(fields.saturating_mul(size_of::<usize>()));
+        let _workspace = ctx.reserve(record.saturating_mul(3).saturating_add(buffer + 1024))?;
         let mut csv = csv::ReaderBuilder::new()
-            .has_headers(false)
+            .buffer_capacity(buffer)
             .flexible(true)
             .from_reader(bytes);
-        let mut row = csv::StringRecord::new();
-        let mut types = csv::StringRecord::new();
-        let mut header = csv::StringRecord::new();
+        // Flux 表头随表切换，禁止解析器再将首条注释缓存成两份全局表头。
+        csv.set_headers(csv::StringRecord::new());
+        let mut row = csv::StringRecord::with_capacity(width, fields);
+        let mut types = csv::StringRecord::with_capacity(width, fields);
+        let mut header = csv::StringRecord::with_capacity(width, fields);
         let mut annotations = false;
         while csv.read_record(&mut row).map_err(|_| invalid(self.id))? {
+            ctx.check()?;
             match row.get(0) {
                 Some("#group" | "#default" | "#datatype") => {
                     if !annotations {
@@ -156,11 +216,12 @@ impl Export<'_> {
         Ok(())
     }
 
-    fn sql(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    fn sql(&mut self, bytes: &[u8], ctx: &RunContext) -> Result<(), Error> {
         for line in bytes.split(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
             }
+            let scratch = ctx.reserve(sql_workspace(line))?;
             let Object(point) = serde_json::from_slice::<Object<Point<'_>>>(line).map_err(|e| {
                 if e.is_eof() {
                     truncated(self.id)
@@ -168,6 +229,7 @@ impl Export<'_> {
                     invalid(self.id)
                 }
             })?;
+            drop(scratch);
             self.push(Protocol::Sql, point)?;
         }
         Ok(())
@@ -176,37 +238,55 @@ impl Export<'_> {
 
 impl Protocol {
     /// 错误体可能回显整条 LP，只转交协议声明的行号或丢弃数。
-    pub fn write_error(self, id: &str, status: u16, body: &[u8]) -> Error {
+    pub fn write_error(self, id: &str, status: u16, body: &[u8], ctx: &RunContext) -> Error {
         let code = match status {
             401 | 403 => "authentication",
             404 | 405 | 501 => "unsupported_capability",
             400 | 422 => {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-                    let mut reason = format!("HTTP {status}，部分写入，禁止整批重试");
-                    match self {
-                        Self::Flux => {
-                            if let Some(message) = json["message"].as_str()
-                                && message.contains("partial write")
+                #[derive(Deserialize)]
+                struct FluxFailure {
+                    message: String,
+                }
+                #[derive(Deserialize)]
+                struct Line {
+                    line_number: u64,
+                }
+                #[derive(Deserialize)]
+                struct SqlFailure {
+                    data: Vec<Object<Line>>,
+                }
+
+                // 只解析诊断所需字段。每个有效行号在原文中至少占 17 字节，
+                // 四倍原文覆盖行号数组、扩容和格式化；JSON 字符串暂存另计。
+                let bytes = sql_workspace(body).saturating_add(body.len().saturating_mul(4));
+                let Ok(_workspace) = ctx.reserve(bytes) else {
+                    return Error::new("write_unknown", "write", id, "写入未确认，attempts=1");
+                };
+                let mut reason = format!("HTTP {status}，部分写入，禁止整批重试");
+                match self {
+                    Self::Flux => {
+                        if let Ok(Object(failure)) =
+                            serde_json::from_slice::<Object<FluxFailure>>(body)
+                            && failure.message.contains("partial write")
+                        {
+                            if let Some((_, n)) = failure.message.rsplit_once("dropped=")
+                                && let Ok(count) = n.parse::<usize>()
                             {
-                                if let Some((_, n)) = message.rsplit_once("dropped=")
-                                    && let Ok(count) = n.parse::<usize>()
-                                {
-                                    reason.push_str(&format!("，dropped={count}"));
-                                }
-                                return Error::new("partial_write", "write", id, reason);
+                                reason.push_str(&format!("，dropped={count}"));
                             }
+                            return Error::new("partial_write", "write", id, reason);
                         }
-                        Self::Sql => {
-                            if let Some(lines) = json["data"].as_array()
-                                && !lines.is_empty()
-                            {
-                                for line in lines {
-                                    if let Some(n) = line["line_number"].as_u64() {
-                                        reason.push_str(&format!("，line_number={n}"));
-                                    }
-                                }
-                                return Error::new("partial_write", "write", id, reason);
+                    }
+                    Self::Sql => {
+                        if let Ok(Object(failure)) =
+                            serde_json::from_slice::<Object<SqlFailure>>(body)
+                            && !failure.data.is_empty()
+                        {
+                            use std::fmt::Write as _;
+                            for Object(line) in failure.data {
+                                write!(reason, "，line_number={}", line.line_number).unwrap();
                             }
+                            return Error::new("partial_write", "write", id, reason);
                         }
                     }
                 }
@@ -240,6 +320,20 @@ impl Protocol {
                 "响应超出页上限",
             ));
         }
+        // 独立调用只持有传入切片；网络路径已在接收前按整页容量预留。
+        let _page = ctx.reserve(bytes.len())?;
+        self.decode_page(id, req, expected_rows, bytes, ctx)
+    }
+
+    fn decode_page(
+        self,
+        id: &str,
+        req: &Scan<'_>,
+        expected_rows: usize,
+        bytes: &[u8],
+        ctx: &RunContext,
+    ) -> Result<Snapshot, Error> {
+        ctx.check()?;
         if req.projection.len() != 1 {
             return Err(Error::new(
                 "unsupported_capability",
@@ -257,8 +351,8 @@ impl Protocol {
             builder: SnapshotBuilder::new(id, &full, version, ctx)?,
         };
         match self {
-            Self::Flux => export.flux(bytes)?,
-            Self::Sql => export.sql(bytes)?,
+            Self::Flux => export.flux(bytes, ctx)?,
+            Self::Sql => export.sql(bytes, ctx)?,
         }
         let history = export.builder.finish()?;
         if history.rows().len() < expected_rows {

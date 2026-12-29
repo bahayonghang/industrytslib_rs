@@ -39,16 +39,18 @@ fn partial_writes_report_only_vendor_evidence_not_line_contents() {
         (Protocol::Flux, 422, &v2[..], "dropped=1"),
         (Protocol::Sql, 400, &v3[..], "line_number=2"),
     ] {
-        let err = protocol.write_error("plant", status, body);
+        let ctx = RunContext::new(4096, None);
+        let err = protocol.write_error("plant", status, body, &ctx);
+        assert_eq!(ctx.used_bytes(), 0);
         assert_eq!(err.code, "partial_write");
         assert!(err.reason.contains(evidence));
         assert!(!format!("{err:?}").contains("private"));
         assert_eq!(
-            protocol.write_error("plant", 401, body).code,
+            protocol.write_error("plant", 401, body, &ctx).code,
             "authentication"
         );
         assert_eq!(
-            protocol.write_error("plant", 503, body).code,
+            protocol.write_error("plant", 503, body, &ctx).code,
             "write_unknown"
         );
     }
@@ -433,6 +435,32 @@ fn incomplete_body_reports_truncation_unless_the_read_was_cancelled() {
 }
 
 #[test]
+fn partial_write_diagnostics_share_the_response_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[1].0, "test").unwrap();
+    // 响应页可以接收完整 JSON，但剩余额度不够构造所有行号和诊断。
+    let body = format!(
+        r#"{{"data":[{}{{"line_number":2}}]}}"#,
+        r#"{"line_number":1},"#.repeat(1024)
+    );
+    let ctx = RunContext::new(66 * 1024, None);
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| db.write_lp("its_history value=1 1".into(), &ctx));
+        let (mut socket, _) = receive(&listener);
+        write!(
+            socket,
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(listener);
+        assert_eq!(client.join().unwrap().unwrap_err().code, "write_unknown");
+    });
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
 fn cancelling_a_sent_write_does_not_hide_an_unknown_outcome() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -493,6 +521,40 @@ fn conflicting_payloads_cannot_overwrite_the_same_point() {
     assert_eq!(ctx.used_bytes(), 0);
 }
 
+fn assert_sql_conflict(a: f64, b: f64) {
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let ctx = RunContext::new(8192, None);
+    let first = capture(&[observation(Some(a))], &ctx);
+    let second = capture(&[observation(Some(b))], &ctx);
+    assert_ne!(first.split(' ').next(), second.split(' ').next());
+
+    // 独立清单只有一个修订。两次写入的十进制值相差一个 f64 间距，不能合并为重投。
+    let row = |v: f64| {
+        format!(
+            r#"{{"entity":"kiln","segment":"run","signal":"value","unit":"kg","sample_id":"1","revision_id":"0","time":"2025-01-01T00:00:00Z","available_at":1735689600000,"quality":true,"value":{v},"source_row":1}}"#
+        )
+    };
+    assert!(first.contains(&format!(",value={a} ")));
+    assert!(second.contains(&format!(",value={b} ")));
+    let page = format!("{}\n{}\n", row(a), row(b));
+    let error = Protocol::Sql
+        .decode("plant", &req, 1, page.as_bytes(), &ctx)
+        .unwrap_err();
+    assert_eq!(error.code, "revision_conflict");
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn adjacent_floats_from_separate_writes_conflict_below_one() {
+    assert_sql_conflict(0.1, 0.09999999999999999);
+}
+
+#[test]
+fn adjacent_floats_from_separate_writes_conflict_above_one() {
+    assert_sql_conflict(1.0000000000000007, 1.0000000000000009);
+}
+
 #[test]
 fn sql_jsonl_requires_every_record_even_if_cut_after_a_line() {
     let ctx = RunContext::new(1 << 20, None);
@@ -540,18 +602,166 @@ fn sql_jsonl_requires_every_record_even_if_cut_after_a_line() {
     );
 }
 
+const FLUX_HEADER: &str = concat!(
+    "#group,false,false,false,true,true,true,true,true,true,false,false,false,false,false\r\n",
+    "#datatype,string,long,dateTime:RFC3339,string,string,string,string,string,string,long,long,boolean,double,long\r\n",
+    "#default,_result,,,,,,,,,,,,,\r\n",
+    ",result,table,_time,entity,segment,signal,unit,sample_id,revision_id,available_at,revised_at,quality,value,source_row\r\n",
+);
+
+const FLUX_ROW: &str =
+    ",,0,2025-01-01T08:00:00+08:00,kiln,run,value,kg,1,0,1735689600000,,true,10,1\r\n";
+
+fn assert_decode_over_budget(protocol: Protocol, page: &str, limit: usize, page_bytes: usize) {
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.page_bytes = page_bytes;
+    let ctx = RunContext::new(limit, None);
+    let error = protocol
+        .decode("plant", &req, 1, page.as_bytes(), &ctx)
+        .unwrap_err();
+    assert_eq!(error.code, "resource_exhausted", "{error}");
+    assert_eq!(error.field, "memory_bytes");
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn flux_default_field_cannot_exceed_a_small_request_budget() {
+    let header = FLUX_HEADER.replace("_result", &"x".repeat(32 * 1024));
+    assert_decode_over_budget(
+        Protocol::Flux,
+        &format!("{header}{FLUX_ROW}"),
+        4096,
+        64 * 1024,
+    );
+}
+
+#[test]
+fn flux_default_field_cannot_exceed_the_decode_budget() {
+    let header = FLUX_HEADER.replace("_result", &"x".repeat(64 * 1024));
+    assert_decode_over_budget(
+        Protocol::Flux,
+        &format!("{header}{FLUX_ROW}"),
+        32 * 1024,
+        128 * 1024,
+    );
+}
+
+#[test]
+fn flux_charges_indexes_even_for_empty_annotation_fields() {
+    let header = FLUX_HEADER.replace("_result", &",".repeat(4096));
+    assert_decode_over_budget(
+        Protocol::Flux,
+        &format!("{header}{FLUX_ROW}"),
+        32 * 1024,
+        64 * 1024,
+    );
+}
+
+#[test]
+fn flux_charges_unknown_multiline_columns_and_the_retained_header() {
+    let header = FLUX_HEADER
+        .replace("double,long\r\n", "double,long,string\r\n")
+        .replace("source_row\r\n", "source_row,unknown\r\n");
+    let page = format!(
+        "{}{},\"{}\"\r\n",
+        header,
+        FLUX_ROW.trim_end(),
+        "a,\"\"b\r\n".repeat(1024)
+    );
+    assert_decode_over_budget(Protocol::Flux, &page, 10 * 1024, 64 * 1024);
+}
+
+#[test]
+fn sql_charges_scratch_for_escaped_column_names() {
+    let key = r"a\n".repeat(4096);
+    let page = format!(
+        r#"{{"entity":"kiln","segment":"run","signal":"value","unit":"kg","sample_id":"1","revision_id":"0","time":"2025-01-01T00:00:00Z","available_at":1735689600000,"quality":true,"value":10,"source_row":1,"{key}":0}}"#
+    );
+    assert_decode_over_budget(Protocol::Sql, &page, 16 * 1024, 64 * 1024);
+
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.page_bytes = 64 * 1024;
+    let ctx = RunContext::new(2048, None);
+    let small = page.replace(&key, r"a\n");
+    let snapshot = Protocol::Sql
+        .decode("plant", &req, 1, small.as_bytes(), &ctx)
+        .unwrap();
+    assert_eq!(snapshot.rows()[0].reading(0), Reading::Valid(10.));
+    assert!(ctx.peak_bytes() > ctx.used_bytes() + small.len());
+    drop(snapshot);
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn sql_bounds_temporary_diagnostics_for_escaped_invalid_values() {
+    // 类型错误会先把不可见字符转成可打印的转义，再由适配器丢弃原文。
+    let page = format!(r#"{{"quality":"\n{}"}}"#, "\u{200b}".repeat(700));
+    assert_decode_over_budget(Protocol::Sql, &page, 8192, 64 * 1024);
+}
+
+#[test]
+fn flux_releases_page_and_decoder_before_returning_the_snapshot() {
+    let signals = [Signal::new("value", "kg")];
+    let mut req = request(&signals);
+    req.page_bytes = 64 * 1024;
+    let ctx = RunContext::new(4096, None);
+    let page = format!("{FLUX_HEADER}{FLUX_ROW}");
+    let snapshot = Protocol::Flux
+        .decode("plant", &req, 1, page.as_bytes(), &ctx)
+        .unwrap();
+    assert_eq!(snapshot.rows()[0].reading(0), Reading::Valid(10.));
+    assert!(ctx.used_bytes() > 0);
+    assert!(ctx.peak_bytes() > ctx.used_bytes() + page.len());
+    drop(snapshot);
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn flux_transport_charges_one_page_and_reuses_record_space() {
+    let signals = [Signal::new("value", "kg")];
+    let req = request(&signals);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let db = Influx::new("plant", &url, SERVICES[0].0, "test").unwrap();
+    let history = db.history(Protocol::Flux, 1).unwrap();
+    let ctx = RunContext::new(req.page_bytes + 4096, None);
+    let scan = |page: &str| {
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| history.scan(&req, &ctx));
+            let (mut socket, _) = receive(&listener);
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            )
+            .unwrap();
+            client.join().unwrap()
+        })
+    };
+    let page = format!("{}{FLUX_HEADER}{FLUX_ROW}", "#group,false\r\n".repeat(500));
+    let snapshot = scan(&page).unwrap();
+    assert_eq!(snapshot.rows()[0].reading(0), Reading::Valid(10.));
+    assert!(ctx.used_bytes() < req.page_bytes);
+    drop(snapshot);
+    assert_eq!(ctx.used_bytes(), 0);
+
+    // 原始页尚未释放时，一条大注释仍须单独有解码空间。
+    let header = FLUX_HEADER.replace("_result", &"x".repeat(6144));
+    let error = scan(&format!("{header}{FLUX_ROW}")).unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(error.field, "memory_bytes");
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
 #[test]
 fn flux_tables_keep_distinct_revisions_and_reject_partial_or_mistyped_data() {
     let ctx = RunContext::new(1 << 20, None);
     let signals = [Signal::new("value", "kg")];
     let req = request(&signals);
-    let header = concat!(
-        "#group,false,false,false,true,true,true,true,true,true,false,false,false,false,false\r\n",
-        "#datatype,string,long,dateTime:RFC3339,string,string,string,string,string,string,long,long,boolean,double,long\r\n",
-        "#default,_result,,,,,,,,,,,,,\r\n",
-        ",result,table,_time,entity,segment,signal,unit,sample_id,revision_id,available_at,revised_at,quality,value,source_row\r\n",
-    );
-    let first = ",,0,2025-01-01T08:00:00+08:00,kiln,run,value,kg,1,0,1735689600000,,true,10,1\r\n";
+    let header = FLUX_HEADER;
+    let first = FLUX_ROW;
     let last =
         ",,1,2025-01-01T00:00:00Z,kiln,run,value,kg,1,1,1735689720000,1735689720000,false,11,2\r\n";
     let page = format!("{header}{first}{first}\r\n{header}{last}");
