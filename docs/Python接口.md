@@ -39,7 +39,9 @@ restored = its.Preprocessor.loads(stream.dumps())
 assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
 ```
 
-`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。输入字典的键和通过 `**` 传给预处理或数据集的参数名必须是内建 `str`，不能用改写哈希或比较行为的子类。复制观测前先核对所选列是否齐全、所有列是否等长、追加的结果列是否重名。线性和样条插补启用 `consider_trend=True` 时，须提供严格递增的整数时间轴 `times`，各时刻使用相同的单位。
+`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。输入字典的键和通过 `**` 传给预处理或数据集工厂的参数名必须是内建 `str`，包括 `online`、`time`、`token` 等显式参数。绑定直接读取列名、标量和权重，不在 Python 中生成整份配置文本。
+
+复制观测前先核对所选列是否齐全、所有列是否等长、追加的结果列是否重名。线性和样条插补启用 `consider_trend=True` 时，须提供严格递增的整数时间轴 `times`，各时刻使用相同的单位。
 
 `None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
 
@@ -55,7 +57,9 @@ Ridge 训练和加载的列名、DLinear 的通道名使用普通列表或元组
 
 `CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。同一请求将数组交给 SDK 不重复收费。
 
-导入 DLinear 前，配额须能同时容纳权重、参数表和替换最大投影矩阵的临时空间。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。`Preprocessor.dumps()` 交付检查点时，Rust 编码和 Python 字节串同时占用配额，返回后释放两份临时许可。
+导入 DLinear 前，配额须能同时容纳权重、参数表和替换最大投影矩阵的临时空间。预测和单步训练先按输入快照、计算和输出交付三个阶段中的最大用量预留空间，不足时不会复制历史、监督或掩码。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。
+
+`Preprocessor.dumps()` 交付检查点时，Rust 编码和 Python 字节串同时占用配额，返回后释放两份临时许可。
 
 外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
 
