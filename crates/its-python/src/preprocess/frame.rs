@@ -61,7 +61,46 @@ fn missing(value: Option<f64>) -> bool {
     value.is_none_or(f64::is_nan)
 }
 
+const FLAG: &str = "_outlier_flag";
+const SCORE: &str = "_outlier_score";
+
 impl Preprocessor {
+    /// 只读列元数据。按输入列反查生成列的来源，避免为每列拼接或复制长名称。
+    fn check_columns(&self, data: &Bound<'_, PyDict>, rows: usize) -> PyResult<()> {
+        let difference;
+        let suffixes: &[&str] = match &self.plan.steps()[0] {
+            CleanStep::Causal(Transform::Difference {
+                order,
+                seasonal_periods,
+            }) => {
+                difference = DifferenceInfo::column_name("", *order, *seasonal_periods);
+                &[&difference]
+            }
+            CleanStep::Iqr { .. } | CleanStep::ZScore { .. } => &[FLAG, SCORE],
+            _ => &[],
+        };
+        let selected = |name: &str| self.index.position(&self.columns, name).is_some();
+        let mut found = 0;
+        for (key, column) in data.iter() {
+            self.token.ctx.check().map_err(error)?;
+            let name = key.extract::<&str>().map_err(|_| shape())?;
+            if name.is_empty() || column.cast::<PyList>().map_err(|_| shape())?.len() != rows {
+                return Err(shape());
+            }
+            found += usize::from(selected(name));
+            if suffixes
+                .iter()
+                .any(|suffix| name.strip_suffix(*suffix).is_some_and(selected))
+            {
+                return Err(error(invalid("columns", "结果列与已有列重名")));
+            }
+        }
+        if found != self.columns.len() {
+            return Err(shape());
+        }
+        Ok(())
+    }
+
     pub(super) fn snapshot<'py>(
         &self,
         py: Python<'py>,
@@ -76,6 +115,7 @@ impl Preprocessor {
         if rows == 0 || times.is_some_and(|t| t.len() != rows) {
             return Err(shape());
         }
+        self.check_columns(data, rows)?;
         let count = self.columns.len();
         let mut slots = count.saturating_mul(rows);
         for i in 0..count {
@@ -89,9 +129,29 @@ impl Preprocessor {
             .saturating_add(count.saturating_mul(size_of::<Vec<Option<f64>>>()))
             .saturating_add(times.map_or(0, |t| t.len().saturating_mul(size_of::<i64>())));
         let permit = ctx.reserve(bytes).map_err(error)?;
-        let times = times
-            .map(|t| t.extract::<Vec<i64>>().map_err(|_| shape()))
-            .transpose()?;
+        let times = if let Some(axis) = times {
+            // __index__ 可重入并改变列表或输入表。始终只读已准入的行数，
+            // 非内建整数转换后重新核对模式；普通整数轴无需再次扫描列头。
+            let mut ticks = Vec::with_capacity(rows);
+            let mut recheck = false;
+            for row in 0..rows {
+                if row.is_multiple_of(1024) {
+                    ctx.check().map_err(error)?;
+                }
+                let tick = axis.get_item(row).map_err(|_| shape())?;
+                recheck |= !tick.is_exact_instance_of::<PyInt>();
+                ticks.push(tick.extract::<i64>().map_err(|_| shape())?);
+            }
+            if recheck {
+                if axis.len() != rows {
+                    return Err(shape());
+                }
+                self.check_columns(data, rows)?;
+            }
+            Some(ticks)
+        } else {
+            None
+        };
         let frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
@@ -104,9 +164,6 @@ impl Preprocessor {
             ctx.check().map_err(error)?;
             let name = key.extract::<&str>().map_err(|_| shape())?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
-            if name.is_empty() || list.len() != rows {
-                return Err(shape());
-            }
             let selected = self.index.position(&self.columns, name).is_some();
             if !selected || difference {
                 frame.values.set_item(&key, list.get_slice(0, rows))?;
@@ -131,8 +188,11 @@ impl Preprocessor {
         let mut inputs = Vec::with_capacity(count);
         for (i, name) in self.columns.iter().enumerate() {
             ctx.check().map_err(error)?;
-            let column = data.get_item(name)?.ok_or_else(shape)?;
+            let column = frame.values.get_item(name)?.ok_or_else(shape)?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
+            if list.len() != rows {
+                return Err(shape());
+            }
             let prefix = self.progress.prefix(i);
             let mut input = Vec::with_capacity(prefix.len() + rows);
             input.extend(prefix.iter().map(|x| x.map(f64::from_bits)));
@@ -159,13 +219,6 @@ impl Preprocessor {
 }
 
 impl<'py> Frame<'py> {
-    fn fresh(&self, name: &Bound<'py, PyAny>) -> PyResult<()> {
-        if self.values.contains(name)? {
-            return Err(error(invalid("columns", "结果列与已有列重名")));
-        }
-        Ok(())
-    }
-
     pub(super) fn finish(
         self,
         py: Python<'py>,
@@ -188,7 +241,6 @@ impl<'py> Frame<'py> {
                     filled.set_item(&name, PyList::new(py, points.iter().map(|p| p.filled))?)?;
                     let target = if let Some(info) = difference {
                         let target = PyString::new(py, &info.differenced_column);
-                        self.fresh(&target)?;
                         self.missing
                             .set_item(&name, before.get_slice(0, points.len()))?;
                         details.set_item(&name, difference_info(py, info, &name, &target)?)?;
@@ -246,10 +298,8 @@ impl<'py> Frame<'py> {
                     let detection = &clean.detections()[0];
                     // 直接构造 Python 结果键，values 和 missing 复用同一个对象。
                     let base = PyString::new(py, name);
-                    let flag = base.add("_outlier_flag")?;
-                    let score = base.add("_outlier_score")?;
-                    self.fresh(&flag)?;
-                    self.fresh(&score)?;
+                    let flag = base.add(FLAG)?;
+                    let score = base.add(SCORE)?;
                     self.values
                         .set_item(&flag, PyList::new(py, detection.flags.iter().copied())?)?;
                     self.values

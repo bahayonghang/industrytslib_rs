@@ -17,6 +17,17 @@ pub struct DifferenceInfo {
     pub lost_observations: usize,
 }
 
+impl DifferenceInfo {
+    /// 生成差分列名。传入空前缀可在读取观测前按后缀检查整张表的列名冲突。
+    pub fn column_name(column: &str, order: usize, period: Option<usize>) -> String {
+        let mut name = format!("{column}_diff_{order}");
+        if let Some(n) = period {
+            write!(name, "_seasonal_{n}").expect("写入字符串不会失败");
+        }
+        name
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Difference {
@@ -136,13 +147,9 @@ impl Difference {
     }
 
     pub(super) fn info(&self, column: &str, order: usize, period: Option<usize>) -> DifferenceInfo {
-        let mut name = format!("{column}_diff_{order}");
-        if let Some(n) = period {
-            write!(name, "_seasonal_{n}").expect("写入字符串不会失败");
-        }
         DifferenceInfo {
             original_column: column.into(),
-            differenced_column: name,
+            differenced_column: DifferenceInfo::column_name(column, order, period),
             difference_order: order,
             seasonal_difference: period.is_some(),
             seasonal_periods: period,

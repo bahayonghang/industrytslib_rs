@@ -147,6 +147,24 @@ class PreprocessTests(unittest.TestCase):
         stream = its.Preprocessor("impute_forward_fill", columns=["x"], limit=2**53 + 1)
         self.assertEqual(stream.transform({"x": [4, None]})["values"]["x"], [4, 4])
 
+    def test_weight_encoding_uses_the_checked_sequence(self):
+        class ChangingWeights(list):
+            def __iter__(self):
+                yield from super().__iter__()
+                self[0] = 2**53 + 1
+
+        weights = ChangingWeights([1, 3])
+        stream = its.Preprocessor(
+            "smooth_moving_average", columns=["x"], method="weighted", window_size=2, weights=weights
+        )
+        self.assertEqual(stream.transform({"x": [0, 4]})["values"]["x"], [None, 3])
+        with self.assertRaises(its.ConfigurationError) as caught:
+            its.Preprocessor(
+                "smooth_moving_average", columns=["x"], method="weighted", window_size=2,
+                weights=ChangingWeights([2**53 + 1, 3]),
+            )
+        self.assertEqual(caught.exception.field, "weights")
+
     def test_gaps_do_not_charge_expired_history_on_the_next_batch(self):
         stream = its.Preprocessor(
             "smooth_moving_average", columns=["x"], window_size=10000, method="simple",
@@ -428,6 +446,55 @@ class PreprocessTests(unittest.TestCase):
         ):
             with self.assertRaises(its.IndustryTSError):
                 its.Preprocessor(name, columns=["x"], **params)
+
+    def test_frame_schema_precedes_column_snapshots(self):
+        token = its.CancelToken(memory_bytes=8192)
+        long = [1.0] * 1024
+        stream = its.Preprocessor("impute_forward_fill", columns=["x", "y"], token=token)
+        for data in (
+            {"x": long}, {"x": long, "y": []}, {"x": long, "y": (1.0,)},
+            {"x": long, "y": long, "other": []}, {"x": long, "y": long, "": long},
+        ):
+            with self.assertRaises(its.ShapeError) as caught:
+                stream.transform(data)
+            self.assertEqual(caught.exception.field, "data")
+        for name, options, output in (
+            ("series_difference", {"order": 2, "seasonal_periods": 3}, "x_diff_2_seasonal_3"),
+            ("outlier_iqr", {"iqr_factor": 1.5}, "x_outlier_flag"),
+            ("outlier_zscore", {"threshold": 2.0}, "x_outlier_score"),
+        ):
+            with self.assertRaises(its.ConfigurationError) as caught:
+                its.preprocess(
+                    name, {"x": long, output: long}, columns=["x"], online=False, token=token, **options
+                )
+            self.assertEqual(caught.exception.field, "columns")
+        self.assertNotIn("preprocess_columns", token.copies)
+        self.assertEqual(stream.transform({"x": [None], "y": [None]})["values"], {"x": [None], "y": [None]})
+
+    def test_index_conversion_cannot_change_the_admitted_frame(self):
+        data = {"x": [1]}
+        times = [0]
+
+        class Tick:
+            def __index__(self):
+                data["x"] = [1] * 1024
+                return 0
+
+        class GrowingTick:
+            def __index__(self):
+                times.extend(range(1, 1024))
+                return 0
+
+        token = its.CancelToken(memory_bytes=8192)
+        stream = its.Preprocessor("impute_forward_fill", columns=["x"], token=token)
+        saved = stream.dumps()
+        for tick in (Tick(), GrowingTick()):
+            data["x"] = [1]
+            times[:] = [tick]
+            with self.assertRaises(its.ShapeError):
+                stream.transform(data, times=times)
+            self.assertEqual(stream.dumps(), saved)
+        self.assertNotIn("preprocess_columns", token.copies)
 
     def test_bad_batches_do_not_advance_earlier_columns(self):
         stream = its.Preprocessor("impute_forward_fill", columns=["a", "b"])

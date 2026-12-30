@@ -11,6 +11,32 @@ use pyo3::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+/// 列表和元组子类的迭代器可在第一次校验后改写内容。按内建布局冻结引用，
+/// JSON 编码和精度校验只遍历同一个普通元组，原本不可变的普通元组无需复制。
+fn freeze_weights<'py>(
+    options: &Bound<'py, PyDict>,
+    ctx: &RunContext,
+) -> PyResult<Option<(Bound<'py, PyTuple>, MemoryPermit)>> {
+    let Some(value) = options.get_item("weights")? else {
+        return Ok(None);
+    };
+    let reserve = |len: usize| {
+        ctx.reserve(len.saturating_mul(size_of::<usize>()))
+            .map_err(error)
+    };
+    if let Ok(list) = value.cast::<PyList>() {
+        let permit = reserve(list.len())?;
+        return Ok(Some((list.to_tuple(), permit)));
+    }
+    if !value.is_exact_instance_of::<PyTuple>()
+        && let Ok(tuple) = value.cast::<PyTuple>()
+    {
+        let permit = reserve(tuple.len())?;
+        return Ok(Some((tuple.get_slice(0, tuple.len()), permit)));
+    }
+    Ok(None)
+}
+
 /// 在 JSON 解码器可能把任意精度整数舍入之前检查原始实参。窗口和阶数等整数参数不转浮点。
 pub(super) fn encode<'py>(
     config: &Bound<'py, PyDict>,
@@ -20,10 +46,32 @@ pub(super) fn encode<'py>(
         .get_item("options")?
         .ok_or_else(|| error(invalid("options", "缺少步骤参数")))?
         .cast_into::<PyDict>()?;
+    let weights = freeze_weights(&options, ctx)?;
+    let (updated, params);
+    let (config, options) = if let Some((snapshot, _)) = &weights {
+        params = options.copy()?;
+        params.set_item("weights", snapshot)?;
+        updated = config.copy()?;
+        updated.set_item("options", &params)?;
+        (&updated, &params)
+    } else {
+        (config, &options)
+    };
     for (key, value) in options.iter() {
         let field = key.extract::<&str>()?;
         let check = |item: &Bound<'_, PyAny>| -> PyResult<()> {
             if item.is_instance_of::<PyInt>() {
+                // JSON 写入 int 子类的内建整数值，不调用它自定义的 __float__。
+                let integer;
+                let item = if item.is_exact_instance_of::<PyInt>() {
+                    item
+                } else {
+                    integer = item
+                        .py()
+                        .get_type::<PyInt>()
+                        .call_method1("__index__", (item,))?;
+                    &integer
+                };
                 scalar::float64(item, || {
                     error(Error::new(
                         "invalid_config",
@@ -36,12 +84,12 @@ pub(super) fn encode<'py>(
             Ok(())
         };
         match field {
-            "weights" if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() => {
-                for (i, item) in value.try_iter()?.enumerate() {
+            "weights" if value.is_instance_of::<PyTuple>() => {
+                for (i, item) in value.cast::<PyTuple>()?.iter().enumerate() {
                     if i.is_multiple_of(4096) {
                         ctx.check().map_err(error)?;
                     }
-                    check(&item?)?;
+                    check(&item)?;
                 }
             }
             "alpha" | "missing_threshold" | "smoothing_factor" | "iqr_factor" | "threshold"
