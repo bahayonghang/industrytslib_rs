@@ -424,13 +424,17 @@ impl BatchPermit {
 
     fn take_row(self: &Arc<Self>) -> Option<ValuePermit> {
         let mut available = self.available.lock().unwrap();
-        if available.bytes() < self.row_bytes {
+        let prepaid = self.row_bytes.min(available.bytes());
+        if prepaid == 0 {
             // 同一批再次求值时，额外的分配由接收它的回复表或会话另行准入。
             return None;
         }
         Some(ValuePermit {
             pool: Arc::downgrade(self),
-            allocation: Mutex::new(available.split_off(self.row_bytes).unwrap()),
+            allocation: Mutex::new(RowAllocation {
+                held: available.split_off(prepaid).unwrap(),
+                prepaid,
+            }),
         })
     }
 }
@@ -438,7 +442,45 @@ impl BatchPermit {
 #[derive(Debug)]
 pub(crate) struct ValuePermit {
     pool: Weak<BatchPermit>,
-    allocation: Mutex<MemoryPermit>,
+    allocation: Mutex<RowAllocation>,
+}
+
+// 只把从原批次领出的部分还给它。跨规格重用时，原行宽既不是新行宽，也不是容量下限。
+#[derive(Debug)]
+struct RowAllocation {
+    held: MemoryPermit,
+    prepaid: usize,
+}
+
+impl RowAllocation {
+    fn refund(&mut self, pool: &BatchPermit, bytes: usize) -> Result<()> {
+        let returned = self.held.split_off(bytes)?;
+        pool.available.lock().unwrap().merge(returned)?;
+        self.prepaid -= bytes;
+        Ok(())
+    }
+
+    fn resize(&mut self, ctx: &RunContext, needed: usize, pool: &Weak<BatchPermit>) -> Result<()> {
+        if self.held.bytes() == needed {
+            return Ok(());
+        }
+        if let Some(pool) = pool.upgrade() {
+            if needed < self.prepaid {
+                self.refund(&pool, self.prepaid - needed)?;
+            } else if needed > self.held.bytes() && self.prepaid < pool.row_bytes {
+                // 缩容归还的份额可能已被别的回复使用。只领取可用部分，先为差额准入。
+                let mut available = pool.available.lock().unwrap();
+                let take = (needed - self.held.bytes())
+                    .min(pool.row_bytes - self.prepaid)
+                    .min(available.bytes());
+                adjust_capacity(&mut self.held, ctx, needed - take)?;
+                self.held.merge(available.split_off(take)?)?;
+                self.prepaid += take;
+                return Ok(());
+            }
+        }
+        adjust_capacity(&mut self.held, ctx, needed)
+    }
 }
 
 impl ValuePermit {
@@ -447,14 +489,9 @@ impl ValuePermit {
         let bytes = |n| size_of::<Values>() + n * size_of::<f64>();
         let needed = bytes(columns.iter().map(|v| v.capacity()).sum::<usize>());
         if let Some(permit) = &values.permit {
-            let mut held = permit.allocation.lock().unwrap();
-            if held.bytes_in(ctx) != 0 {
-                if held.bytes() == needed {
-                    return Ok(());
-                }
-                // 即使缩容后列宽不合法，丢弃该行仍须向存活的候选池归还完整定长份额。
-                let floor = permit.pool.upgrade().map_or(0, |pool| pool.row_bytes);
-                return adjust_capacity(&mut held, ctx, needed.max(floor));
+            let mut allocation = permit.allocation.lock().unwrap();
+            if allocation.held.bytes_in(ctx) != 0 {
+                return allocation.resize(ctx, needed, &permit.pool);
             }
         }
         if let Some(row) = Arc::get_mut(values) {
@@ -473,7 +510,10 @@ impl ValuePermit {
     fn owned(permit: MemoryPermit) -> Self {
         Self {
             pool: Weak::new(),
-            allocation: Mutex::new(permit),
+            allocation: Mutex::new(RowAllocation {
+                held: permit,
+                prepaid: 0,
+            }),
         }
     }
 }
@@ -482,13 +522,8 @@ impl Drop for ValuePermit {
     fn drop(&mut self) {
         // 仍有候选时，未提交或无效回复放弃的定长份额可重用。富余容量不回池。
         if let Some(pool) = self.pool.upgrade() {
-            let fixed = self
-                .allocation
-                .get_mut()
-                .unwrap()
-                .split_off(pool.row_bytes)
-                .unwrap();
-            pool.available.lock().unwrap().merge(fixed).unwrap();
+            let row = self.allocation.get_mut().unwrap();
+            row.refund(&pool, row.prepaid).unwrap();
         }
     }
 }

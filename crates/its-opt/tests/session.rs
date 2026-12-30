@@ -668,6 +668,67 @@ fn reused_values_return_spare_capacity_even_after_sharing_again() -> Result<()> 
 }
 
 #[test]
+fn a_narrow_result_does_not_keep_a_wider_sessions_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = RunContext::new(8 << 20, None);
+    let mut wide = spec();
+    wide.objectives = (0..4096)
+        .map(|i| Objective::new(&format!("目标{i}"), "", Direction::Min))
+        .collect();
+    let mut a = Nsga2::new(1).start(wide, Config::new(1, 1), context.clone())?;
+    let mut b = Nsga2::new(1).start(spec(), Config::new(1, 2), context.clone())?;
+    let first = a.ask()?.unwrap();
+    let second = b.ask()?.unwrap();
+    let repack = |candidate: &Candidate, values| {
+        ReplyBatch::try_collect(&context, [Ok(candidate.reply(values))].into_iter())
+    };
+    let original = repack(&first[0], Values::objectives(vec![1.; 4096]))?;
+    let Outcome::Valid(values) = original[0].outcome.clone() else {
+        panic!()
+    };
+    drop(original);
+    let mut values = Arc::try_unwrap(values).unwrap();
+    values.f = vec![1.];
+    let narrow = repack(&second[0], values)?;
+    let Outcome::Valid(kept) = narrow[0].outcome.clone() else {
+        panic!()
+    };
+    assert!(b.tell_batch(narrow)?);
+    drop((a, b, first, second));
+    let one = size_of::<Values>() + size_of::<f64>();
+    let remaining = context.reserve(context.memory_limit() - one)?;
+    assert_eq!(context.used_bytes(), context.memory_limit());
+    assert_eq!(kept.f, [1.]);
+    drop((remaining, kept));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn re_expanding_a_short_reply_uses_its_available_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = ctx();
+    let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let other =
+        context.reserve(context.memory_limit() - context.used_bytes() - size_of::<Reply>())?;
+    let repack =
+        |values| ReplyBatch::try_collect(&context, [Ok(batch[0].reply(values))].into_iter());
+    let short = repack(Values::objectives(vec![]))?;
+    let Outcome::Valid(v) = short[0].outcome.clone() else {
+        panic!()
+    };
+    drop(short);
+    let mut values = Arc::try_unwrap(v).unwrap();
+    values.f.push(1.);
+    values.f.shrink_to_fit();
+    assert!(session.tell_batch(repack(values)?)?);
+    drop((other, session, batch));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn invalid_short_row_returns_the_whole_fixed_reservation() -> Result<()> {
     let context = ctx();
     let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
