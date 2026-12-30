@@ -114,8 +114,15 @@ impl<S: Solver> AskTell<S> {
         spec: std::borrow::Cow<'_, ProblemSpec>,
         config: Config,
         context: RunContext,
+        prepared: Option<MemoryPermit>,
     ) -> Result<Self> {
-        let solver_inputs = context.reserve(solver.retained_bytes())?;
+        let retained = solver.retained_bytes();
+        let mut solver_inputs = context
+            .reserve(retained.saturating_sub(prepared.as_ref().map_or(0, MemoryPermit::bytes)))?;
+        if let Some(mut prepared) = prepared {
+            // merge 核对请求身份。去重前临时点表的余额在冻结问题前释放。
+            solver_inputs.merge(prepared.split_off(retained.min(prepared.bytes()))?)?;
+        }
         let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
         let spec = &frozen.spec;
         let iteration = solver.iteration(spec)?;

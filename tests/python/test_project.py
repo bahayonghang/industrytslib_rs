@@ -133,6 +133,32 @@ input="windows.json"
             self.file.write_bytes(self.project.replace(_RIDGE, task).encode())
             self.reject('unknown_algorithm')
 
+    def test_solver_checks_integer_precision_and_exact_budget_before_workspaces(self):
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        solver = 'optimization:solver:NSGA2'
+        for name, branch, operation in [('synthetic', 'fixed_population', 'fixed_population'),
+                                        ('zdt1', 'synthetic_zdt1_2d', 'zdt1')]:
+            cases = json.loads((base / (name + '.json')).read_bytes())['items'][solver]
+            data = cases[branch]['inputs']
+            self.file.write_bytes(self.project.replace(_RIDGE, solver).replace('"train"', f'"{operation}"').encode())
+            if operation == 'fixed_population':
+                data['tol_g'] = 2**53
+                data['G'][0][0] = 2**53 + 1
+                self.data.write_bytes(json.dumps(data).encode())
+                self.reject('invalid_data', stage='solve', field='G[0][0]')
+            else:
+                data.update(population=8, evaluations_per_seed=1_000_001)
+                self.data.write_bytes(json.dumps(data).encode())
+                self.reject('budget', stage='solve', field='budget')
+
+    def test_action_configuration_refuses_rounded_integers_before_training(self):
+        for old, new, field in [('tolerance = 0.5', 'tolerance = 9007199254740993', 'search.tolerance'),
+                                ('[[2.0, 1.0]]', '[[9007199254740993, 1]]', 'search.window[0][0]'),
+                                ('[[1.0, 0.0]', '[[9007199254740993, 0]', 'response.design[0][0]'),
+                                ('labels = [1.0, 2.0]', 'labels = [1, 9007199254740993]', 'response.labels[1]')]:
+            self.file.write_bytes((self.project + _SEARCH.replace(old, new)).encode())
+            self.reject('invalid_type', stage='project', run_id=None, field=field)
+
     def test_frozen_model_identity_and_payload_are_checked_before_prediction(self):
         base = Path(__file__).resolve().parents[2] / 'evidence/references'
         package = self.file.parent / 'synthetic-ridge-v1'

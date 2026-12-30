@@ -1,6 +1,6 @@
 //! 独立标定候选响应。历史预测包没有候选列，不能传给组合求解器。
 use super::{Search, invalid};
-use crate::project::{Output, hex};
+use crate::project::{Output, hex, number};
 use its_core::{Error, RunContext};
 use its_models::{
     PackagePin,
@@ -13,7 +13,9 @@ use std::path::Path;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Calibration {
+    #[serde(deserialize_with = "number::config::<_, Vec<[f64; 2]>>")]
     design: Vec<[f64; 2]>,
+    #[serde(deserialize_with = "number::config::<_, Vec<f64>>")]
     labels: Vec<f64>,
 }
 

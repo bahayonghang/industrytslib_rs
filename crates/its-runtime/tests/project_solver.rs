@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn replay(operation: &str, input: &Value, limit: usize) -> Result<Value, Error> {
+    run(operation, input, &RunContext::new(limit, None))
+}
+
+fn run(operation: &str, input: &Value, ctx: &RunContext) -> Result<Value, Error> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("project.toml");
     fs::write(
@@ -20,8 +24,7 @@ fn replay(operation: &str, input: &Value, limit: usize) -> Result<Value, Error> 
     )
     .unwrap();
     fs::write(dir.path().join("input.json"), input.to_string()).unwrap();
-    let ctx = RunContext::new(limit, None);
-    let result = project::run(&file, &ctx).map(|run| {
+    let result = project::run(&file, ctx).map(|run| {
         let mut report: Value = serde_json::from_slice(run.as_bytes()).unwrap();
         report["outputs"].take()
     });
@@ -182,6 +185,55 @@ fn infeasible_initial_population_keeps_diagnostics_without_selecting() {
 }
 
 #[test]
+fn duplicate_proposals_transfer_their_reservation_to_the_session() {
+    let n = 1024;
+    let repeated: Vec<_> = (0..n).map(|i| [i % 2; 2]).collect();
+    let mut input = json!({
+        "values": (0..64).collect::<Vec<_>>(), "config": {"pop_size": n, "seed": 29},
+        "generations": 1, "survivor_count": 3, "selection_types": [],
+        "directions": ["min", "min"], "X": repeated, "F": repeated,
+        "G": vec![[0]; n], "H": vec![[0]; n], "tol_g": 0, "tol_h": 0,
+    });
+    // 两个不同点，要求三个幸存者会在去重后退出。测得的点表构建峰值足以交接并求解两行。
+    let ctx = RunContext::new(16 << 20, None);
+    let invalid = run("fixed_population", &input, &ctx).unwrap_err();
+    assert_eq!(invalid.field, "survivor_count");
+    input["survivor_count"] = json!(2);
+    let output = replay("fixed_population", &input, ctx.peak_bytes()).unwrap();
+    assert_eq!(output["evaluated_rows"], json!([0, 1]));
+    assert_eq!(output["pareto_rows"], json!([0]));
+}
+
+#[test]
+fn fixed_population_cannot_round_a_violated_constraint_onto_its_limit() {
+    let mut input = json!({
+        "values": (0..64).collect::<Vec<_>>(), "config": {"pop_size": 2, "seed": 1},
+        "generations": 1, "survivor_count": 2, "selection_types": [],
+        "directions": ["min", "min"], "X": [[0,0],[1,1]], "F": [[0,0],[1,1]],
+        "G": [[9007199254740992_u64],[9007199254740994_u64]], "H": [[0],[0]],
+        "tol_g": 9007199254740992_u64, "tol_h": 0,
+    });
+    let output = replay("fixed_population", &input, 8 << 20).unwrap();
+    assert_eq!(output["CV"], json!([0., 2.]));
+    for (path, field) in [
+        ("/X/1/1", "X[1][1]"),
+        ("/F/0/1", "F[0][1]"),
+        ("/G/0/0", "G[0][0]"),
+        ("/H/1/0", "H[1][0]"),
+        ("/values/0", "values[0]"),
+        ("/tol_g", "tol_g"),
+        ("/tol_h", "tol_h"),
+    ] {
+        let slot = input.pointer_mut(path).unwrap();
+        let original = slot.take();
+        *slot = json!(9007199254740993_u64);
+        let error = replay("fixed_population", &input, 8 << 20).unwrap_err();
+        assert_eq!((error.code, error.field.as_str()), ("invalid_data", field));
+        *input.pointer_mut(path).unwrap() = original;
+    }
+}
+
+#[test]
 fn exact_schedule_counts_initial_and_offspring_separately() {
     let schedule = Schedule {
         initial: 3,
@@ -294,8 +346,17 @@ fn invalid_seed_group_incomplete_generation_and_excessive_batch_release_quota() 
     input["seeds"][4] = json!(7);
     assert_eq!(replay("zdt1", &input, 8 << 20).unwrap_err().field, "seeds");
     let mut input = experiment();
-    input["evaluations_per_seed"] = json!(25);
-    assert_eq!(replay("zdt1", &input, 8 << 20).unwrap_err().code, "budget");
+    for budget in [25, 1_000_001] {
+        input["evaluations_per_seed"] = json!(budget);
+        assert_eq!(replay("zdt1", &input, 8 << 20).unwrap_err().code, "budget");
+    }
+    input["reference_point"][0] = json!(9007199254740993_u64);
+    let error = replay("zdt1", &input, 8 << 20).unwrap_err();
+    assert_eq!(
+        (error.code, error.field.as_str()),
+        ("invalid_data", "reference_point[0]")
+    );
+    let mut input = experiment();
     input["population"] = json!(1_000_000);
     input["evaluations_per_seed"] = json!(1_000_000);
     assert_eq!(

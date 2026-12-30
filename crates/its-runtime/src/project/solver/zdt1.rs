@@ -1,4 +1,5 @@
 use super::{Output, budget, check_budget, coordinates, invalid, reserve_rows};
+use crate::project::number;
 use its_core::{Error, MemoryPermit, RunContext};
 use its_opt::{Event, Nsga2, Reply, Report, Solver, Zdt1};
 use serde::{Deserialize, Serialize};
@@ -11,16 +12,19 @@ pub(super) struct Experiment {
     scope: String,
     device: String,
     precision: String,
+    #[serde(deserialize_with = "number::checked::<_, [[f64; 2]; 2]>")]
     bounds: [[f64; 2]; 2],
     objectives: [String; 2],
     seeds: [u64; 5],
     population: usize,
     evaluations_per_seed: usize,
     normalization: String,
+    #[serde(deserialize_with = "number::checked::<_, [f64; 2]>")]
     reference_point: [f64; 2],
     metric: String,
     direction: String,
     statistic: String,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     max_absolute_degradation: f64,
     reject_any: [String; 7],
 }
@@ -76,6 +80,12 @@ impl Experiment {
 
     pub(super) fn run(self, ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
         let mut task = self.problem()?;
+        its_opt::Schedule {
+            initial: self.population,
+            offspring: self.population,
+            population: self.population,
+        }
+        .check_exact(self.evaluations_per_seed)?;
         // SDK 必须保存每个事件。预检单次运行的下界，不按预算分配实际事件表。
         drop(reserve_rows(
             ctx,

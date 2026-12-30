@@ -1,4 +1,5 @@
 use super::{Output, budget, check_budget, coordinates, invalid, problem, reserve_rows};
+use crate::project::number;
 use its_core::{Error, Object, RunContext};
 use its_opt::{
     Constraint, Gene, Nsga2, Point, Proposal, Ranked, Reply, Report, Selection, Solver, Values,
@@ -16,21 +17,24 @@ struct Initial {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Fixed {
+    #[serde(deserialize_with = "number::checked::<_, Vec<f64>>")]
     values: Vec<f64>,
     config: Object<Initial>,
     generations: usize,
     survivor_count: usize,
     selection_types: Vec<String>,
     directions: [String; 2],
-    #[serde(rename = "X")]
+    #[serde(rename = "X", deserialize_with = "number::checked::<_, Vec<[f64; 2]>>")]
     x: Vec<[f64; 2]>,
-    #[serde(rename = "F")]
+    #[serde(rename = "F", deserialize_with = "number::checked::<_, Vec<[f64; 2]>>")]
     f: Vec<[f64; 2]>,
-    #[serde(rename = "G")]
+    #[serde(rename = "G", deserialize_with = "number::checked::<_, Vec<[f64; 1]>>")]
     g: Vec<[f64; 1]>,
-    #[serde(rename = "H")]
+    #[serde(rename = "H", deserialize_with = "number::checked::<_, Vec<[f64; 1]>>")]
     h: Vec<[f64; 1]>,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     tol_g: f64,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     tol_h: f64,
 }
 
@@ -86,8 +90,8 @@ impl Fixed {
         if !(1..=rows.len()).contains(&self.survivor_count) {
             return Err(invalid("survivor_count", "生存数量须在去重后的初代范围内"));
         }
-        let mut session = solver.start(spec, budget(rows.len(), seed), ctx.clone())?;
-        drop(proposals); // 会话已接管冻结初代及其许可。
+        let mut session =
+            solver.start_reserved(spec, budget(rows.len(), seed), ctx.clone(), proposals)?;
         {
             let batch = session
                 .ask()?

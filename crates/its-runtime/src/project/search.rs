@@ -1,5 +1,6 @@
 //! 用一份冻结的原单位窗口评价候选，求解器只接收联合 F/G/H，不持有模型。
 
+use super::number;
 use its_core::{Error, MemoryPermit, RunContext};
 use its_models::ridge::{RidgeModel, Structure, Values as MatrixValues};
 use its_opt::{
@@ -17,13 +18,19 @@ pub(super) use response::Calibration;
 #[serde(deny_unknown_fields)]
 pub struct Search {
     pub feature: String,
+    #[serde(deserialize_with = "number::config::<_, Vec<Vec<f64>>>")]
     pub window: Vec<Vec<f64>>,
     pub target: String,
     pub step: usize,
+    #[serde(deserialize_with = "number::config::<_, f64>")]
     pub lower: f64,
+    #[serde(deserialize_with = "number::config::<_, f64>")]
     pub upper: f64,
+    #[serde(deserialize_with = "number::config::<_, f64>")]
     pub limit: f64,
+    #[serde(deserialize_with = "number::config::<_, f64>")]
     pub aim: f64,
+    #[serde(deserialize_with = "number::config::<_, f64>")]
     pub tolerance: f64,
     pub population: usize,
     pub budget: usize,

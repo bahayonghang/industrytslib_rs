@@ -173,7 +173,23 @@ pub trait Solver: Clone + Sized {
         config: Config,
         context: RunContext,
     ) -> Result<AskTell<Self>> {
-        AskTell::new(self, std::borrow::Cow::Owned(spec), config, context)
+        AskTell::new(self, std::borrow::Cow::Owned(spec), config, context, None)
+    }
+    /// 将同一请求为求解器输入预留的许可直接交给会话。只补差额，释放临时工作区。
+    fn start_reserved(
+        self,
+        spec: ProblemSpec,
+        config: Config,
+        context: RunContext,
+        inputs: its_core::MemoryPermit,
+    ) -> Result<AskTell<Self>> {
+        AskTell::new(
+            self,
+            std::borrow::Cow::Owned(spec),
+            config,
+            context,
+            Some(inputs),
+        )
     }
     fn solve(
         self,
@@ -186,6 +202,7 @@ pub trait Solver: Clone + Sized {
             std::borrow::Cow::Borrowed(problem.spec()),
             config,
             context,
+            None,
         )?;
         session.drive(problem)?;
         Ok(session.into_report())
