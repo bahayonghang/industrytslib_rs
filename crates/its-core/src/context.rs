@@ -25,6 +25,11 @@ pub struct MemoryPermit {
 }
 
 impl MemoryPermit {
+    /// 此许可单独持有的字节数，不含同一请求的其他分配。
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// 只在原请求中抵扣已持有的空间。其它请求必须独立核算同一缓冲区。
     pub fn bytes_in(&self, ctx: &RunContext) -> usize {
         if Arc::ptr_eq(&self.limits, &ctx.0) {

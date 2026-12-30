@@ -31,6 +31,7 @@ fn transferring_storage_reserves_only_the_difference_on_its_original_request() {
         "invalid_config"
     );
     assert_eq!((ctx.used_bytes(), other.used_bytes()), (8, 0));
+    assert_eq!(page.bytes(), 8);
     assert_eq!(page.bytes_in(&ctx.clone()), 8);
     assert_eq!(page.bytes_in(&other), 0);
     let page = ctx.resize(page, 12).unwrap();
