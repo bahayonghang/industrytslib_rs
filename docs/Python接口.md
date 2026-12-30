@@ -41,7 +41,9 @@ assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
 
 `Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
 
-`CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。同一请求将数组交给 SDK 不重复收费。DLinear 在另一个令牌下执行时，该请求要独立容纳模型和计算工作区，更新后模型仍归原令牌。
+`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、输入输出列和时间列是否冲突。重载时先检查保存状态的格式和时间步长，读取快照后再核对实际时间范围和来源摘要。一次性数据流在取批期间取消时，不再使用返回的批次，也不再取下一批。
+
+`CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。同一请求将数组交给 SDK 不重复收费。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。
 
 外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
 
