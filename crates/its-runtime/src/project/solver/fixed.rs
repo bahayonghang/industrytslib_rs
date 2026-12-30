@@ -2,8 +2,8 @@ use super::{Output, budget, check_budget, coordinates, invalid, problem, reserve
 use crate::project::number;
 use its_core::{Error, Object, RunContext};
 use its_opt::{
-    Constraint, Gene, Nsga2, Point, Proposal, Ranked, Reply, Report, Selection, Solver, Values,
-    survivors,
+    Constraint, Gene, Nsga2, Point, Proposal, Ranked, ReplyBatch, Report, Selection, Solver,
+    Values, survivors,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
@@ -114,20 +114,21 @@ impl Fixed {
             let batch = session
                 .ask()?
                 .ok_or_else(|| invalid("initial", "未发出初代"))?;
-            let _replies = reserve_rows(ctx, batch.len(), size_of::<Reply>())?;
-            let mut replies = Vec::with_capacity(batch.len());
-            for candidate in &batch {
-                let i = rows[candidate.id.row];
-                if coordinates(candidate) != self.x[i] {
-                    return Err(invalid("X", "实际候选与冻结评价行不匹配"));
-                }
-                replies.push(candidate.reply(Values::new(
-                    self.f[i].into(),
-                    self.g[i].into(),
-                    self.h[i].into(),
-                )));
-            }
-            if !session.tell(replies)? || session.ask()?.is_some() {
+            let replies = ReplyBatch::try_collect(
+                ctx,
+                batch.iter().map(|candidate| {
+                    let i = rows[candidate.id.row];
+                    if coordinates(candidate) != self.x[i] {
+                        return Err(invalid("X", "实际候选与冻结评价行不匹配"));
+                    }
+                    Ok(candidate.reply(Values::new(
+                        self.f[i].into(),
+                        self.g[i].into(),
+                        self.h[i].into(),
+                    )))
+                }),
+            )?;
+            if !session.tell_batch(replies)? || session.ask()?.is_some() {
                 return Err(invalid("initial", "固定初代必须完整提交且只提交一批"));
             }
         }

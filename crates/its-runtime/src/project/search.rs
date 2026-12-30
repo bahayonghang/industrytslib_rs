@@ -236,6 +236,7 @@ impl Problem for RidgeProblem<'_> {
         _frozen: &ProblemSpec,
         ctx: &RunContext,
     ) -> Result<ReplyBatch, Error> {
+        let replies = ReplyBatch::reserve(ctx, candidates.len())?;
         let columns = self.model.plan().columns();
         let width = self.search.window.len() * columns.len();
         // 通过整数代预算和求解器工作区准入后才展开窗口，各代只改动候选格。
@@ -263,18 +264,15 @@ impl Problem for RidgeProblem<'_> {
                 "不同候选未改变所选目标响应",
             ));
         }
-        ReplyBatch::try_collect(
-            ctx,
-            candidates.iter().zip(rows).map(|(candidate, row)| {
-                ctx.check()?;
-                let y = row[self.output_index];
-                let delta = x(candidate) - self.current;
-                Ok(candidate.reply(Values::new(
-                    vec![y, delta * delta],
-                    vec![y - self.search.limit],
-                    vec![y - self.search.aim],
-                )))
-            }),
-        )
+        replies.fill(candidates.iter().zip(rows).map(|(candidate, row)| {
+            ctx.check()?;
+            let y = row[self.output_index];
+            let delta = x(candidate) - self.current;
+            Ok(candidate.reply(Values::new(
+                vec![y, delta * delta],
+                vec![y - self.search.limit],
+                vec![y - self.search.aim],
+            )))
+        }))
     }
 }

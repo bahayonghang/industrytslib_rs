@@ -125,6 +125,29 @@ fn one_prediction_per_generation_scores_only_the_selected_raw_feature() {
 }
 
 #[test]
+fn reply_space_is_required_before_testing_response_sensitivity() {
+    let request = Search {
+        budget: 8,
+        ..search()
+    };
+    let insensitive = fitted([0.; 4]);
+    let probe = context();
+    let err = request.run(&insensitive, &probe).unwrap_err();
+    assert_eq!(err.code, "candidate_insensitive");
+    let exact = RunContext::new(probe.peak_bytes(), None);
+    let result = request.run(&fitted([2., 4., 6., 8.]), &exact).unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap()["prediction_rows"], 8);
+    drop(result);
+    assert_eq!(exact.used_bytes(), 0);
+    let short = RunContext::new(probe.peak_bytes() - 1, None);
+    assert_eq!(
+        request.run(&insensitive, &short).unwrap_err().code,
+        "resource_exhausted"
+    );
+    assert_eq!(short.used_bytes(), 0);
+}
+
+#[test]
 fn unrelated_outputs_or_history_alone_cannot_establish_candidate_response() {
     // 相同的非零系数不能让历史观测列获得动作角色。
     let historical = fitted_with_role([2., 4., 6., 8.], "valve");
