@@ -122,6 +122,24 @@ mod tests {
         .unwrap();
         let times = [0_i64, 1, 3];
         let input = [Some(0.), None, Some(9.)];
+        // 输入已占满配额也要先指出坐标问题，不能让工作区不足掩盖缺轴或乱序。
+        let full = RunContext::new(size_of_val(&input), None);
+        let permit = full.reserve(size_of_val(&input)).unwrap();
+        let missing = plan
+            .run_reserved(&full, None, input.to_vec(), permit)
+            .unwrap_err();
+        assert_eq!(
+            (missing.code, missing.field.as_str()),
+            ("invalid_preprocess", "times")
+        );
+        assert_eq!(full.used_bytes(), 0);
+        let repeated = plan
+            .run(&full, Some(&[0, 1, 1]), input.to_vec())
+            .unwrap_err();
+        assert_eq!(
+            (repeated.code, repeated.field.as_str()),
+            ("invalid_preprocess", "times")
+        );
         let held = size_of_val(&input) + 2 * input.len() * size_of::<bool>();
         let bytes = held + size_of_val(&times);
         let short = RunContext::new(bytes - 1, None);

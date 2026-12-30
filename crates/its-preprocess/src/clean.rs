@@ -83,14 +83,6 @@ impl CleanStep {
             }
         )
     }
-
-    /// 在读取观测前校验时间插值的必需坐标。未按时间插值时不改变原有按行语义。
-    pub fn interpolation_axis<'a>(
-        &self,
-        times: Option<&'a [i64]>,
-    ) -> Result<Option<&'a [i64]>, Error> {
-        impute::axis(self.requires_time(), times)
-    }
 }
 
 /// 构造时拒绝非因果组合，不在收到首个采样点后才报错。
@@ -251,6 +243,14 @@ impl CleanPlan {
         &self.steps
     }
 
+    /// 读取观测前为整份计划核对一次坐标。仅按行运行的计划无需时间轴。
+    pub fn interpolation_axis<'a>(
+        &self,
+        times: Option<&'a [i64]>,
+    ) -> Result<Option<&'a [i64]>, Error> {
+        impute::axis(self.steps.iter().any(CleanStep::requires_time), times)
+    }
+
     /// 仅在线计划可按流执行；每个测点、工况段单独创建。
     pub fn stream(&self, ctx: &RunContext) -> Result<OnlineCleaner, Error> {
         if self.mode != Mode::Online {
@@ -305,6 +305,7 @@ impl CleanPlan {
         if rows == 0 || times.is_some_and(|t| t.len() != rows) {
             return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
         }
+        let coordinates = self.interpolation_axis(times)?;
         let (mut permit, detectors) =
             self.reserve_batch(ctx, rows, values.capacity(), times, input)?;
         let mut detections = Vec::with_capacity(detectors);
@@ -321,6 +322,8 @@ impl CleanPlan {
         // 批处理一次只持有一个步骤的历史，因果步骤和逐点更新共用同一状态机。
         for (index, step) in self.steps.iter().enumerate() {
             ctx.check()?;
+            // 同一计划里，按行插值的步骤不能借用其他步骤需要的时间坐标。
+            let axis = coordinates.filter(|_| step.requires_time());
             match step {
                 CleanStep::SavitzkyGolay {
                     window_length,
@@ -345,7 +348,6 @@ impl CleanPlan {
                     smoothing_factor,
                     ..
                 } => {
-                    let axis = step.interpolation_axis(times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         crate::spline::apply(
                             ctx,
@@ -363,7 +365,6 @@ impl CleanPlan {
                     limit,
                     ..
                 } if self.mode == Mode::Offline => {
-                    let axis = step.interpolation_axis(times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         impute::linear(
                             ctx,

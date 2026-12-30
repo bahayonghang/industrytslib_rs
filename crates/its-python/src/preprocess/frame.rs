@@ -143,7 +143,7 @@ impl Preprocessor {
         } else {
             None
         };
-        self.plan.steps()[0]
+        self.plan
             .interpolation_axis(times.as_deref())
             .map_err(error)?;
         let count = self.columns.len();
