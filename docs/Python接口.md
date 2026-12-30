@@ -39,13 +39,15 @@ restored = its.Preprocessor.loads(stream.dumps())
 assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
 ```
 
-`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
+`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。复制观测前先核对所选列是否齐全、所有列是否等长、追加的结果列是否重名。`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
 
 参加预处理的观测值、移动平均权重等浮点参数，以及 Ridge 的均值、缩放值和正则系数，传入整数时都须能精确表示为 `float64`。例如，选中列的 `2**53 + 1` 会触发 `DataQualityError`，同一批的其他列也不会推进历史。未选列保留原值。窗口长度、阶数等整数参数不转浮点。在线移动平均遇到 `None` 会清空窗口，下一批按各列还保留的历史和本批长度申请空间。
 
 Ridge 训练和加载的列名、DLinear 的通道名使用普通列表或元组。Ridge 的预测和矩阵转换也接受其他有序序列。DLinear 的学习率按 `float32` 计算，必须是有限正数，传入整数时不得丢失精度。训练在复制历史和监督前核对优化器、两组窗口和掩码的类型及形状。
 
-`Dataset.from_numpy` 在复制前核对数值、掩码和两个时间轴的类型、对齐和形状。`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、时间范围是否可表示，以及输入输出列和时间列是否冲突。训练区必须放得下历史和预测窗口。验证区和测试区须各自放得下预测窗口，严格隔离时还要放得下历史窗口。重载时先检查保存状态的格式和时间步长，读取快照后再核对实际时间范围和来源摘要。一次性数据流在取批期间取消时，不再使用返回的批次，也不再取下一批。
+`Dataset.from_numpy` 在复制前核对数值、掩码和两个时间轴的类型、对齐和形状。`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、时间范围是否可表示，以及输入输出列和时间列是否冲突。训练区必须放得下历史和预测窗口。验证区和测试区须各自放得下预测窗口，严格隔离时还要放得下历史窗口。重载时先检查保存状态的格式和时间步长，读取快照后再核对实际时间范围和来源摘要。
+
+打开 Arrow 流后，先按模式核对列序、数值类型和两个时间字段的单位，再取第一批。`time` 和 `available_at` 各自接受 `int64` 毫秒或能无损转换为毫秒的 `timestamp`。取批期间取消时，不使用返回的批次，也不再取下一批。`Dataset.from_polars` 只接受 `polars.DataFrame`，其他实现 `__arrow_c_stream__` 的对象请用 `Dataset.from_arrow`。
 
 `CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。同一请求将数组交给 SDK 不重复收费。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。
 
