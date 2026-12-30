@@ -106,6 +106,8 @@ def _check_generations(report, size):
     archive = []
     stagnant = 0
     for batch, snapshot in enumerate(report['snapshots']):
+        if not isinstance(snapshot, dict):
+            raise ValueError('候选快照必须是对象')
         added = events[batch * size:(batch + 1) * size]
         parents = {encode(row['id']) for row in population}
         for row in added:
@@ -156,9 +158,11 @@ def _check_search(config, report):
                   cache_hits=0, merged=0)
     if (not isinstance(report, dict) or report.get('stop') != 'budget'
             or type(report.get('discarded')) is not int or report['discarded'] < 0
-            or not re.fullmatch('[a-f0-9]{64}', report.get('package_sha256', ''))
+            or not isinstance(report.get('package_sha256'), str)
+            or not re.fullmatch('[a-f0-9]{64}', report['package_sha256'])
             or any(type(report.get(k)) is not int or report[k] != v for k, v in counts.items())
-            or len(report.get('events', [])) != budget or len(report.get('snapshots', [])) != batches):
+            or not isinstance(report.get('events'), list) or len(report['events']) != budget
+            or not isinstance(report.get('snapshots'), list) or len(report['snapshots']) != batches):
         raise ValueError('候选事件、提交预算或实际预测行数不符')
     for i, event in enumerate(report['events']):
         batch, row = divmod(i, size)
@@ -174,7 +178,7 @@ def _check_search(config, report):
         delta = x - current
         g, h = y - config['limit'], y - config['aim']
         cv = max(0., g) + max(0., abs(h) - config['tolerance'])
-        if (encode(event['id']) != encode(expected)
+        if ('parents' not in event or encode(event.get('id')) != encode(expected)
                 or event['f'] != [y, delta * delta] or event['g'] != [g]
                 or event['h'] != [h] or event['cv'] != cv or event['feasible'] is not (cv == 0)):
             raise ValueError('候选身份、响应、目标或可行性不符')
@@ -187,6 +191,8 @@ def check_result(row, inputs, response):
     if not isinstance(response, dict) or response.keys() != {'manifest', 'outputs', 'search'}:
         raise ValueError('项目回执字段不符')
     manifest = response['manifest']
+    if not isinstance(manifest, dict) or not isinstance(response['outputs'], dict):
+        raise ValueError('项目清单和输出必须是对象')
     package = manifest.get('package_sha256')
     if _task(row) == 'train':
         if not isinstance(package, str) or not re.fullmatch('[a-f0-9]{64}', package):

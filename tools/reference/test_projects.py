@@ -2,8 +2,10 @@
 
 import unittest
 from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from evidence import ROOT, digest, inventory, load, verify
+from evidence import ROOT, digest, encode, inventory, load, save, verify
 from rules import VERSION
 
 ROOT_EVIDENCE = ROOT / 'evidence'
@@ -106,6 +108,48 @@ class ProjectTests(unittest.TestCase):
         response = {k: actual[k] for k in ('manifest', 'outputs', 'search')}
         check_result(row, case['inputs'], response)
         return row, case['inputs'], response
+
+    def test_malformed_nested_receipts_preserve_successes_and_failed_observations(self):
+        from capture_projects import capture
+
+        row, _, response = self._ridge_search()
+        name, branch = row['id'], row['branch']
+        case = load(ROOT_EVIDENCE / row['reference'])['items'][name][branch]
+        source = next(r for r in load(ROOT_EVIDENCE / 'issues/15.json')['records']
+                      if (r['id'], r['branch'], r['scenario']) == (name, branch, row['scenario']))
+        actual = load(ROOT_EVIDENCE / row['result'])['items'][name][branch]
+        book = load(ROOT_EVIDENCE / f'rules/{VERSION}.json')
+        search = response['search']
+        records = []
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'records.json'
+            # 重放三次已归档的 CLI 观测。只破坏中间几组的回执结构，输出仍与参考一致。
+            for target, key in [(None, None), (response, 'manifest'), (search['snapshots'], 0),
+                                (search, 'events'), (search, 'snapshots'), (search, 'package_sha256'),
+                                (None, None)]:
+                if target is not None:
+                    original, target[key] = target[key], None
+                raw = encode(response).encode()
+                trials = ((raw, t['wall_ns'], t['peak_bytes']) for t in actual['trials'])
+                record = dict(row, status=None, reason=None, comparison_at=None, performance=None, result_sha256=None)
+                measured = capture(record, source, case, book, actual['hardware'], trials.__next__, path)
+                records.append((record, measured))
+                if target is not None:
+                    target[key] = original
+            save(path, records)
+            stored = load(path)
+
+        for record, measured in (stored[0], stored[-1]):
+            self.assertEqual(record['status'], 'passed')
+            self.assertEqual(measured['manifest'], actual['manifest'])
+        for record, measured in stored[1:-1]:
+            self.assertEqual(record['status'], 'failed')
+            self.assertIn('复核计量与项目清单失败：ValueError', record['reason'])
+            self.assertEqual(record['result_sha256'], digest(actual['outputs']))
+            self.assertEqual(measured['outputs'], actual['outputs'])
+            self.assertEqual(len(measured['trials']), 3)
+        self.assertIsNone(stored[1][1]['manifest'])
+        self.assertIsNone(stored[2][1]['search']['snapshots'][0])
 
     def test_changing_history_cannot_be_hidden_by_consistent_objectives_and_constraints(self):
         from project_case import check_result

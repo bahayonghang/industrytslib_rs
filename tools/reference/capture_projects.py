@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -89,16 +90,15 @@ def receipt(client, data, wall, peak):
     return response, trial
 
 
-def capture(row, source, case, book, files, executable, scratch, failed):
+def capture(row, source, case, book, hardware, read_trial, failed):
     client = row['client']
-    program, hardware = executable
     trials = []
     measured = dict(client=client, batch=row['batch'], input_sha256=row['input_sha256'],
                     platform=HOST, hardware=hardware, trials=trials)
     try:
         for number in range(1, 4):
             stage = f'执行第 {number} 次冷进程'
-            data, wall, peak = execute(client, program, hardware, files, scratch)
+            data, wall, peak = read_trial()
             stage = f'核对第 {number} 次回执'
             try:
                 response, trial = receipt(client, data, wall, peak)
@@ -160,15 +160,19 @@ def collect(public, private, scratch, wheel):
                        result=link, result_sha256=None, comparison_at=None, error=None, performance=None,
                        status=None, reason=None)
             failed = (private if controlled else public) / f'{batch}-{client}-{len(records)}'
-            measured = capture(row, source, case, book, files, clients[client], private if controlled else scratch, failed)
+            program, hardware = clients[client]
+            read_trial = partial(execute, client, program, hardware, files, private if controlled else scratch)
+            measured = capture(row, source, case, book, hardware, read_trial, failed)
             if measured is not None:
                 items = results.setdefault(link, {})
                 items.setdefault(name, {})[branch] = measured
-                actual = measured['trials'][0]['response_sha256']
-                if expected is None:
-                    expected = actual
-                elif actual != expected and row['status'] == 'passed':
-                    row.update(status='failed', reason='三端清单、输出或搜索记录不一致')
+                # 失败端的原件照常保留，但不能把它当成后续端的一致性基准。
+                if row['status'] == 'passed':
+                    actual = measured['trials'][0]['response_sha256']
+                    if expected is None:
+                        expected = actual
+                    elif actual != expected:
+                        row.update(status='failed', reason='三端清单、输出或搜索记录不一致')
             records.append(row)
             print(ISSUE, scenario, name, branch, client, row['status'], row['reason'] or '', flush=True)
 
