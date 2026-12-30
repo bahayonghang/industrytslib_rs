@@ -131,7 +131,7 @@ fn fixed(input: Fixed) -> Checked<Value> {
         return Err("固定初代的末代前沿与档案不一致".into());
     }
     let front = &report.archive;
-    let mut modes = [None; 2];
+    let mut modes = [None, None];
     for name in input.selection_types {
         let (slot, mode) = match name.as_str() {
             "均衡" => (&mut modes[0], Selection::Balanced),
