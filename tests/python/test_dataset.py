@@ -58,6 +58,23 @@ class SingleUse:
 
 
 class DatasetTest(unittest.TestCase):
+    def test_factory_checks_all_keyword_names_before_consuming_data(self):
+        class Key(str):
+            pass
+
+        for name in ("table", "time", "token", "copy", "features"):
+            with self.subTest(name=name):
+                stream = SingleUse(chunked())
+                token = its.CancelToken()
+                args = dict(PLAN, table=stream, time="time", columns=COLUMNS, token=token, copy=True)
+                args[Key(name)] = args.pop(name)
+                with self.assertRaises(its.ConfigurationError) as caught:
+                    its.Dataset.from_arrow(**args)
+                self.assertEqual(caught.exception.field, "plan")
+                self.assertIsNotNone(stream.table)
+                self.assertFalse(token.copies)
+                self.assertEqual(token.used_bytes, 0)
+
     def test_readonly_strided_alias_and_retained_slice(self):
         token = its.CancelToken()
         backing = np.arange(66, dtype=np.float64).reshape(11, 6)

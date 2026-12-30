@@ -11,7 +11,7 @@ use its_data::Snapshot;
 use its_dataset::{Column, Dataset, Feature, Partition, Plan, PreparedDataset, Stats};
 use pyo3::{
     prelude::*,
-    types::{PyBytes, PyDict, PyList},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use self_cell::self_cell;
 use std::{sync::Arc, time::Instant};
@@ -154,13 +154,86 @@ impl Action {
     }
 }
 
-impl Request {
-    fn parse(
-        options: Option<&Bound<'_, PyDict>>,
-        copy: bool,
-        token: Option<&CancelToken>,
+// PyO3 绑定显式关键字后，余下的 **options 已经不包含 time、token 等原始键。
+// 三个工厂共用一次入口检查，取出数据源参数后再按计划字段校验。
+struct Source<'py> {
+    data: Bound<'py, PyAny>,
+    time: Bound<'py, PyAny>,
+    available: Option<Bound<'py, PyAny>>,
+    plan: Bound<'py, PyDict>,
+}
+
+fn take<'py>(options: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let value = options.get_item(key)?;
+    if value.is_some() {
+        options.del_item(key)?;
+    }
+    Ok(value)
+}
+
+impl<'py> Source<'py> {
+    fn read(
+        name: &str,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
-        let token = token.cloned().unwrap_or_default();
+        let bad = || {
+            error(invalid(
+                "plan",
+                "参数名须为内建字符串，且只允许传入一个数据源",
+            ))
+        };
+        let kwargs = kwargs.ok_or_else(bad)?;
+        buffer::check_keywords(kwargs, bad)?;
+        // 最多十个计划字段和六个数据源字段。只操作自己的参数表。
+        if kwargs.len() > 16 {
+            return Err(bad());
+        }
+        let plan = kwargs.copy()?;
+        let data = match (args.len(), take(&plan, name)?) {
+            (0, Some(data)) => data,
+            (1, None) => args.get_item(0)?,
+            _ => return Err(bad()),
+        };
+        let time = take(&plan, "time")?.ok_or_else(|| error(invalid("time", "缺少时间轴")))?;
+        let available = take(&plan, "available_at")?.filter(|v| !v.is_none());
+        Ok(Self {
+            data,
+            time,
+            available,
+            plan,
+        })
+    }
+
+    fn arrow(self) -> PyResult<PyDataset> {
+        let time = self.time.extract::<&str>()?;
+        let available = self
+            .available
+            .as_ref()
+            .map(|v| v.extract::<&str>())
+            .transpose()?;
+        let request = Request::parse(&self.plan)?;
+        let chunks = arrow::read(
+            &self.data,
+            &request.columns,
+            time,
+            available,
+            &request.token,
+        )?;
+        request.build(self.data.py(), chunks)
+    }
+}
+
+impl Request {
+    fn parse(options: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let token = match take(options, "token")? {
+            Some(value) if !value.is_none() => value.extract::<PyRef<'_, CancelToken>>()?.clone(),
+            _ => CancelToken::default(),
+        };
+        let copy = take(options, "copy")?
+            .map(|v| v.extract::<bool>())
+            .transpose()?
+            .unwrap_or(true);
         token.ctx.check().map_err(error)?;
         if !copy {
             return Err(error(invalid("copy", "构建数据集必须取得独占快照")));
@@ -171,8 +244,6 @@ impl Request {
                 "须声明列、步长、输入输出及分区边界；重载时只传列、步长和状态",
             ))
         };
-        let options = options.ok_or_else(config)?;
-        buffer::check_keywords(options, config)?;
         let (columns, names) = buffer::names(
             &options.get_item("columns")?.ok_or_else(config)?,
             "columns",
@@ -300,61 +371,53 @@ struct PyDataset {
 impl PyDataset {
     /// 输入 float64[行, 列]、bool 同形掩码、int64 毫秒时间。缺省可用时刻等于采样时刻。
     #[staticmethod]
-    #[pyo3(signature=(values, *, time, valid, available_at=None, copy=true, token=None, **options))]
-    fn from_numpy(
-        values: &Bound<'_, PyAny>,
-        time: &Bound<'_, PyAny>,
-        valid: &Bound<'_, PyAny>,
-        available_at: Option<&Bound<'_, PyAny>>,
-        copy: bool,
-        token: Option<&CancelToken>,
-        options: Option<&Bound<'_, PyDict>>,
+    #[pyo3(signature=(*args, **kwargs), text_signature="(values, *, time, valid, available_at=None, copy=True, token=None, **options)")]
+    fn from_numpy<'py>(
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
-        let request = Request::parse(options, copy, token)?;
+        let source = Source::read("values", args, kwargs)?;
+        let valid =
+            take(&source.plan, "valid")?.ok_or_else(|| error(invalid("valid", "缺少有效掩码")))?;
+        let request = Request::parse(&source.plan)?;
         let chunk = source::Chunk::numpy(
-            values,
-            valid,
-            time,
-            available_at,
+            &source.data,
+            &valid,
+            &source.time,
+            source.available.as_ref(),
             request.columns.len(),
             &request.token,
         )?;
         let mut chunks = Chunks::default();
         chunks.push(chunk, &request.token)?;
-        request.build(values.py(), chunks)
+        request.build(source.data.py(), chunks)
     }
 
     /// 逐批消费一次 Arrow 流；时间列为 timestamp 或 int64 毫秒，数值空位来自 Arrow 位图。
     #[staticmethod]
-    #[pyo3(signature=(table, *, time, available_at=None, copy=true, token=None, **options))]
-    fn from_arrow(
-        table: &Bound<'_, PyAny>,
-        time: &str,
-        available_at: Option<&str>,
-        copy: bool,
-        token: Option<&CancelToken>,
-        options: Option<&Bound<'_, PyDict>>,
+    #[pyo3(signature=(*args, **kwargs), text_signature="(table, *, time, available_at=None, copy=True, token=None, **options)")]
+    fn from_arrow<'py>(
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
-        let request = Request::parse(options, copy, token)?;
-        let chunks = arrow::read(table, &request.columns, time, available_at, &request.token)?;
-        request.build(table.py(), chunks)
+        Source::read("table", args, kwargs)?.arrow()
     }
 
     /// Polars DataFrame 直接导出 Arrow 流，不经过 Python 行对象或整表拼接。
     #[staticmethod]
-    #[pyo3(signature=(frame, *, time, available_at=None, copy=true, token=None, **options))]
-    fn from_polars(
-        frame: &Bound<'_, PyAny>,
-        time: &str,
-        available_at: Option<&str>,
-        copy: bool,
-        token: Option<&CancelToken>,
-        options: Option<&Bound<'_, PyDict>>,
+    #[pyo3(signature=(*args, **kwargs), text_signature="(frame, *, time, available_at=None, copy=True, token=None, **options)")]
+    fn from_polars<'py>(
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Self> {
-        if !frame.is_instance(&frame.py().import("polars")?.getattr("DataFrame")?)? {
+        let source = Source::read("frame", args, kwargs)?;
+        if !source
+            .data
+            .is_instance(&args.py().import("polars")?.getattr("DataFrame")?)?
+        {
             return Err(error(invalid("frame", "需要 Polars DataFrame")));
         }
-        Self::from_arrow(frame, time, available_at, copy, token, options)
+        source.arrow()
     }
 
     #[getter]
