@@ -49,6 +49,34 @@ fn read<T: DeserializeOwned>(
 }
 
 impl RidgeModel {
+    // 依次编码各份 JSON；浮点按最长十进制表示，名字按转义上界，计入 Vec 增长和清单临时对象。
+    fn encoding_bytes(&self, package_id: &str) -> usize {
+        use std::num::Saturating as Count;
+
+        let names = self
+            .plan
+            .columns
+            .iter()
+            .chain(&self.plan.structure.target_columns);
+        let metadata = names.fold(Count(package_id.len()) * Count(16), |sum, name| {
+            sum + Count(64) + Count(name.len()) * Count(16)
+        });
+        let weights = Count(self.plan.output_size()) * (Count(self.plan.input_size()) + Count(1));
+        let values = weights + Count(self.plan.columns.len()) * Count(2);
+        (Count(8192) + metadata + values * Count(64)).0
+    }
+
+    /// 在请求配额内编码推理包；模型和包 ID 由调用方持有。
+    pub fn save_with_context(
+        &self,
+        directory: &Path,
+        package_id: &str,
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        let _encoding = ctx.reserve(self.encoding_bytes(package_id))?;
+        self.save(directory, package_id)
+    }
+
     /// 在新目录导出推理状态。清单最后写入，绝不覆盖已存在的包。
     pub fn save(&self, directory: &Path, package_id: &str) -> Result<(), Error> {
         if package_id.trim().is_empty() {

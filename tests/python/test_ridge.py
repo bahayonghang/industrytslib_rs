@@ -207,6 +207,83 @@ class RidgeTests(unittest.TestCase):
             )
         self.assertEqual(budget.used_bytes, 0)
 
+    def test_borrowed_model_prediction_and_matrices_after_fit_and_load(self):
+        # 单样本只有截距。系数占 32 KiB，远大于窗口和预测临时空间。
+        x = np.ones((1, 64, 1))
+        spec = dict(columns=["x"], target_columns=["x"], pred_len=64)
+        owner = its.CancelToken()
+        fitted = its.Ridge.fit(
+            x, x, **spec, mean=[0.0], scale=[1.0], fit_range=(0, 1), token=owner
+        )
+        reader = its.CancelToken()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "model"
+            fitted.save(path, package_id="fit")
+            loaded = its.Ridge.load(path, seq_len=64, **spec, token=reader)
+
+        for model, token in ((fitted, owner), (loaded, reader)):
+            resident = token.used_bytes
+            # 保留同一令牌上的另一份快照；借用者只为模型本身付费。
+            coefficients = model.coefficients
+            for call, kwargs, expected in (
+                (model.predict, dict(columns=["x"], original_units=False), x),
+                (model.design, dict(columns=["x"]), x.reshape(1, -1)),
+                (model.labels, dict(target_columns=["x"]), x.reshape(1, -1)),
+            ):
+                with self.subTest(loaded=model is loaded, method=call.__name__):
+                    tiny = its.CancelToken(memory_bytes=4096)
+                    with self.assertRaises(its.ResourceError):
+                        call(x, standardized=True, token=tiny, **kwargs)
+                    self.assertEqual(tiny.used_bytes, 0)
+                    self.assertFalse(tiny.copies)
+                    request = its.CancelToken(memory_bytes=resident + 4096)
+                    result = call(x, standardized=True, token=request, **kwargs)
+                    np.testing.assert_array_equal(result, expected, strict=True)
+                    self.assertGreaterEqual(request.peak_bytes, resident + x.nbytes)
+                    self.assertEqual(request.used_bytes, result.nbytes)
+                    del result
+                    self.assertEqual(request.used_bytes, 0)
+                    self.assertEqual(token.used_bytes, resident + coefficients.nbytes)
+            del coefficients
+            self.assertEqual(token.used_bytes, resident)
+
+    def test_borrowed_model_save_charges_model_once_and_owns_package_id(self):
+        owner = its.CancelToken()
+        model = its.Ridge.load(
+            _REFERENCES / "ridge-v1",
+            columns=_COLUMNS,
+            token=owner,
+            **_structure(_case()["inputs"]),
+        )
+        resident = owner.used_bytes
+        # 让保存成为峰值，按同一模型实测的编码工作区设置独立请求上限。
+        package_id = "温度\x01" * 4096
+        with tempfile.TemporaryDirectory() as root:
+            original = Path(root) / "original"
+            model.save(original, package_id=package_id, token=owner)
+            self.assertEqual(owner.used_bytes, resident)
+            target = Path(root) / "copy"
+            with self.subTest(budget="workspace"):
+                small = its.CancelToken(memory_bytes=owner.peak_bytes - resident)
+                with self.assertRaises(its.ResourceError):
+                    model.save(target, package_id=package_id, token=small)
+                self.assertEqual(small.used_bytes, 0)
+                self.assertEqual(list(Path(root).iterdir()), [original])
+            with self.subTest(budget="model_and_workspace"):
+                request = its.CancelToken(memory_bytes=owner.peak_bytes)
+                saved = Path(root) / "saved"
+                model.save(saved, package_id=package_id, token=request)
+                self.assertEqual(request.peak_bytes, owner.peak_bytes)
+                self.assertEqual(request.used_bytes, 0)
+                self.assertEqual(owner.used_bytes, resident)
+                cost = request.copies["ridge_package_id"]
+                self.assertEqual(cost["bytes"], len(package_id.encode()))
+                self.assertEqual(cost["count"], 1)
+                manifest = json.loads(
+                    (saved / "manifest.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["package_id"], package_id)
+
     def test_config_cancelled_before_invalid_arguments(self):
         stop = its.CancelToken()
         stop.cancel()
@@ -230,6 +307,7 @@ class RidgeTests(unittest.TestCase):
             with self.assertRaises(its.ResourceError):
                 model.save(path, package_id="\x01" * 65536, token=tiny)
             self.assertEqual(tiny.used_bytes, 0)
+            self.assertFalse(tiny.copies)
             self.assertFalse(path.exists())
         self.assertEqual(stop.peak_bytes, 0)
         self.assertFalse(stop.copies)

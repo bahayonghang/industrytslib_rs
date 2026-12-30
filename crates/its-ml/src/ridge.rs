@@ -252,6 +252,11 @@ impl Ridge {
         })
     }
 
+    /// 借用回归器时，只补计当前请求尚未持有的系数和截距空间。
+    pub fn borrowed_bytes(&self, ctx: &RunContext) -> usize {
+        self._permit.bytes() - self._permit.bytes_in(ctx)
+    }
+
     pub fn coefficients(&self) -> &[Vec<f64>] {
         &self.coefficients
     }

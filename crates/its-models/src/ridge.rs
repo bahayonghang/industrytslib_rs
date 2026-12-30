@@ -505,6 +505,26 @@ pub struct RidgeModel {
 }
 
 impl RidgeModel {
+    /// 在借用期间独立核算常驻模型。计划、标准化和回归器可能分别由不同请求创建。
+    pub fn borrow_model(&self, ctx: &RunContext) -> Result<Option<MemoryPermit>, Error> {
+        let mut bytes = self.regression.borrowed_bytes(ctx);
+        for permit in [
+            &self.plan._columns,
+            &self.plan._permit,
+            &self.plan.transform._permit,
+        ] {
+            bytes = bytes
+                .checked_add(permit.bytes() - permit.bytes_in(ctx))
+                .ok_or_else(overflow)?;
+        }
+        if bytes == 0 {
+            ctx.check()?;
+            Ok(None)
+        } else {
+            ctx.reserve(bytes).map(Some)
+        }
+    }
+
     pub fn plan(&self) -> &RidgePlan {
         &self.plan
     }

@@ -1,6 +1,5 @@
 //! float64 Ridge：交接独占的三维窗口，模型、标准化和包校验均由 SDK 负责。
 
-use std::num::Saturating as Count;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -195,7 +194,6 @@ impl PyRidge {
         copy: bool,
         token: &CancelToken,
     ) -> PyResult<Snapshot<f64>> {
-        token.ctx.check().map_err(error)?;
         let plan = self.model.plan();
         let spec = plan.structure();
         let (field, axis, expected) = if labels {
@@ -271,21 +269,6 @@ impl PyRidge {
             if coefficients { &shape } else { &shape[..1] },
             permit,
         )
-    }
-
-    // SDK 依次编码各份 JSON；浮点按最长十进制表示，名字按转义上界，计入 Vec 增长和清单临时对象。
-    fn save_budget(&self, package_id: &str) -> usize {
-        let plan = self.model.plan();
-        let names = plan
-            .columns()
-            .iter()
-            .chain(&plan.structure().target_columns);
-        let metadata = names.fold(Count(package_id.len()) * Count(16), |sum, name| {
-            sum + Count(64) + Count(name.len()) * Count(16)
-        });
-        let weights = Count(self.model.intercept().len())
-            * (Count(self.model.coefficients()[0].len()) + Count(1));
-        (Count(8192) + metadata + (weights + Count(plan.columns().len()) * Count(2)) * Count(64)).0
     }
 }
 
@@ -366,12 +349,15 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
-        token.ctx.check().map_err(error)?;
+        let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
         let package_id = package_id.extract::<&str>()?;
+        let _id = token.ctx.reserve(package_id.len()).map_err(error)?;
+        let start = Instant::now();
+        let package_id = package_id.to_owned();
+        token.record_copy("ridge_package_id", package_id.len(), start.elapsed());
         let path = path.extract::<PathBuf>()?;
-        crate::package::publish(py, token, &path, ID, |ctx, staged| {
-            let _writing = ctx.reserve(self.save_budget(package_id))?;
-            self.model.save(staged, package_id)
+        crate::package::publish(py, token, &path, ID, move |ctx, staged| {
+            self.model.save_with_context(staged, &package_id, ctx)
         })
     }
 
@@ -385,6 +371,7 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<Array<'py>> {
         let token = token.unwrap_or(&self.token);
+        let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
         let mut data = self.read(windows, columns, false, copy, token)?;
         let plan = self.model.plan();
         let spec = plan.structure();
@@ -416,6 +403,7 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<Array<'py>> {
         let token = token.unwrap_or(&self.token);
+        let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
         let mut data = self.read(array, columns, target, copy, token)?;
         let plan = self.model.plan();
         let py = array.py();
