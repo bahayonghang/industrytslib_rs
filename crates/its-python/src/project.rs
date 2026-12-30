@@ -1,4 +1,4 @@
-use crate::{CancelToken, compute, error};
+use crate::{CancelToken, context::worker, error};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 
@@ -18,7 +18,13 @@ pub(crate) fn run<'py>(
             &owned
         }
     };
-    let result = compute(py, token, |ctx| its_runtime::project::run(&project, ctx))?;
+    token.ctx.check().map_err(|mut stop| {
+        stop.stage = Some("project");
+        error(stop)
+    })?;
+    py.check_signals()?;
+    // 原生成功后由交付层检查停止信号，保留已经解析出的运行标识。
+    let result = worker(py, token, |ctx| its_runtime::project::run(&project, ctx))?;
     // Rust 结果和解释器接收的字节串会短暂共存。解码后的普通 Python 容器由调用者持有。
     let deliver = || {
         let _handoff = token.ctx.reserve(result.as_bytes().len()).map_err(error)?;

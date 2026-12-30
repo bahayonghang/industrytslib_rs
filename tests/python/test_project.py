@@ -210,9 +210,30 @@ input="windows.json"
                 token.cancel()
                 return str(path)
 
-        with self.assertRaises(its.CancelledError):
+        with self.assertRaises(its.CancelledError) as cancelled:
             its.run(InterruptedPath(), token=token)
+        self.assertEqual((cancelled.exception.stage, cancelled.exception.run_id), ('project', None))
         self.assertEqual(token.used_bytes, 0)
         self.assertEqual(token.copies, {})
-        with self.assertRaises(its.TimeoutError):
+        with self.assertRaises(its.TimeoutError) as expired:
             its.run(self.file, token=its.CancelToken(timeout_ms=0))
+        self.assertEqual((expired.exception.stage, expired.exception.run_id), ('project', None))
+
+    def test_cancel_during_delivery_retains_the_native_run_id(self):
+        token = its.CancelToken()
+        # 仅在调用线程完成真实解码时取消，不靠计时猜测原生工作线程何时返回。
+        def cancel_on_decode(frame, event, value):
+            if event == 'return' and frame.f_code is json.loads.__code__:
+                token.cancel()
+
+        previous = sys.getprofile()
+        sys.setprofile(cancel_on_decode)
+        try:
+            with self.assertRaises(its.CancelledError) as cancelled:
+                its.run(self.file, token=token)
+        finally:
+            sys.setprofile(previous)
+        exc = cancelled.exception
+        self.assertEqual((exc.code, exc.stage, exc.run_id), ('cancelled', 'delivery', '回放'))
+        self.assertEqual(token.copies['project_json']['count'], 1)
+        self.assertEqual((token.active_calls, token.used_bytes), (0, 0))

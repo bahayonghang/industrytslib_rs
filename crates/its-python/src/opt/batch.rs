@@ -43,10 +43,14 @@ impl EventId {
     }
     #[getter]
     fn stage(&self) -> &'static str {
-        match self.raw.stage {
-            Stage::Initial => "initial",
-            Stage::Offspring => "offspring",
-        }
+        stage_name(self.raw.stage)
+    }
+}
+
+pub(super) fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Initial => "initial",
+        Stage::Offspring => "offspring",
     }
 }
 

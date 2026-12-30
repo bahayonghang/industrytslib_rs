@@ -74,6 +74,8 @@ class BatchOptimization(unittest.TestCase):
             with self.assertRaises(its.OptimizationError) as active:
                 trial.ask()
             self.assertEqual(active.exception.code, 'in_flight')
+            self.assertEqual((active.exception.stage, active.exception.run_id, active.exception.batch_id),
+                             ('offspring', current.ids[0].run, current.ids[0].batch))
             good = scores(current)
             bad_f = good.F.copy()
             bad_f[-1, 1] = np.nan
@@ -97,7 +99,10 @@ class BatchOptimization(unittest.TestCase):
             ):
                 with self.subTest(code=code), self.assertRaises(kind) as failure:
                     trial.tell(submitted)
-                self.assertEqual(failure.exception.code, code)
+                exc = failure.exception
+                self.assertEqual(exc.code, code)
+                self.assertEqual((exc.stage, exc.run_id, exc.batch_id),
+                                 ('offspring', current.ids[0].run, current.ids[0].batch))
                 self.assertEqual((trial.stats.issued, trial.stats.committed, trial.stats.actual_rows),
                                  (16, 8, 8))
                 self.assertEqual(token.used_bytes, before)
@@ -106,6 +111,8 @@ class BatchOptimization(unittest.TestCase):
             with self.assertRaises(its.OptimizationError) as closed:
                 trial.tell(good)
             self.assertEqual(closed.exception.code, 'closed')
+            self.assertIsNone(closed.exception.stage)
+            self.assertIsNone(getattr(closed.exception, 'batch_id', None))
             np.testing.assert_array_equal(trial.ask().x, control.ask().x)
 
     def test_integer_precision_choice_dictionary_and_scaled_constraint_diagnostics(self):
@@ -208,16 +215,20 @@ class BatchOptimization(unittest.TestCase):
         exc = failure.exception
         self.assertIs(exc.__cause__, cause)
         self.assertIsNotNone(cause.__traceback__)
-        self.assertEqual((exc.code, exc.run_id, exc.batch_id), ('callback_failed', seen[1].run, 1))
+        self.assertEqual((exc.code, exc.stage, exc.run_id, exc.batch_id),
+                         ('callback_failed', 'offspring', seen[1].run, 1))
         self.assertEqual((exc.stats.calls, exc.stats.actual_rows, exc.stats.failed,
                           exc.stats.committed, len(seen)), (2, 16, 8, 8, 2))
 
         def malformed(batch):
+            seen.append(batch.ids[0])
             return scores(batch)._replace(ids=batch.ids[:1])
 
         with self.assertRaises(its.ShapeError) as invalid:
             opt.NSGA2(8).solve(opt.Problem(problem_spec(), malformed), budget=32, seed=7)
-        stats = invalid.exception.stats
+        exc = invalid.exception
+        self.assertEqual((exc.stage, exc.run_id, exc.batch_id), ('initial', seen[-1].run, 0))
+        stats = exc.stats
         self.assertEqual((stats.failed, stats.actual_rows, stats.committed), (8, 8, 0))
 
     def test_cancel_during_callback_accounts_late_work_without_publishing(self):
@@ -231,8 +242,10 @@ class BatchOptimization(unittest.TestCase):
 
         with self.assertRaises(its.CancelledError) as interrupted:
             opt.NSGA2(8).solve(opt.Problem(problem_spec(), cancel), budget=16, seed=7, token=token)
+        self.assertEqual(interrupted.exception.stage, 'initial')
         stats = interrupted.exception.stats
-        self.assertEqual((stats.calls, stats.issued, stats.actual_rows, stats.committed), (1, 8, 8, 0))
+        self.assertEqual((stats.calls, stats.issued, stats.actual_rows, stats.failed, stats.committed),
+                         (1, 8, 8, 0, 0))
         self.assertEqual(token.used_bytes, 0)
 
         def keyboard(batch):
@@ -246,15 +259,32 @@ class BatchOptimization(unittest.TestCase):
             reply = scores(session.ask())
             session.cancel()
             session.cancel()
-            with self.assertRaises(its.CancelledError):
+            with self.assertRaises(its.CancelledError) as late:
                 session.tell(reply)
+            exc = late.exception
+            self.assertEqual((exc.stage, exc.run_id, exc.batch_id), ('initial', reply.ids[0].run, 0))
+            self.assertEqual((exc.stats.calls, exc.stats.actual_rows, exc.stats.failed, exc.stats.committed),
+                             (1, 4, 0, 0))
             with self.assertRaises(its.OptimizationError):
                 session.tell(reply)
+            self.assertEqual((session.stats.calls, session.stats.failed), (1, 0))
             with self.assertRaises(its.CancelledError):
                 session.ask()
             with self.assertRaises(its.CancelledError):
                 session.result()
         self.assertEqual((session.stats.issued, session.stats.committed, session.stats.actual_rows), (4, 0, 4))
+
+    def test_cancel_before_next_ask_does_not_blame_the_committed_batch(self):
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
+            batch = session.ask()
+            session.tell(scores(batch))
+            session.cancel()
+            with self.assertRaises(its.CancelledError) as stopped:
+                session.ask()
+            exc = stopped.exception
+            self.assertEqual((exc.run_id, exc.stats.committed), (batch.ids[0].run, 4))
+            self.assertIsNone(exc.stage)
+            self.assertIsNone(getattr(exc, 'batch_id', None))
 
     def test_unfinished_context_exit_cancels_and_releases_workspaces(self):
         token = its.CancelToken()

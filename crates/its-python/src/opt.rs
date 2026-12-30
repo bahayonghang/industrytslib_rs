@@ -5,7 +5,7 @@ mod reply;
 mod result;
 mod spec;
 
-use crate::{CancelToken, buffer::require_copy, compute, error};
+use crate::{CancelToken, buffer::require_copy, context::worker, error};
 use batch::{CandidateBatch, Pending};
 use its_core::Error;
 use its_opt::{AskTell, Nsga2};
@@ -49,46 +49,54 @@ impl OptSession {
         let replies = reply::snapshot(scores, session, pending, &self.token)?;
         let session = self.inner.as_mut().unwrap();
         let before = session.report().stats.actual_rows;
-        // 迟到回传不再申请资源，也不能被 compute 的入口检查提前丢弃：SDK 需要按
-        // 原始事件去重和核账。正常提交仍由可中断的计算工作线程完成。
-        let result = if let Err(stop) = self.token.ctx.check() {
-            let late = py.detach(|| session.tell(replies));
-            match late {
-                Err(e) if matches!(e.code, "duplicate" | "unknown" | "closed") => Err(error(e)),
-                _ => Err(error(stop)),
-            }
-        } else {
-            compute(py, &self.token, |_| session.tell(replies))
-        };
+        // 完整快照必须交给 SDK 校验并核账。即使已经收到中断，也要先通知会话
+        // 禁止更新种群，等计量完成后再向调用者重抛原信号。
+        let signal = py.check_signals().inspect_err(|_| self.token.ctx.cancel());
+        let result = worker(py, &self.token, |_| session.tell(replies));
         if session.report().stats.actual_rows != before {
             self.pending = None;
         }
+        signal?;
         result?;
         self.token.deliver(())
     }
 
-    fn diagnostic(&self, py: Python<'_>, exception: PyErr) -> PyResult<PyErr> {
+    // 提交和失败结算都可能释放在途表，先保留发出时的身份，不能信任回复里的 ID。
+    fn pending_id(&self) -> Option<its_opt::EventId> {
+        self.pending.as_ref().map(|batch| batch.ids[0])
+    }
+
+    fn diagnostic(
+        &self,
+        py: Python<'_>,
+        exception: PyErr,
+        event: Option<its_opt::EventId>,
+    ) -> PyResult<PyErr> {
         if exception.is_instance_of::<PyKeyboardInterrupt>(py) {
             self.token.ctx.cancel();
             return Ok(exception);
         }
         let value = exception.value(py);
         value.setattr("stats", self.stats())?;
-        if let Some(id) = self
-            .inner
-            .as_ref()
-            .and_then(|s| s.report().events.last())
-            .map(|e| e.candidate.id)
-        {
+        if let Some(id) = event {
             value.setattr("run_id", id.run)?;
             value.setattr("batch_id", id.batch)?;
+            value.setattr("stage", batch::stage_name(id.stage))?;
+        } else if let Some(last) = self.inner.as_ref().and_then(|s| s.report().events.last()) {
+            // 两批之间只有运行标识仍然有效，上次已提交的批次不是本次失败的候选。
+            value.setattr("run_id", last.candidate.id.run)?;
         }
         Ok(exception)
     }
 
     // 直接评价已经实际启动了整批。异常或错误响应只能按发出的事件计费，不能
     // 信任回传行数；外部 tell 的非法尝试则仍允许按正确身份重新提交。
-    fn fail_callback(&mut self, py: Python<'_>, exception: PyErr) -> PyResult<PyErr> {
+    fn fail_callback(
+        &mut self,
+        py: Python<'_>,
+        exception: PyErr,
+        event: Option<its_opt::EventId>,
+    ) -> PyResult<PyErr> {
         if let (Some(session), Some(pending)) = (&mut self.inner, self.pending.take()) {
             let cause = Error::new(
                 "callback_failed",
@@ -102,7 +110,7 @@ impl OptSession {
                 return Err(error(e));
             }
         }
-        self.diagnostic(py, exception)
+        self.diagnostic(py, exception, event)
     }
 }
 
@@ -142,10 +150,11 @@ impl OptSession {
     fn ask<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, CandidateBatch>>> {
         self.current()?;
         if let Err(stop) = self.token.ctx.check() {
-            return Err(self.diagnostic(py, error(stop))?);
+            return Err(self.diagnostic(py, error(stop), self.pending_id())?);
         }
-        if self.pending.is_some() {
-            return Err(invalid("in_flight", "batch", "上一批尚未收齐"));
+        if let Some(event) = self.pending_id() {
+            let reason = invalid("in_flight", "batch", "上一批尚未收齐");
+            return Err(self.diagnostic(py, reason, Some(event))?);
         }
         let session = self.inner.as_mut().unwrap();
         if session.report().stop == Some(its_opt::Stop::Failed) {
@@ -159,21 +168,22 @@ impl OptSession {
             &self.dictionaries,
             &mut self.pending,
         ) {
-            Err(e) => Err(self.diagnostic(py, e)?),
+            Err(e) => Err(self.diagnostic(py, e, self.pending_id())?),
             Ok(batch) => Ok(batch),
         }
     }
 
     fn tell(&mut self, py: Python<'_>, scores: &Bound<'_, PyAny>) -> PyResult<()> {
+        let event = self.pending_id();
         match self.submit(py, scores) {
-            Err(e) => Err(self.diagnostic(py, e)?),
+            Err(e) => Err(self.diagnostic(py, e, event)?),
             Ok(()) => Ok(()),
         }
     }
 
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, SolveResult>> {
         match result::publish(py, &self.token, self.current()?.report()) {
-            Err(e) => Err(self.diagnostic(py, e)?),
+            Err(e) => Err(self.diagnostic(py, e, self.pending_id())?),
             Ok(result) => Ok(result),
         }
     }
@@ -203,6 +213,7 @@ impl OptSession {
             ));
         }
         while let Some(batch) = self.ask(py)? {
+            let event = self.pending_id();
             let scores = match callback.call1((batch,)) {
                 Ok(value) => value,
                 Err(cause) => {
@@ -217,11 +228,11 @@ impl OptSession {
                         e.set_cause(py, Some(cause));
                         e
                     };
-                    return Err(self.fail_callback(py, exception)?);
+                    return Err(self.fail_callback(py, exception, event)?);
                 }
             };
             if let Err(e) = self.submit(py, &scores) {
-                return Err(self.fail_callback(py, e)?);
+                return Err(self.fail_callback(py, e, event)?);
             }
         }
         self.result(py)
