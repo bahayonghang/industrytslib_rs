@@ -21,6 +21,7 @@ fn shape(field: &'static str, reason: &'static str) -> PyErr {
     error(Error::new("invalid_shape", field, "dataset", reason))
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Unit {
     Seconds,
     Millis,
@@ -34,7 +35,7 @@ pub(super) struct Times {
 }
 
 impl Times {
-    fn millis(&self, row: usize) -> Result<i64, Error> {
+    fn millis(&self, row: usize, field: &'static str) -> Result<i64, Error> {
         let x = self.values.values[row];
         match self.unit {
             Unit::Seconds => x.checked_mul(1000),
@@ -42,7 +43,7 @@ impl Times {
             Unit::Micros => (x % 1000 == 0).then_some(x / 1000),
             Unit::Nanos => (x % 1_000_000 == 0).then_some(x / 1_000_000),
         }
-        .ok_or_else(|| invalid("time", "时间无法无损转换为 UTC 毫秒"))
+        .ok_or_else(|| invalid(field, "时间无法无损转换为 UTC 毫秒"))
     }
 }
 
@@ -124,9 +125,9 @@ impl Chunk {
     }
 
     fn timestamps(&self, row: usize) -> Result<(i64, i64), Error> {
-        let sample = self.time.millis(row)?;
+        let sample = self.time.millis(row, "time")?;
         let available = match &self.available {
-            Some(values) => values.millis(row)?,
+            Some(values) => values.millis(row, "available_at")?,
             None => sample,
         };
         Ok((sample, available))

@@ -32,41 +32,68 @@ fn schema_error() -> PyErr {
     ))
 }
 
-fn times(
-    pa: &Bound<'_, PyModule>,
-    column: &Bound<'_, PyAny>,
-    token: &CancelToken,
-) -> PyResult<Times> {
-    let ty = column.getattr("type")?;
-    let int64 = pa.call_method0("int64")?;
-    let unit = if ty.eq(&int64)? {
-        Unit::Millis
-    } else if pa
-        .getattr("types")?
-        .call_method1("is_timestamp", (&ty,))?
-        .is_truthy()?
-    {
-        match ty.getattr("unit")?.extract::<String>()?.as_str() {
-            "s" => Unit::Seconds,
-            "ms" => Unit::Millis,
-            "us" => Unit::Micros,
-            "ns" => Unit::Nanos,
-            _ => return Err(error(invalid("time", "不支持的时间单位"))),
-        }
-    } else {
-        return Err(error(invalid("time", "时间列须为 timestamp 或 int64 毫秒")));
-    };
-    if column.getattr("null_count")?.extract::<usize>()? != 0 {
-        return Err(error(invalid("time", "时间列不允许空值")));
+/// 在取批前绑定时间列。每批均核对原模式，采样和发布可使用不同的时间单位。
+struct TimeField {
+    index: usize,
+    role: &'static str,
+    unit: Unit,
+}
+
+impl TimeField {
+    fn bind(
+        schema: &Bound<'_, PyAny>,
+        pa: &Bound<'_, PyModule>,
+        int64: &Bound<'_, PyAny>,
+        name: &str,
+        role: &'static str,
+    ) -> PyResult<Self> {
+        let index = schema
+            .call_method1("get_field_index", (name,))?
+            .extract::<isize>()?;
+        let index =
+            usize::try_from(index).map_err(|_| error(invalid(role, "时间列不存在或重名")))?;
+        let ty = schema.call_method1("field", (index,))?.getattr("type")?;
+        let unit = if ty.eq(int64)? {
+            Unit::Millis
+        } else if pa
+            .getattr("types")?
+            .call_method1("is_timestamp", (&ty,))?
+            .is_truthy()?
+        {
+            match ty.getattr("unit")?.extract::<&str>()? {
+                "s" => Unit::Seconds,
+                "ms" => Unit::Millis,
+                "us" => Unit::Micros,
+                "ns" => Unit::Nanos,
+                _ => return Err(error(invalid(role, "不支持的时间单位"))),
+            }
+        } else {
+            return Err(error(invalid(role, "时间列须为 timestamp 或 int64 毫秒")));
+        };
+        Ok(Self { index, role, unit })
     }
-    // 直接读取时间戳的物理整数；经 Python datetime 会截去纳秒并引入本地时区。
-    let view = column
-        .call_method1("view", (int64,))?
-        .call_method0("to_numpy")?;
-    Ok(Times {
-        values: array(&view, "time", token)?,
-        unit,
-    })
+
+    fn view<'py>(
+        &self,
+        batch: &Bound<'py, PyAny>,
+        int64: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let column = batch.call_method1("column", (self.index,))?;
+        if column.getattr("null_count")?.extract::<usize>()? != 0 {
+            return Err(error(invalid(self.role, "时间列不允许空值")));
+        }
+        // 直接读取物理整数；经 Python datetime 会截去纳秒并引入本地时区。
+        column
+            .call_method1("view", (int64,))?
+            .call_method0("to_numpy")
+    }
+
+    fn snapshot(&self, view: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<Times> {
+        Ok(Times {
+            values: array(view, self.role, token)?,
+            unit: self.unit,
+        })
+    }
 }
 
 fn numeric(column: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<ArrowColumn> {
@@ -134,15 +161,14 @@ pub(super) fn read(
     check()?;
     let schema = reader.getattr("schema")?;
     let width = schema.len()?;
-    let find = |name: &str| {
-        let index = schema
-            .call_method1("get_field_index", (name,))?
-            .extract::<isize>()?;
-        usize::try_from(index).map_err(|_| schema_error())
+    let int64 = pa.call_method0("int64")?;
+    let sample = TimeField::bind(&schema, &pa, &int64, time, "time")?;
+    let published = available
+        .map(|name| TimeField::bind(&schema, &pa, &int64, name, "available_at"))
+        .transpose()?;
+    let indices = || {
+        (0..width).filter(|&i| i != sample.index && published.as_ref().is_none_or(|p| i != p.index))
     };
-    let sample = find(time)?;
-    let published = available.map(find).transpose()?;
-    let indices = || (0..width).filter(|&i| i != sample && Some(i) != published);
     if width != columns.len() + 1 + usize::from(published.is_some()) {
         return Err(schema_error());
     }
@@ -171,9 +197,14 @@ pub(super) fn read(
             continue;
         }
         let column = |index: usize| batch.call_method1("column", (index,));
-        let time = times(&pa, &column(sample)?, token)?;
-        let available = published
-            .map(|i| times(&pa, &column(i)?, token))
+        let ticks = sample.view(&batch, &int64)?;
+        let publication = published
+            .as_ref()
+            .map(|field| field.view(&batch, &int64).map(|view| (field, view)))
+            .transpose()?;
+        let time = sample.snapshot(&ticks, token)?;
+        let available = publication
+            .map(|(field, view)| field.snapshot(&view, token))
             .transpose()?;
         let permit = token
             .ctx

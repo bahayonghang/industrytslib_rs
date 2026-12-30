@@ -316,6 +316,49 @@ class DatasetTest(unittest.TestCase):
                 self.assertFalse(any(k.startswith("numpy_") for k in token.copies))
                 self.assertEqual(token.used_bytes, 0)
 
+    def test_arrow_time_schema_is_checked_before_pulling_batches(self):
+        table = chunked()
+        invalid = pa.array([1.0] * len(table))
+        for field, source in (
+            ("time", table.set_column(0, "time", invalid)),
+            ("available_at", table.append_column("published", invalid)),
+        ):
+            with self.subTest(field=field):
+                pulls = []
+
+                def batches():
+                    for batch in source.to_batches():
+                        pulls.append(1)
+                        yield batch
+
+                reader = pa.RecordBatchReader.from_batches(source.schema, batches())
+                token = its.CancelToken()
+                with self.assertRaises(its.ConfigurationError) as caught:
+                    its.Dataset.from_arrow(
+                        reader, time="time", available_at="published" if field == "available_at" else None,
+                        columns=COLUMNS, token=token, **PLAN
+                    )
+                self.assertEqual(pulls, [])
+                self.assertEqual(caught.exception.field, field)
+                self.assertEqual(token.used_bytes, 0)
+
+    def test_arrow_availability_uses_its_own_unit_and_error_field(self):
+        table = chunked()
+        for first in (None, 1):
+            stamps = pa.array([first, *(i * 10**9 for i in range(1, len(table)))], type=pa.timestamp("ns"))
+            with self.assertRaises(its.ConfigurationError) as caught:
+                its.Dataset.from_arrow(
+                    table.append_column("published", stamps), time="time", available_at="published",
+                    columns=COLUMNS, **PLAN
+                )
+            self.assertEqual(caught.exception.field, "available_at")
+        stamps = pa.array(range(len(table)), type=pa.timestamp("s"))
+        dataset = its.Dataset.from_arrow(
+            table.append_column("published", stamps), time="time", available_at="published",
+            columns=COLUMNS, **PLAN
+        )
+        np.testing.assert_array_equal(next(dataset.train.batches(1)).anchors, [1000])
+
     def test_rejects_arrow_reordering_null_times_and_lossy_coercion(self):
         table = chunked()
         ticks = [i * 10**6 for i in range(-1, 11)]
