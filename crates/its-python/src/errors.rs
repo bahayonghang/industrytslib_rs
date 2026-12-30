@@ -38,13 +38,18 @@ pub(crate) fn error(e: Error) -> PyErr {
         "invalid_config"
         | "copy_required"
         | "invalid_schema"
+        | "invalid_scan"
         | "invalid_preprocess"
         | "unsupported_preprocess"
         | "unsupported_capability" => ConfigurationError::new_err(message),
-        "invalid_source" | "decode_failed" => DataSourceError::new_err(message),
-        "invalid_observation" | "invalid_time" | "invalid_data" | "invalid_dataset" => {
-            DataQualityError::new_err(message)
-        }
+        "invalid_source" | "decode_failed" | "version_changed" => DataSourceError::new_err(message),
+        "invalid_observation"
+        | "invalid_time"
+        | "invalid_data"
+        | "invalid_dataset"
+        | "empty_partition"
+        | "sample_conflict"
+        | "revision_conflict" => DataQualityError::new_err(message),
         "invalid_score" | "numerical_error" => NumericalError::new_err(message),
         "invalid_model" | "invalid_ridge" | "invalid_package" | "invalid_training"
         | "tensor_error" | "invalid_checkpoint" => ModelError::new_err(message),

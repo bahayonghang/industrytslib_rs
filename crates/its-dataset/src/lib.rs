@@ -220,11 +220,33 @@ pub struct Dataset<'a> {
 
 impl<'a> Dataset<'a> {
     pub fn plan(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
+        Self::fit_plan(sources, plan, None, ctx)
+    }
+
+    /// 接收调用方为配置快照取得的同一请求许可，按实际容量补齐配置与拟合统计量。
+    pub fn plan_with_permit(
+        sources: &'a [&'a Snapshot],
+        plan: Plan,
+        permit: MemoryPermit,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        Self::fit_plan(sources, plan, Some(permit), ctx)
+    }
+
+    fn fit_plan(
+        sources: &'a [&'a Snapshot],
+        plan: Plan,
+        permit: Option<MemoryPermit>,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
         ctx.check()?;
-        let config = ctx.reserve(
-            plan.heap_bytes()
-                .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>()),
-        )?;
+        let bytes = plan
+            .heap_bytes()
+            .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>());
+        let config = match permit {
+            Some(permit) => ctx.resize(permit, bytes)?,
+            None => ctx.reserve(bytes)?,
+        };
         let mut data = Self::index(sources, plan, ctx, config)?;
         data.fit = data.fit_training()?;
         ctx.check()?;

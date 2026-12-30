@@ -114,45 +114,54 @@ pub(super) fn read(
     if !table.hasattr("__arrow_c_stream__")? {
         return Err(error(invalid("table", "需要 Arrow PyCapsule 流")));
     }
+    let check = || {
+        py.check_signals()?;
+        token.ctx.check().map_err(error)
+    };
+    check()?;
     let reader = pa
         .getattr("RecordBatchReader")?
         .call_method1("from_stream", (table,))?;
+    check()?;
     let schema = reader.getattr("schema")?;
-    let names: Vec<String> = schema.getattr("names")?.extract()?;
+    let width = schema.len()?;
     let find = |name: &str| {
-        names
-            .iter()
-            .position(|s| s == name)
-            .ok_or_else(schema_error)
+        let index = schema
+            .call_method1("get_field_index", (name,))?
+            .extract::<isize>()?;
+        usize::try_from(index).map_err(|_| schema_error())
     };
     let sample = find(time)?;
     let published = available.map(find).transpose()?;
-    let indices = || (0..names.len()).filter(|&i| i != sample && Some(i) != published);
+    let indices = || (0..width).filter(|&i| i != sample && Some(i) != published);
     if time.is_empty()
         || available == Some(time)
         || available == Some("")
         || columns
             .iter()
             .any(|s| s == time || Some(s.as_str()) == available)
-        || !indices().map(|i| &names[i]).eq(columns)
+        || width != columns.len() + 1 + usize::from(published.is_some())
     {
         return Err(schema_error());
     }
     let double = pa.call_method0("float64")?;
-    for i in indices() {
-        if !schema
-            .call_method1("field", (i,))?
-            .getattr("type")?
-            .eq(&double)?
-        {
+    for (i, name) in indices().zip(columns) {
+        let field = schema.call_method1("field", (i,))?;
+        let field_name = field.getattr("name")?;
+        if field_name.extract::<&str>()? != name || !field.getattr("type")?.eq(&double)? {
             return Err(schema_error());
         }
     }
     let mut chunks = Chunks::default();
-    for batch in reader.try_iter()? {
-        token.ctx.check().map_err(error)?;
-        py.check_signals()?;
-        let batch = batch?;
+    let mut batches = reader.try_iter()?;
+    loop {
+        // next 可能推进不可回退的流；取批期间取消时也不能复制迟到的批次。
+        check()?;
+        let next = batches.next();
+        check()?;
+        let Some(batch) = next.transpose()? else {
+            break;
+        };
         if !batch.getattr("schema")?.eq(&schema)? {
             return Err(schema_error());
         }

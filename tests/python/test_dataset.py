@@ -168,6 +168,38 @@ class DatasetTest(unittest.TestCase):
             np.testing.assert_array_equal(last.valid[1, :, 1], [True, False])
             self.assertEqual(source.fit["features"]["a"]["count"], 2)
 
+    def test_arrow_cancellation_stops_pulls_and_discards_late_batch(self):
+        # 首批时间有空值；若先处理迟到的批次，就会错误地抛出配置异常。
+        table = chunked(ticks=[None if i == 0 else i * 10**6 for i in range(-1, 11)])
+        for cancel_on_open in (True, False):
+            with self.subTest(cancel_on_open=cancel_on_open):
+                token = its.CancelToken()
+                pulls = []
+
+                def batches():
+                    for i, batch in enumerate(table.to_batches()):
+                        pulls.append(i)
+                        token.cancel()
+                        yield batch
+
+                class Stream:
+                    def __arrow_c_stream__(self, requested_schema=None):
+                        reader = pa.RecordBatchReader.from_batches(
+                            table.schema, batches()
+                        )
+                        capsule = reader.__arrow_c_stream__(requested_schema)
+                        if cancel_on_open:
+                            token.cancel()
+                        return capsule
+
+                with self.assertRaises(its.CancelledError):
+                    its.Dataset.from_arrow(
+                        Stream(), time="time", columns=COLUMNS, token=token, **PLAN
+                    )
+                self.assertEqual(pulls, [] if cancel_on_open else [0])
+                self.assertFalse(any(k.startswith("numpy_") for k in token.copies))
+                self.assertEqual(token.used_bytes, 0)
+
     def test_rejects_arrow_reordering_null_times_and_lossy_coercion(self):
         table = chunked()
         ticks = [i * 10**6 for i in range(-1, 11)]
@@ -184,13 +216,36 @@ class DatasetTest(unittest.TestCase):
                 )
             self.assertEqual(token.used_bytes, 0)
 
+    def test_plan_name_snapshot_is_charged_once_before_column_resolution(self):
+        # 96 KiB 的未知列名能放一份，若 SDK 重复收费，就会掩盖真正的列绑定错误。
+        name = "温" * 32768
+        plan = PLAN | {"features": (name,)}
+        token = its.CancelToken(memory_bytes=112 << 10)
+        with self.assertRaises(its.DataQualityError) as caught:
+            its.Dataset.from_numpy(**sample(), **plan, token=token)
+        self.assertEqual(caught.exception.field, "signal")
+        self.assertGreaterEqual(token.copies["config_names"]["bytes"], len(name.encode()))
+        self.assertEqual(token.used_bytes, 0)
+
     def test_invalid_schema_boundaries_and_budget(self):
         args = sample()
+        errors = {
+            "invalid_config": its.ConfigurationError,
+            "invalid_dataset": its.DataQualityError,
+            "invalid_observation": its.DataQualityError,
+            "empty_partition": its.DataQualityError,
+            "invalid_shape": its.ShapeError,
+        }
         for changes, code in (
             ({"columns": ["a", "a", "y"]}, "invalid_config"),
+            ({"features": ["a", "a"]}, "invalid_config"),
+            ({"targets": [""]}, "invalid_config"),
+            ({"features": "a"}, "invalid_config"),
+            ({"targets": [1]}, "invalid_config"),
             ({"features": ["b", "missing"]}, "invalid_dataset"),
             ({"validation_end": 5100}, "invalid_dataset"),
             ({"strict": True}, "empty_partition"),
+            ({"available_at": args["time"] - 1}, "invalid_observation"),
             ({"copy": False}, "invalid_config"),
             ({"valid": args["valid"][:, 1:]}, "invalid_shape"),
             ({"values": args["values"].astype(np.float32)}, "invalid_shape"),
@@ -200,12 +255,15 @@ class DatasetTest(unittest.TestCase):
         ):
             with self.subTest(code=code, fields=list(changes)):
                 token = its.CancelToken()
-                with self.assertRaises(its.IndustryTSError) as caught:
+                with self.assertRaises(errors[code]) as caught:
                     its.Dataset.from_numpy(**(args | PLAN | changes), token=token)
                 self.assertEqual(caught.exception.code, code)
+                if code == "empty_partition":
+                    self.assertEqual(caught.exception.field, "labels")
+                    self.assertEqual(caught.exception.origin, "dataset")
                 self.assertEqual(token.used_bytes, 0)
         token = its.CancelToken(memory_bytes=64)
-        with self.assertRaises(its.IndustryTSError) as caught:
+        with self.assertRaises(its.ResourceError) as caught:
             its.Dataset.from_numpy(**args, **PLAN, token=token)
         self.assertEqual(caught.exception.code, "resource_exhausted")
         self.assertEqual(token.used_bytes, 0)

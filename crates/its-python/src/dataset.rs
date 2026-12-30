@@ -3,7 +3,7 @@ mod arrow;
 mod batch;
 mod source;
 
-use crate::{CancelToken, compute, error};
+use crate::{CancelToken, buffer, compute, error};
 use arrow::Chunks;
 use batch::{DatasetBatch, DatasetPartition};
 use its_core::{Error, MemoryPermit};
@@ -59,8 +59,6 @@ impl Store {
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 struct Settings {
-    features: Vec<String>,
-    targets: Vec<String>,
     history: usize,
     horizon: usize,
     train_end: i64,
@@ -80,31 +78,21 @@ struct Request {
     _names: MemoryPermit,
 }
 
-// 先借用列名计量，再让 PyO3 构造自有字符串。配置转换期间还会同时存在 SDK 列描述符。
-fn names_bytes(options: &Bound<'_, PyDict>, field: &'static str, extra: usize) -> PyResult<usize> {
-    let bad = || error(invalid(field, "须给出列名序列"));
-    let names = options.get_item(field)?.ok_or_else(bad)?;
-    if !names.is_instance_of::<pyo3::types::PyList>()
-        && !names.is_instance_of::<pyo3::types::PyTuple>()
-    {
-        return Err(bad());
-    }
-    let mut total = 0usize;
-    for name in names.try_iter()? {
-        let value = name?;
-        let text = value.extract::<&str>().map_err(|_| bad())?;
-        total = total.saturating_add(size_of::<String>() + text.len() + extra);
-    }
-    Ok(total)
+// 直接从借用名称构造 SDK 描述符，避免临时的字符串向量。
+fn plan_bytes<T>(names: &Bound<'_, PyAny>, field: &'static str) -> PyResult<usize> {
+    buffer::names_bytes(names, field, size_of::<T>() + SOURCE.len())
 }
 
-fn check_names(names: &[String], field: &'static str) -> PyResult<()> {
-    if names.is_empty()
-        || names
-            .iter()
-            .enumerate()
-            .any(|(i, n)| n.is_empty() || names[..i].contains(n))
-    {
+fn plan_columns<T>(names: &Bound<'_, PyAny>, make: impl Fn(Column) -> T) -> PyResult<Vec<T>> {
+    let mut columns = Vec::with_capacity(names.len()?);
+    for name in names.try_iter()? {
+        columns.push(make(Column::new(SOURCE, name?.extract::<&str>()?)));
+    }
+    Ok(columns)
+}
+
+fn check_names<T>(items: &[T], field: &'static str, name: impl Fn(&T) -> &str) -> PyResult<()> {
+    if !buffer::valid_names(items, name) {
         return Err(error(invalid(field, "列名须非空且不能重复")));
     }
     Ok(())
@@ -128,16 +116,12 @@ impl Request {
             ))
         };
         let options = options.ok_or_else(config)?;
-        let names = token
-            .ctx
-            .reserve(names_bytes(options, "columns", 0)?)
-            .map_err(error)?;
-        let columns = options
-            .get_item("columns")?
-            .ok_or_else(config)?
-            .extract::<Vec<String>>()
-            .map_err(|_| config())?;
-        check_names(&columns, "columns")?;
+        let (columns, names) = buffer::names(
+            &options.get_item("columns")?.ok_or_else(config)?,
+            "columns",
+            &token,
+        )?;
+        check_names(&columns, "columns", String::as_str)?;
         let step_ms = options
             .get_item("step_ms")?
             .ok_or_else(config)?
@@ -157,13 +141,6 @@ impl Request {
             token.record_copy("dataset_state_input", bytes.len(), start.elapsed());
             Action::Restore(saved, permit)
         } else {
-            let bytes = names_bytes(options, "features", size_of::<Feature>() + SOURCE.len())?
-                .saturating_add(names_bytes(
-                    options,
-                    "targets",
-                    size_of::<Column>() + SOURCE.len(),
-                )?);
-            let plan_permit = token.ctx.reserve(bytes).map_err(error)?;
             let settings: Settings = options.extract().map_err(|_| config())?;
             let strict = options.get_item("strict")?;
             let standardize = options.get_item("standardize")?;
@@ -172,23 +149,25 @@ impl Request {
             {
                 return Err(config());
             }
-            check_names(&settings.features, "features")?;
-            check_names(&settings.targets, "targets")?;
-            let column = |signal| Column {
-                source: SOURCE.into(),
-                signal,
-            };
+            let features = options.get_item("features")?.ok_or_else(config)?;
+            let targets = options.get_item("targets")?.ok_or_else(config)?;
+            let bytes =
+                plan_bytes::<Feature>(&features, "features")?
+                    .saturating_add(plan_bytes::<Column>(&targets, "targets")?);
+            let plan_permit = token.ctx.reserve(bytes).map_err(error)?;
+            let start = Instant::now();
+            let features = plan_columns(&features, |column| Feature {
+                column,
+                transforms: vec![],
+            })?;
+            let targets = plan_columns(&targets, std::convert::identity)?;
+            token.record_copy("config_names", bytes, start.elapsed());
+            check_names(&features, "features", |f| &f.column.signal)?;
+            check_names(&targets, "targets", |c| &c.signal)?;
             Action::Fit(
                 Plan {
-                    features: settings
-                        .features
-                        .into_iter()
-                        .map(|name| Feature {
-                            column: column(name),
-                            transforms: vec![],
-                        })
-                        .collect(),
-                    targets: settings.targets.into_iter().map(column).collect(),
+                    features,
+                    targets,
                     history: settings.history,
                     horizon: settings.horizon,
                     train_end: settings.train_end,
@@ -242,9 +221,7 @@ impl Request {
                 let sources = frozen.borrow_dependent();
                 match action {
                     Action::Fit(plan, permit) => {
-                        // SDK 入口按最终容量重新登记，同一份列配置不重复计费。
-                        drop(permit);
-                        Dataset::plan(sources, plan, ctx)
+                        Dataset::plan_with_permit(sources, plan, permit, ctx)
                     }
                     Action::Restore(bytes, _permit) => Dataset::restore(sources, &bytes, ctx),
                 }
