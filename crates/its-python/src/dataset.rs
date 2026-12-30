@@ -6,9 +6,9 @@ mod source;
 use crate::{CancelToken, buffer, compute, error};
 use arrow::Chunks;
 use batch::{DatasetBatch, DatasetPartition};
-use its_core::{Error, MemoryPermit};
+use its_core::{Error, MemoryPermit, RunContext};
 use its_data::Snapshot;
-use its_dataset::{Column, Dataset, Feature, Partition, Plan, Stats};
+use its_dataset::{Column, Dataset, Feature, Partition, Plan, PreparedDataset, Stats};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict},
@@ -73,7 +73,7 @@ enum Action {
 struct Request {
     columns: Vec<String>,
     step_ms: i64,
-    action: Action,
+    prepared: PreparedDataset,
     token: CancelToken,
     _names: MemoryPermit,
 }
@@ -91,11 +91,51 @@ fn plan_columns<T>(names: &Bound<'_, PyAny>, make: impl Fn(Column) -> T) -> PyRe
     Ok(columns)
 }
 
-fn check_names<T>(items: &[T], field: &'static str, name: impl Fn(&T) -> &str) -> PyResult<()> {
-    if !buffer::valid_names(items, name) {
-        return Err(error(invalid(field, "列名须非空且不能重复")));
+fn index<T>(
+    ctx: &RunContext,
+    items: &[T],
+    field: &'static str,
+    name: impl Fn(&T) -> &str,
+) -> Result<buffer::NameIndex, Error> {
+    buffer::NameIndex::new(ctx, items, name, || invalid(field, "列名须非空且不能重复"))
+}
+
+impl Action {
+    fn prepare(
+        self,
+        ctx: &RunContext,
+        columns: &[String],
+        step_ms: i64,
+    ) -> Result<PreparedDataset, Error> {
+        let projection = index(ctx, columns, "columns", String::as_str)?;
+        let prepared = match self {
+            Self::Fit(plan, permit) => PreparedDataset::prepare(plan, Some(permit), ctx)?,
+            Self::Restore(bytes, _permit) => PreparedDataset::decode(&bytes, ctx)?,
+        };
+        let plan = prepared.config();
+        if plan.step_ms != step_ms {
+            return Err(Error::new(
+                "invalid_dataset",
+                "step_ms",
+                "dataset",
+                "时间步长与保存状态不符",
+            ));
+        }
+        index(ctx, &plan.features, "features", |f| &f.column.signal)?;
+        index(ctx, &plan.targets, "targets", |c| &c.signal)?;
+        for column in plan.features.iter().map(|f| &f.column).chain(&plan.targets) {
+            ctx.check()?;
+            if column.source != SOURCE || projection.position(columns, &column.signal).is_none() {
+                return Err(Error::new(
+                    "invalid_dataset",
+                    "signal",
+                    "dataset",
+                    "测点不在读取投影内",
+                ));
+            }
+        }
+        Ok(prepared)
     }
-    Ok(())
 }
 
 impl Request {
@@ -121,7 +161,6 @@ impl Request {
             "columns",
             &token,
         )?;
-        check_names(&columns, "columns", String::as_str)?;
         let step_ms = options
             .get_item("step_ms")?
             .ok_or_else(config)?
@@ -162,8 +201,6 @@ impl Request {
             })?;
             let targets = plan_columns(&targets, std::convert::identity)?;
             token.record_copy("config_names", bytes, start.elapsed());
-            check_names(&features, "features", |f| &f.column.signal)?;
-            check_names(&targets, "targets", |c| &c.signal)?;
             Action::Fit(
                 Plan {
                     features,
@@ -187,10 +224,13 @@ impl Request {
                 plan_permit,
             )
         };
+        let prepared = compute(options.py(), &token, |ctx| {
+            action.prepare(ctx, &columns, step_ms)
+        })?;
         Ok(Self {
             columns,
             step_ms,
-            action,
+            prepared,
             token,
             _names: names,
         })
@@ -200,7 +240,7 @@ impl Request {
         let Self {
             columns,
             step_ms,
-            action,
+            prepared,
             token,
             _names,
         } = self;
@@ -219,12 +259,7 @@ impl Request {
             let frozen = Frozen::new(snapshot, |snapshot| [snapshot]);
             let index = Indexed::try_new(frozen, |frozen| {
                 let sources = frozen.borrow_dependent();
-                match action {
-                    Action::Fit(plan, permit) => {
-                        Dataset::plan_with_permit(sources, plan, permit, ctx)
-                    }
-                    Action::Restore(bytes, _permit) => Dataset::restore(sources, &bytes, ctx),
-                }
+                prepared.bind(sources)
             })?;
             Ok((index, permit))
         })?;

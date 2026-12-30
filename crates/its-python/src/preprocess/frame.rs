@@ -6,7 +6,7 @@ use its_core::{Error, MemoryPermit};
 use its_preprocess::{CleanStep, Cleaned, DifferenceInfo, Point, Transform};
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyFloat, PyInt, PyList},
+    types::{PyDict, PyFloat, PyInt, PyList, PyString},
 };
 use std::time::Instant;
 
@@ -59,6 +59,7 @@ impl Preprocessor {
     ) -> PyResult<(Frame<'py>, Batch)> {
         let start = Instant::now();
         let ctx = &self.token.ctx;
+        ctx.check().map_err(error)?;
         let first = data.get_item(&self.columns[0])?.ok_or_else(shape)?;
         let rows = first.cast::<PyList>().map_err(|_| shape())?.len();
         if rows == 0 || times.is_some_and(|t| t.len() != rows) {
@@ -67,6 +68,9 @@ impl Preprocessor {
         let count = self.columns.len();
         let mut slots = count.saturating_mul(rows);
         for i in 0..count {
+            if i.is_multiple_of(1024) {
+                ctx.check().map_err(error)?;
+            }
             slots = slots.saturating_add(self.progress.prefix(i).len());
         }
         let bytes = slots
@@ -86,18 +90,22 @@ impl Preprocessor {
             CleanStep::Causal(Transform::Difference { .. })
         );
         for (key, column) in data.iter() {
-            let name: String = key.extract().map_err(|_| shape())?;
+            ctx.check().map_err(error)?;
+            let name = key.extract::<&str>().map_err(|_| shape())?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
             if name.is_empty() || list.len() != rows {
                 return Err(shape());
             }
-            let selected = self.columns.contains(&name);
+            let selected = self.index.position(&self.columns, name).is_some();
             if !selected || difference {
                 frame.values.set_item(&key, list.get_slice(0, rows))?;
             }
             if !selected {
                 let mask = PyList::empty(py);
-                for value in list.iter() {
+                for (row, value) in list.iter().enumerate() {
+                    if row.is_multiple_of(1024) {
+                        ctx.check().map_err(error)?;
+                    }
                     mask.append(missing(number(&value)?))?;
                 }
                 frame.missing.set_item(key, mask)?;
@@ -108,6 +116,7 @@ impl Preprocessor {
         }
         let mut inputs = Vec::with_capacity(count);
         for (i, name) in self.columns.iter().enumerate() {
+            ctx.check().map_err(error)?;
             let column = data.get_item(name)?.ok_or_else(shape)?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
             let prefix = self.progress.prefix(i);
@@ -136,7 +145,7 @@ impl Preprocessor {
 }
 
 impl<'py> Frame<'py> {
-    fn fresh(&self, name: &str) -> PyResult<()> {
+    fn fresh(&self, name: &Bound<'py, PyAny>) -> PyResult<()> {
         if self.values.contains(name)? {
             return Err(error(invalid("columns", "结果列与已有列重名")));
         }
@@ -146,30 +155,35 @@ impl<'py> Frame<'py> {
     pub(super) fn finish(
         self,
         py: Python<'py>,
-        columns: &[String],
+        processor: &Preprocessor,
         outputs: &[Output],
     ) -> PyResult<Bound<'py, PyDict>> {
+        let ctx = &processor.token.ctx;
+        let columns = &processor.columns;
         let result = PyDict::new(py);
         let original = PyDict::new(py);
         let filled = PyDict::new(py);
         let details = PyDict::new(py);
         for (name, output) in columns.iter().zip(outputs) {
+            ctx.check().map_err(error)?;
+            let name = PyString::new(py, name);
             match output {
                 Output::Causal(points, difference) => {
                     let before = PyList::new(py, points.iter().map(|p| p.original_missing))?;
-                    original.set_item(name, &before)?;
-                    filled.set_item(name, PyList::new(py, points.iter().map(|p| p.filled))?)?;
+                    original.set_item(&name, &before)?;
+                    filled.set_item(&name, PyList::new(py, points.iter().map(|p| p.filled))?)?;
                     let target = if let Some(info) = difference {
-                        self.fresh(&info.differenced_column)?;
+                        let target = PyString::new(py, &info.differenced_column);
+                        self.fresh(&target)?;
                         self.missing
-                            .set_item(name, before.get_slice(0, points.len()))?;
-                        details.set_item(name, difference_info(py, info)?)?;
-                        &info.differenced_column
+                            .set_item(&name, before.get_slice(0, points.len()))?;
+                        details.set_item(&name, difference_info(py, info, &name, &target)?)?;
+                        target
                     } else {
                         name
                     };
                     self.values
-                        .set_item(target, PyList::new(py, points.iter().map(|p| p.value))?)?;
+                        .set_item(&target, PyList::new(py, points.iter().map(|p| p.value))?)?;
                     self.missing.set_item(
                         target,
                         PyList::new(py, points.iter().map(|p| missing(p.value)))?,
@@ -178,11 +192,11 @@ impl<'py> Frame<'py> {
                 Output::Clean(clean, skip) => {
                     let values = &clean.values()[*skip..];
                     self.values
-                        .set_item(name, PyList::new(py, values.iter().copied())?)?;
+                        .set_item(&name, PyList::new(py, values.iter().copied())?)?;
                     self.missing
-                        .set_item(name, PyList::new(py, values.iter().copied().map(missing))?)?;
+                        .set_item(&name, PyList::new(py, values.iter().copied().map(missing))?)?;
                     original.set_item(
-                        name,
+                        &name,
                         PyList::new(py, clean.original_missing()[*skip..].iter().copied())?,
                     )?;
                     filled.set_item(
@@ -207,16 +221,19 @@ impl<'py> Frame<'py> {
             }
             Output::Clean(clean, _) if !clean.detections().is_empty() => {
                 for key in self.values.keys().iter() {
-                    let name = key.extract::<String>()?;
-                    let Some(i) = columns.iter().position(|s| *s == name) else {
+                    ctx.check().map_err(error)?;
+                    let name = key.extract::<&str>()?;
+                    let Some(i) = processor.index.position(columns, name) else {
                         continue;
                     };
                     let Output::Clean(clean, _) = &outputs[i] else {
                         unreachable!()
                     };
                     let detection = &clean.detections()[0];
-                    let flag = format!("{name}_outlier_flag");
-                    let score = format!("{name}_outlier_score");
+                    // 直接构造 Python 结果键，values 和 missing 复用同一个对象。
+                    let base = PyString::new(py, name);
+                    let flag = base.add("_outlier_flag")?;
+                    let score = base.add("_outlier_score")?;
                     self.fresh(&flag)?;
                     self.fresh(&score)?;
                     self.values
@@ -243,10 +260,15 @@ impl<'py> Frame<'py> {
     }
 }
 
-fn difference_info<'py>(py: Python<'py>, info: &DifferenceInfo) -> PyResult<Bound<'py, PyDict>> {
+fn difference_info<'py>(
+    py: Python<'py>,
+    info: &DifferenceInfo,
+    original: &Bound<'py, PyString>,
+    target: &Bound<'py, PyString>,
+) -> PyResult<Bound<'py, PyDict>> {
     let details = PyDict::new(py);
-    details.set_item("original_column", &info.original_column)?;
-    details.set_item("differenced_column", &info.differenced_column)?;
+    details.set_item("original_column", original)?;
+    details.set_item("differenced_column", target)?;
     details.set_item("difference_order", info.difference_order)?;
     details.set_item("seasonal_difference", info.seasonal_difference)?;
     details.set_item("seasonal_periods", info.seasonal_periods)?;

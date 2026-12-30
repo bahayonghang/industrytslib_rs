@@ -207,6 +207,70 @@ class PreprocessTests(unittest.TestCase):
             with self.assertRaises(its.IndustryTSError):
                 plan.transform({**source, "a_outlier_score": [5.0] * 6})
 
+    def test_indexed_names_preserve_selection_and_frame_order(self):
+        # 未选列名大于整个请求预算；选列、输入和按名称排序的顺序各不相同。
+        unused = "ignored" * (1 << 18)
+        tag = "t" * (32 << 10)
+        columns = ["b", "y", tag]
+        data = {
+            "y": [0.0, 1.0, 2.0, 3.0, 10.0],
+            unused: [0.0, None, 2.0, 3.0, 4.0],
+            tag: [3.0] * 5,
+            "b": [0.0, 1.0, 4.0, 9.0, 16.0],
+        }
+        for name, options in (
+            ("series_difference", {"order": 1, "seasonal_periods": 2}),
+            ("outlier_iqr", {"iqr_factor": 1.5}),
+        ):
+            with self.subTest(name=name):
+                token = its.CancelToken(memory_bytes=1072 << 10)
+                stream = its.Preprocessor(name, columns=columns, online=False, token=token, **options)
+                resident = token.used_bytes
+                result = stream.transform(data)
+                self.assertEqual(token.used_bytes, resident)
+                self.assertEqual(list(result["original_missing"]), columns)
+                self.assertEqual(result["missing"][unused], [False, True, False, False, False])
+                values = result["values"]
+                if name == "series_difference":
+                    suffix = "_diff_1_seasonal_2"
+                    extra = [key + suffix for key in columns]
+                    self.assertEqual(values["b" + suffix], [None, None, None, 4.0, 4.0])
+                    self.assertEqual(result["info"]["columns"][tag]["differenced_column"], tag + suffix)
+                else:
+                    extra = [
+                        key + suffix
+                        for key in ("y", tag, "b")
+                        for suffix in ("_outlier_flag", "_outlier_score")
+                    ]
+                    self.assertEqual(values["y_outlier_flag"], [False] * 4 + [True])
+                    self.assertEqual(values[tag + "_outlier_score"], [0.0] * 5)
+                self.assertEqual(list(values), list(data) + extra)
+                self.assertEqual(list(result["missing"]), list(values))
+
+    def test_settings_capacity_survives_checkpoint_without_double_charging(self):
+        # 刚超过扩容边界的列头不能只按已写入的元素个数计费。
+        columns = [f"sensor_{i}" for i in range(257)]
+        token = its.CancelToken()
+        stream = its.Preprocessor("impute_forward_fill", columns=columns, token=token)
+        resident = token.used_bytes
+        state = stream.dumps()
+        del stream
+        self.assertEqual(token.used_bytes, 0)
+        restored = its.Preprocessor.loads(state, token=token)
+        self.assertEqual(token.used_bytes, resident)
+        del restored
+        self.assertEqual(token.used_bytes, 0)
+
+    def test_generated_weights_reuse_decode_permit(self):
+        # 足够容纳 64 KiB 权重和其余配置，但不能再叠加一份解码工作区。
+        token = its.CancelToken(memory_bytes=66 << 10)
+        stream = its.Preprocessor(
+            "smooth_moving_average", columns=["x"], method="weighted", window_size=8192, token=token
+        )
+        self.assertGreaterEqual(token.used_bytes, 8192 * 8)
+        del stream
+        self.assertEqual(token.used_bytes, 0)
+
     def test_offline_kernels_short_and_full_segments(self):
         for name, options, data, expected in (
             (

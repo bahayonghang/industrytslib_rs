@@ -92,6 +92,20 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
 }
 
 impl Plan {
+    fn validate(&self) -> Result<(), Error> {
+        let span = self.validation_end.checked_sub(self.train_end);
+        if self.step_ms <= 0
+            || self.history == 0
+            || self.horizon == 0
+            || self.features.is_empty()
+            || self.targets.is_empty()
+            || !span.is_some_and(|n| n > 0 && n % self.step_ms == 0)
+        {
+            return Err(invalid("plan", "时间边界、窗口或列定义无效"));
+        }
+        Ok(())
+    }
+
     // 只在确认训练分区非空后使用。训练历史的成员资格不依赖未来标签。
     fn last_train_anchor(&self) -> i64 {
         self.train_end - self.horizon as i64 * self.step_ms - self.step_ms
@@ -218,28 +232,27 @@ pub struct Dataset<'a> {
     _permit: MemoryPermit,
 }
 
-impl<'a> Dataset<'a> {
-    pub fn plan(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
-        Self::fit_plan(sources, plan, None, ctx)
+/// 在打开一次性数据源前核准配置。来源指纹与实际时间范围留到绑定快照时核对。
+pub struct PreparedDataset {
+    plan: Plan,
+    restored: Option<(Fitted, [u8; 32])>,
+    config: MemoryPermit,
+    context: RunContext,
+}
+
+impl PreparedDataset {
+    pub fn config(&self) -> &Plan {
+        &self.plan
     }
 
-    /// 接收调用方为配置快照取得的同一请求许可，按实际容量补齐配置与拟合统计量。
-    pub fn plan_with_permit(
-        sources: &'a [&'a Snapshot],
-        plan: Plan,
-        permit: MemoryPermit,
-        ctx: &RunContext,
-    ) -> Result<Self, Error> {
-        Self::fit_plan(sources, plan, Some(permit), ctx)
-    }
-
-    fn fit_plan(
-        sources: &'a [&'a Snapshot],
+    /// 配置来自已计费的快照时，按实际容量补齐配置与拟合统计量。
+    pub fn prepare(
         plan: Plan,
         permit: Option<MemoryPermit>,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
         ctx.check()?;
+        plan.validate()?;
         let bytes = plan
             .heap_bytes()
             .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>());
@@ -247,10 +260,18 @@ impl<'a> Dataset<'a> {
             Some(permit) => ctx.resize(permit, bytes)?,
             None => ctx.reserve(bytes)?,
         };
-        let mut data = Self::index(sources, plan, ctx, config)?;
-        data.fit = data.fit_training()?;
-        ctx.check()?;
-        Ok(data)
+        Ok(Self {
+            plan,
+            restored: None,
+            config,
+            context: ctx.clone(),
+        })
+    }
+}
+
+impl<'a> Dataset<'a> {
+    pub fn plan(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
+        PreparedDataset::prepare(plan, None, ctx)?.bind(sources)
     }
 
     fn index(
@@ -269,17 +290,10 @@ impl<'a> Dataset<'a> {
             .end
             .checked_sub(range.start)
             .ok_or_else(|| invalid("samples", "时间跨度溢出"))?;
-        if step <= 0
-            || span % step != 0
-            || plan.history == 0
-            || plan.horizon == 0
-            || plan.features.is_empty()
-            || plan.targets.is_empty()
-            || !(range.start < plan.train_end
-                && plan.train_end < plan.validation_end
-                && plan.validation_end < range.end)
+        if span % step != 0
+            || range.start >= plan.train_end
+            || plan.validation_end >= range.end
             || (plan.train_end - range.start) % step != 0
-            || (plan.validation_end - range.start) % step != 0
         {
             return Err(invalid("plan", "时间边界、窗口或列定义无效"));
         }

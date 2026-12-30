@@ -1,6 +1,10 @@
 //! 每个测点独占历史；整批成功后才用新状态替换旧状态。
 
-use super::{Preprocessor, config::Settings, invalid};
+use super::{
+    Preprocessor,
+    config::{Settings, plan_bytes, weight_bytes},
+    invalid,
+};
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_preprocess::{CleanStep, ColumnState, Mode, Transform};
 use serde::{Deserialize, Serialize};
@@ -113,9 +117,10 @@ impl Progress {
         }
     }
 
-    pub(super) fn resident_bytes(&self) -> Result<usize, Error> {
+    pub(super) fn resident_bytes(&self, ctx: &RunContext) -> Result<usize, Error> {
         let mut bytes = self.columns.capacity() * size_of::<History>();
         for history in &self.columns {
+            ctx.check()?;
             bytes += match history {
                 History::Native(state) => state.resident_bytes(self.rows).map_err(|_| damaged())?,
                 History::Prefix(tail) => tail.capacity() * size_of::<Option<u64>>(),
@@ -124,7 +129,13 @@ impl Progress {
         Ok(bytes)
     }
 
-    fn validate(&self, mode: Mode, step: &CleanStep, count: usize) -> Result<(), Error> {
+    fn validate(
+        &self,
+        ctx: &RunContext,
+        mode: Mode,
+        step: &CleanStep,
+        count: usize,
+    ) -> Result<(), Error> {
         if self.rows == 0 && self.columns.is_empty() {
             return Ok(());
         }
@@ -132,6 +143,7 @@ impl Progress {
             return Err(damaged());
         }
         for history in &self.columns {
+            ctx.check()?;
             let valid = match (history, step) {
                 (History::Native(state), CleanStep::Causal(t)) => state.transform() == t,
                 (
@@ -223,17 +235,10 @@ impl Preprocessor {
         ) {
             return Err(damaged());
         }
-        progress.validate(mode, &step, columns.len())?;
-        let history = progress.resident_bytes()?;
-        let names = columns.capacity() * size_of::<String>()
-            + columns.iter().map(String::capacity).sum::<usize>();
-        let weights = match &step {
-            CleanStep::Causal(Transform::Weighted { weights }) => {
-                weights.capacity() * size_of::<f64>()
-            }
-            _ => 0,
-        };
-        let mut permit = ctx.resize(decode, names + weights + size_of::<CleanStep>() + history)?;
+        progress.validate(ctx, mode, &step, columns.len())?;
+        let history = progress.resident_bytes(ctx)?;
+        let settings = plan_bytes(ctx, &columns)? + weight_bytes(&step);
+        let mut permit = ctx.resize(decode, settings + history)?;
         let history = permit.split_off(history)?;
         Ok((
             Settings {

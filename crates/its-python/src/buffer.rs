@@ -4,7 +4,7 @@ use std::any::Any;
 use std::ops::Deref;
 use std::time::Instant;
 
-use its_core::{Error, MemoryPermit};
+use its_core::{Error, MemoryPermit, RunContext};
 use its_models::ridge::Values;
 use ndarray::{ArrayViewD, IxDyn};
 use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
@@ -20,12 +20,46 @@ pub(crate) struct Snapshot<T> {
     pub(crate) _shape: MemoryPermit,
 }
 
-pub(crate) fn valid_names<T>(items: &[T], name: impl Fn(&T) -> &str) -> bool {
-    !items.is_empty()
-        && items.iter().enumerate().all(|(i, item)| {
-            let text = name(item);
-            !text.is_empty() && !items[..i].iter().any(|other| name(other) == text)
+/// 只排列下标，不复制名称或打乱用户声明的列序。构造时调用者已交出解释器。
+pub(crate) struct NameIndex {
+    order: Vec<usize>,
+    _permit: MemoryPermit,
+}
+
+impl NameIndex {
+    pub(crate) fn new<T>(
+        ctx: &RunContext,
+        items: &[T],
+        name: impl Fn(&T) -> &str,
+        invalid: impl Fn() -> Error,
+    ) -> Result<Self, Error> {
+        if items.is_empty() {
+            return Err(invalid());
+        }
+        let permit = ctx.reserve(items.len().saturating_mul(size_of::<usize>()))?;
+        let mut order: Vec<_> = (0..items.len()).collect();
+        order.sort_unstable_by(|&a, &b| name(&items[a]).cmp(name(&items[b])));
+        for (i, &position) in order.iter().enumerate() {
+            if i.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let text = name(&items[position]);
+            if text.is_empty() || i > 0 && name(&items[order[i - 1]]) == text {
+                return Err(invalid());
+            }
+        }
+        Ok(Self {
+            order,
+            _permit: permit,
         })
+    }
+
+    pub(crate) fn position(&self, columns: &[String], key: &str) -> Option<usize> {
+        self.order
+            .binary_search_by(|&i| columns[i].as_str().cmp(key))
+            .ok()
+            .map(|i| self.order[i])
+    }
 }
 
 /// 只从具体序列读取，防止自定义迭代器在计量和快照之间改变长度或内容。

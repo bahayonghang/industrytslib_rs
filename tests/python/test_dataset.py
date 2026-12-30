@@ -168,6 +168,51 @@ class DatasetTest(unittest.TestCase):
             np.testing.assert_array_equal(last.valid[1, :, 1], [True, False])
             self.assertEqual(source.fit["features"]["a"]["count"], 2)
 
+    def test_rejected_windows_do_not_consume_a_one_shot_source(self):
+        table = chunked()
+        for args in (
+            PLAN | {"history": 0},
+            PLAN | {"horizon": 0},
+            PLAN | {"train_end": PLAN["validation_end"]},
+            PLAN | {"validation_end": 5100},
+            PLAN | {"features": ["unknown"]},
+            PLAN | {"targets": ["unknown"]},
+            {"step_ms": 1000, "state": b"not a saved dataset"},
+        ):
+            with self.subTest(fields=list(args)):
+                stream = SingleUse(table)
+                token = its.CancelToken()
+                with self.assertRaises(its.DataQualityError):
+                    its.Dataset.from_arrow(
+                        stream, time="time", columns=COLUMNS, token=token, **args
+                    )
+                self.assertIs(stream.table, table)
+                self.assertEqual(token.used_bytes, 0)
+                data = its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **PLAN)
+                self.assertEqual(data.features, PLAN["features"])
+
+    def test_time_roles_are_distinct_before_taking_the_stream(self):
+        table = chunked()
+        for time, published in (("", None), ("time", ""), ("time", "time"), ("a", None), ("time", "b")):
+            with self.subTest(time=time, published=published):
+                stream = SingleUse(table)
+                with self.assertRaises(its.ConfigurationError):
+                    its.Dataset.from_arrow(
+                        stream, time=time, available_at=published, columns=COLUMNS, **PLAN
+                    )
+                self.assertIs(stream.table, table)
+
+    def test_reloading_a_different_grid_refuses_before_opening_the_stream(self):
+        state = its.Dataset.from_numpy(**sample(), **PLAN).save()
+        table = chunked()
+        stream = SingleUse(table)
+        with self.assertRaises(its.DataQualityError) as error:
+            its.Dataset.from_arrow(
+                stream, time="time", columns=COLUMNS, step_ms=500, state=state
+            )
+        self.assertEqual(error.exception.field, "step_ms")
+        self.assertIs(stream.table, table)
+
     def test_arrow_cancellation_stops_pulls_and_discards_late_batch(self):
         # 首批时间有空值；若先处理迟到的批次，就会错误地抛出配置异常。
         table = chunked(ticks=[None if i == 0 else i * 10**6 for i in range(-1, 11)])

@@ -42,10 +42,27 @@ fn options_error(_: serde_json::Error) -> Error {
     invalid("options", "参数缺失、类型错误或含有未知参数")
 }
 
+// 计划只持有一步。列头、列名缓冲区和权重均按分配容量计费，而不是按已写入长度。
+pub(super) fn plan_bytes(ctx: &RunContext, columns: &Vec<String>) -> Result<usize, Error> {
+    let mut bytes = size_of::<CleanStep>() + columns.capacity() * size_of::<String>();
+    for chunk in columns.chunks(1024) {
+        ctx.check()?;
+        bytes += chunk.iter().map(String::capacity).sum::<usize>();
+    }
+    Ok(bytes)
+}
+
+pub(super) fn weight_bytes(step: &CleanStep) -> usize {
+    match step {
+        CleanStep::Causal(Transform::Weighted { weights }) => weights.capacity() * size_of::<f64>(),
+        _ => 0,
+    }
+}
+
 impl Config {
     pub fn parse(ctx: &RunContext, config: &str) -> Result<Settings, Error> {
         // JSON 仅传递列名和配置，不经此处传输观测或缺失标记。
-        let _decode = ctx.reserve(config.len().saturating_mul(32))?;
+        let mut decode = ctx.reserve(config.len().saturating_mul(32))?;
         let Self {
             columns,
             online,
@@ -53,24 +70,7 @@ impl Config {
             options,
         } = serde_json::from_str(config).map_err(options_error)?;
         let mode = if online { Mode::Online } else { Mode::Offline };
-        let names = columns.iter().fold(0usize, |bytes, s| {
-            bytes.saturating_add(s.len() + size_of::<String>())
-        });
-        let weight_count = if name == "smooth_moving_average"
-            && options.get("method").and_then(Value::as_str) == Some("weighted")
-        {
-            options
-                .get("window_size")
-                .and_then(Value::as_u64)
-                .unwrap_or_default() as usize
-        } else {
-            0
-        };
-        let permit = ctx.reserve(
-            names
-                .saturating_add(size_of::<CleanStep>())
-                .saturating_add(weight_count.saturating_mul(size_of::<f64>())),
-        )?;
+        let base = plan_bytes(ctx, &columns)?;
         let step = match name.as_str() {
             "smooth_moving_average" => {
                 let avg = serde_json::from_value(Value::Object(options)).map_err(options_error)?;
@@ -81,13 +81,21 @@ impl Config {
                     Average::Weighted {
                         window_size,
                         weights,
-                    } => Transform::weighted(window_size, weights)?,
+                    } => {
+                        if weights.is_none() {
+                            // 隐式权重没有出现在 JSON 中，须在 SDK 展开窗口前取得额度。
+                            let bytes = window_size.saturating_mul(size_of::<f64>());
+                            decode = ctx.resize(decode, base.saturating_add(bytes))?;
+                        }
+                        Transform::weighted(window_size, weights)?
+                    }
                     Average::Exponential { alpha, adjust } => {
                         Transform::Exponential { alpha, adjust }
                     }
                 })
             }
             "series_difference" if options.get("order").and_then(Value::as_str) == Some("auto") => {
+                drop(options);
                 CleanStep::Causal(Transform::AutoDifference)
             }
             id => {
@@ -117,6 +125,8 @@ impl Config {
                 }
             }
         };
+        drop(name);
+        let permit = ctx.resize(decode, base + weight_bytes(&step))?;
         Ok(Settings {
             mode,
             columns,

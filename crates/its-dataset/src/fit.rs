@@ -1,4 +1,6 @@
-use super::{Binding, Dataset, Partition, Plan, allocated, invalid, prefix::Moments};
+use super::{
+    Binding, Dataset, Partition, Plan, PreparedDataset, allocated, invalid, prefix::Moments,
+};
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_data::{Reading, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -179,6 +181,13 @@ impl<'a> Dataset<'a> {
         bytes: &[u8],
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        PreparedDataset::decode(bytes, ctx)?.bind(sources)
+    }
+}
+
+impl PreparedDataset {
+    /// 只解码一次。保留拟合结果，绑定时不对后续样本重新拟合。
+    pub fn decode(bytes: &[u8], ctx: &RunContext) -> Result<Self, Error> {
         let scratch = ctx.reserve(bytes.len())?;
         let config = super::decode::reserve(bytes, ctx)?;
         let Object(state) = serde_json::from_slice::<Object<Saved>>(bytes)
@@ -196,12 +205,26 @@ impl<'a> Dataset<'a> {
         {
             return Err(invalid("fit", "参数版本、统计量或列数无效"));
         }
-        let mut data = Self::index(sources, state.plan, ctx, config)?;
-        data.fit = state.fit;
-        if data.fingerprint()? != state.digest {
-            return Err(invalid("fit", "参数或冻结来源摘要不符"));
+        state.plan.validate()?;
+        Ok(Self {
+            plan: state.plan,
+            restored: Some((state.fit, state.digest)),
+            config,
+            context: ctx.clone(),
+        })
+    }
+
+    pub fn bind<'a>(self, sources: &'a [&'a Snapshot]) -> Result<Dataset<'a>, Error> {
+        let mut data = Dataset::index(sources, self.plan, &self.context, self.config)?;
+        if let Some((fit, digest)) = self.restored {
+            data.fit = fit;
+            if data.fingerprint()? != digest {
+                return Err(invalid("fit", "参数或冻结来源摘要不符"));
+            }
+        } else {
+            data.fit = data.fit_training()?;
         }
-        ctx.check()?;
+        self.context.check()?;
         Ok(data)
     }
 }

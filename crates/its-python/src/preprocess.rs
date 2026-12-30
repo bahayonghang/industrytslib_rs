@@ -4,11 +4,11 @@ mod config;
 mod frame;
 mod state;
 
-use crate::{CancelToken, compute, error};
+use crate::{CancelToken, buffer::NameIndex, compute, error};
 use config::{Config, Settings};
 use frame::{Batch, Output};
 use its_core::{Error, MemoryPermit, RunContext};
-use its_preprocess::{CleanPlan, CleanStep, Mode, Point};
+use its_preprocess::{CleanPlan, CleanStep, Mode, Point, Transform};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PyList},
@@ -28,6 +28,7 @@ fn invalid(field: &'static str, reason: &'static str) -> Error {
 struct Preprocessor {
     token: CancelToken,
     columns: Vec<String>,
+    index: NameIndex,
     mode: Mode,
     plan: CleanPlan,
     progress: Progress,
@@ -55,13 +56,14 @@ impl Preprocessor {
             step,
             permit,
         } = settings;
-        if !crate::buffer::valid_names(&columns, String::as_str) {
-            return Err(invalid("columns", "所选列必须非空且不重复"));
-        }
+        let index = NameIndex::new(&token.ctx, &columns, String::as_str, || {
+            invalid("columns", "所选列必须非空且不重复")
+        })?;
         let plan = CleanPlan::new(mode, vec![step])?;
         Ok(Self {
             token,
             columns,
+            index,
             mode,
             plan,
             progress,
@@ -91,7 +93,7 @@ impl Preprocessor {
                 work = work.saturating_add(transform.requirements(rows)?.1);
             }
         }
-        let permit = ctx.reserve(work)?;
+        let mut permit = ctx.reserve(work)?;
         let mut outputs = Vec::with_capacity(count);
         let mut next = if online {
             Progress {
@@ -101,7 +103,7 @@ impl Preprocessor {
         } else {
             Progress::default()
         };
-        for (index, (name, input)) in self.columns.iter().zip(batch.inputs).enumerate() {
+        for (index, input) in batch.inputs.into_iter().enumerate() {
             ctx.check()?;
             let output = if let CleanStep::Causal(transform) = step {
                 let mut state = self.progress.state(index, transform)?;
@@ -112,7 +114,20 @@ impl Preprocessor {
                         points.push(state.update(value)?);
                     }
                 }
-                let info = state.difference_info(name);
+                let info = if matches!(transform, Transform::Difference { .. }) {
+                    // SDK 同时持有原名和差分名。先覆盖阶数、季节周期及字符串扩容，
+                    // 生成后只随输出保留两个字符串的实际容量。
+                    let name = &self.columns[index];
+                    let suffix = "_diff__seasonal_".len() + 2 * (usize::MAX.ilog10() as usize + 1);
+                    let mut names = ctx.reserve(name.len() + 2 * (name.len() + suffix))?;
+                    let info = state.difference_info(name).expect("差分步骤已校验");
+                    let bytes =
+                        info.original_column.capacity() + info.differenced_column.capacity();
+                    permit.merge(names.split_off(bytes)?)?;
+                    Some(info)
+                } else {
+                    None
+                };
                 if online {
                     next.columns.push(History::Native(Box::new(state)));
                 }
@@ -143,7 +158,7 @@ impl Preprocessor {
             };
             outputs.push(output);
         }
-        let history = ctx.resize(history, next.resident_bytes()?)?;
+        let history = ctx.resize(history, next.resident_bytes(ctx)?)?;
         Ok(Computed {
             next,
             history,
@@ -182,7 +197,7 @@ impl Preprocessor {
     ) -> PyResult<Bound<'py, PyDict>> {
         let (frame, input) = self.snapshot(py, data, times)?;
         let computed = compute(py, &self.token, |ctx| self.run(ctx, input))?;
-        let result = frame.finish(py, &self.columns, &computed.outputs)?;
+        let result = frame.finish(py, self, &computed.outputs)?;
         // 包括最后一列计算、输出重名检查和 Python 对象构造；任何失败都不能消耗本批。
         self.token.ctx.check().map_err(error)?;
         self.progress = computed.next;

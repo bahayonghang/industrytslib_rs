@@ -109,6 +109,15 @@ pub(super) fn read(
     available: Option<&str>,
     token: &CancelToken,
 ) -> PyResult<Chunks> {
+    if time.is_empty()
+        || available == Some(time)
+        || available == Some("")
+        || columns
+            .iter()
+            .any(|s| s == time || Some(s.as_str()) == available)
+    {
+        return Err(schema_error());
+    }
     let py = table.py();
     let pa = py.import("pyarrow")?;
     if !table.hasattr("__arrow_c_stream__")? {
@@ -134,14 +143,7 @@ pub(super) fn read(
     let sample = find(time)?;
     let published = available.map(find).transpose()?;
     let indices = || (0..width).filter(|&i| i != sample && Some(i) != published);
-    if time.is_empty()
-        || available == Some(time)
-        || available == Some("")
-        || columns
-            .iter()
-            .any(|s| s == time || Some(s.as_str()) == available)
-        || width != columns.len() + 1 + usize::from(published.is_some())
-    {
+    if width != columns.len() + 1 + usize::from(published.is_some()) {
         return Err(schema_error());
     }
     let double = pa.call_method0("float64")?;
