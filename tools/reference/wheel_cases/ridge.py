@@ -1,5 +1,7 @@
 """从冻结特征调用已安装的 Ridge 绑定，不读取参考输出或旧模型对象。"""
 
+from time import perf_counter_ns
+
 import industrytslib_rs as its
 import numpy as np
 
@@ -24,6 +26,7 @@ def exercise(name, branch, inputs, *, token, package, scratch):
         pred_len=parameters["pred_len"],
         **parameters["ml_params"],
     )
+    start = perf_counter_ns()
     if package is None:
         # 原样本第二通道为 2*z，使用同一缩放值而非分别标准化两列。
         model = its.Ridge.fit(
@@ -43,13 +46,15 @@ def exercise(name, branch, inputs, *, token, package, scratch):
         windows, columns=_COLUMNS, standardized=True, original_units=False
     )
     test = model.predict(holdout, columns=_COLUMNS, standardized=True)
+    design = model.design(windows, columns=_COLUMNS, standardized=True)
+    labels = model.labels(targets, target_columns=_COLUMNS, standardized=True)
+    coefficients, intercept = model.coefficients, model.intercept
+    call_ns = perf_counter_ns() - start
     outputs = {
-        "design": model.design(windows, columns=_COLUMNS, standardized=True).tolist(),
-        "labels": model.labels(
-            targets, target_columns=_COLUMNS, standardized=True
-        ).tolist(),
-        "coefficients": model.coefficients.tolist(),
-        "intercept": model.intercept.tolist(),
+        "design": design.tolist(),
+        "labels": labels.tolist(),
+        "coefficients": coefficients.tolist(),
+        "intercept": intercept.tolist(),
         "prediction": prediction.reshape(len(windows), -1).tolist(),
         "holdout_first_channel": test[:, :, 0].tolist(),
     }
@@ -71,5 +76,5 @@ def exercise(name, branch, inputs, *, token, package, scratch):
     except its.IndustryTSError as exc:
         if exc.code != "invalid_ridge" or exc.field != "columns":
             raise
-        return outputs, exc.code
+        return outputs, exc.code, call_ns
     raise AssertionError("Ridge 接受了顺序不符的输入列")

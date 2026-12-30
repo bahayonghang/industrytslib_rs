@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from math import inf, isnan, nan
+from time import perf_counter_ns
 
 import industrytslib_rs as its
 
@@ -113,7 +114,9 @@ def exercise(name, branch, inputs, *, token, package, scratch):
     name = name.removeprefix("direct:preprocess:")
     data, times, options = _request(name, inputs)
     online = inputs["mode"] == "online"
+    start = perf_counter_ns()
     actual = its.preprocess(name, data, online=online, times=times, token=token, **options)
+    call_ns = perf_counter_ns() - start
     output = _snapshot(inputs, actual)
     restored = _reload(name, data, times, online, options)
     if _snapshot(inputs, restored) != output or any(
@@ -129,5 +132,5 @@ def exercise(name, branch, inputs, *, token, package, scratch):
     except its.IndustryTSError as exc:
         if exc.code != "invalid_preprocess" or exc.field != ("value" if online else "mode"):
             raise
-        return output, exc.code
+        return output, exc.code, call_ns
     raise AssertionError(f"{name}/{branch} 未拒绝非法观测或在线未来依赖")

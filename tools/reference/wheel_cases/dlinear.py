@@ -1,5 +1,7 @@
 """用安装的 wheel 采集 DLinear 前向、反向、更新和独立重载。"""
 
+from time import perf_counter_ns
+
 import industrytslib_rs as its
 import numpy as np
 
@@ -43,28 +45,32 @@ def exercise(name, branch, inputs, *, token, package, scratch):
     }
     x = np.asarray(inputs["x"], np.float32)
     valid = np.asarray(inputs["valid"], np.bool_)
+    target = np.asarray(inputs["target"], np.float32)
+    target_valid = np.asarray(inputs["target_valid"], np.bool_)
+    start = perf_counter_ns()
     model = its.DLinear(**config, weights=weights, token=token)
     result = model.step(
         x,
-        np.asarray(inputs["target"], np.float32),
+        target,
         channels=channels,
         valid=valid,
-        target_valid=np.asarray(inputs["target_valid"], np.bool_),
+        target_valid=target_valid,
         lr=inputs["optimizer"]["lr"],
     )
+    parameters = model.parameters()
+    updated = model.predict(x, channels=channels, valid=valid)
+    call_ns = perf_counter_ns() - start
     outputs = {"loss": result.pop("loss")}
     outputs["gradients"] = {
         key: _values(value) for key, value in result.pop("gradients").items()
     }
     outputs.update({key: _values(value) for key, value in result.items()})
-    outputs["updated_weights"] = {
-        key: _values(value) for key, value in model.parameters().items()
-    }
-    updated = model.predict(x, channels=channels, valid=valid)
+    outputs["updated_weights"] = {key: _values(value) for key, value in parameters.items()}
     outputs["updated_prediction"] = _values(updated)
     directory = scratch / "dlinear"
-    model.save_inference(directory)
-    restored = its.DLinear.load_inference(directory, **config, token=token)
+    check = its.CancelToken()
+    model.save_inference(directory, token=check)
+    restored = its.DLinear.load_inference(directory, **config, token=check)
     reloaded = restored.predict(x, channels=channels, valid=valid)
     if not np.array_equal(updated, reloaded):
         raise AssertionError("DLinear 重载后预测改变")
@@ -76,5 +82,5 @@ def exercise(name, branch, inputs, *, token, package, scratch):
     except its.ShapeError as exc:
         if exc.code != "invalid_shape" or exc.field != "channels":
             raise
-        return outputs, exc.code
+        return outputs, exc.code, call_ns
     raise AssertionError("DLinear 未拒绝同形但列序不符的窗口")
