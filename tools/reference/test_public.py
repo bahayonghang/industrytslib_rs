@@ -1,6 +1,9 @@
 """这组检查仅用标准库和可再分发参考，不加载 Python 上游。"""
 
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +58,27 @@ class ReleasedPackageTests(unittest.TestCase):
                 save(path, index)
                 with self.subTest(field=field), self.assertRaises(ValueError):
                     verify(path, ids, frozen=root)
+
+    def test_shadow_rejects_a_worktree_link_before_opening_controlled_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / 'checkout'
+            (checkout / '.git').mkdir(parents=True)
+            cache = root / 'cache'
+            cache.mkdir()
+            link = checkout / 'target'
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', link, cache],
+                               check=True, stdout=subprocess.PIPE)
+            else:
+                link.symlink_to(cache, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, '-B', '-S', ROOT / 'tools/reference/publication_shadow.py',
+                 '--data', root / 'unread', '--output', link / 'private.json'],
+                capture_output=True, encoding='utf-8', env={**os.environ, 'PYTHONUTF8': '1'})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('受控结果必须与 Git 工作树和公开目录隔离', result.stderr)
+            self.assertEqual(list(cache.iterdir()), [])
 
     def test_publication_peak_scope_follows_the_recorded_platform(self):
         root = ROOT / 'evidence'

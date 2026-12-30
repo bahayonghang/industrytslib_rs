@@ -37,7 +37,7 @@ def release_pair(case, release, artifacts, *, shadow=False):
     return program, verifier
 
 
-def capture(output):
+def capture(output, build_path):
     root = ROOT / 'evidence'
     if output.is_relative_to(root) or root.is_relative_to(output):
         raise ValueError('不得覆盖已发布的证据目录')
@@ -45,7 +45,7 @@ def capture(output):
     case = contract(root)
     spec = suite(case)
     origin, compiler = source(), toolchain()
-    release, artifacts = compile_tests(spec, compiler)
+    release, artifacts = compile_tests(spec, compiler, build_path=build_path)
     program, verifier = release_pair(case, release, artifacts)
     perf = test_details(spec, origin, compiler, program)
     perf.update(memory_scope=MEMORY_SCOPE[HOST], verifier_sha256=sha256(verifier))
@@ -85,4 +85,6 @@ def capture(output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    capture(parser.parse_args().output.resolve())
+    parser.add_argument('--build-path', help='CI 仅向 Cargo 提供工具链和链接工具目录')
+    args = parser.parse_args()
+    capture(args.output.resolve(), args.build_path)

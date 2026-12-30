@@ -19,10 +19,10 @@ from services import (ISSUES, SCENARIO, SUITES, check_observed, checked_tests, c
                       identity, summarize)
 
 
-def compile_tests(suite, compiler):
+def compile_tests(suite, compiler, *, build_path=None):
     target = PLATFORMS[HOST].target
     build = target_dir(compiler)
-    cargo, env = compiler_tools()
+    cargo, env = compiler_tools(build_path)
     args = [cargo, 'test', '--locked', '--release', '--no-run', '--no-default-features',
             '--target', target, '--target-dir', str(build), '-p', suite.package,
             '--features', ','.join(suite.features), '--test', suite.target,

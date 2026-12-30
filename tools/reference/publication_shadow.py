@@ -39,14 +39,14 @@ def reference(series):
             'dlinear': choose({'lag': series[46:54], 'last': series[47:55]})}
 
 
-def build_shadow():
+def build_shadow(build_path):
     case = contract(ROOT / 'evidence')
     spec = suite(case)
     inputs = case['inputs']
     origin, compiler = source(), toolchain()
     target = PLATFORMS[HOST].target
     build = target_dir(compiler)
-    cargo, env = compiler_tools()
+    cargo, env = compiler_tools(build_path)
     command = [cargo, 'build', '--locked', '--release', '--no-default-features',
                '--target', target, '--target-dir', str(build), '-p', spec.package,
                '--features', ','.join(spec.features), '--example', SHADOW, '--bin', inputs['verifier'],
@@ -65,16 +65,17 @@ def build_shadow():
     return example, verifier, receipt
 
 
-def replay(data, output):
+def replay(data, output, build_path):
     if data is None:
+        output = output.resolve()
         series = synthetic()
     else:
-        resolve_output(ROOT / 'evidence', output)
+        _, output = resolve_output(ROOT / 'evidence', output)
         _, series = yangquan(data)
     if output.exists():
         raise FileExistsError('请指定新的回执路径')
     expected = reference(series)
-    example, verifier, receipt = build_shadow()
+    example, verifier, receipt = build_shadow(build_path)
     # 受控数据只经标准输入送入隔离进程，临时包与输入始终在仓库外。
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
@@ -95,5 +96,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--build-path', help='CI 仅向 Cargo 提供工具链和链接工具目录')
     args = parser.parse_args()
-    replay(args.data, args.output.resolve())
+    replay(args.data, args.output, args.build_path)
