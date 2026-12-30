@@ -187,6 +187,7 @@ def validate_projects(root, ids, records, book, *, partial):
     if not preapproved(book, started.isoformat()):
         raise ValueError('项目批次缺少预批')
     environments, responses, receipts = {}, {}, set()
+    branches = {}
     for row in records:
         case, client = key(row), row['client']
         source = expected[case]
@@ -201,6 +202,7 @@ def validate_projects(root, ids, records, book, *, partial):
         if (row['result'] != link or not _sha(row['result_sha256'])
                 or row['status'] != 'passed' or row['reason'] is not None):
             raise ValueError(f'项目产物或通过状态不符：{case}/{client}')
+        branches.setdefault(link, {}).setdefault(case[0], set()).add(case[1])
         error = row['error']
         if case[1] != ZDT1 and (
             not isinstance(error, dict) or set(error) != {'first_difference', 'max_abs'}
@@ -218,6 +220,7 @@ def validate_projects(root, ids, records, book, *, partial):
             raise ValueError(f'三端项目结果、清单或误差摘要不一致，或复用了回执：{case}')
         receipts.add(perf['receipt_sha256'])
     _check_builds(environments, PLATFORMS[platform])
+    return branches
 
 
 def validate_run(book, row, ref, measured):

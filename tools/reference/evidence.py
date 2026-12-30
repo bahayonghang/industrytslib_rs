@@ -186,7 +186,7 @@ def _record_key(record, ids):
     return tuple(record[k] for k in IDENTITY) + (tuple(sorted(record['features'])),)
 
 
-def _case(link, record, public, controlled, packs):
+def _case(link, record, public, controlled, packs, *, branches=None):
     private = link.startswith('controlled:')
     rel = link.removeprefix('controlled:')
     if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.json', rel):
@@ -199,6 +199,13 @@ def _case(link, record, public, controlled, packs):
         if not source.is_relative_to(root) or not source.is_file():
             raise ValueError(f'失效引用：{link}')
         pack = load(source)
+        if branches is not None:
+            # 项目结果包只含索引登记的原件。逐行查找无法发现改名后另存的回执或多余分组。
+            items = pack.get('items') if isinstance(pack, dict) else None
+            if (not isinstance(items, dict) or pack.keys() != {'items'} or items.keys() != branches.keys()
+                    or any(not isinstance(group, dict) or group.keys() != branches[name]
+                           for name, group in items.items())):
+                raise ValueError(f'项目结果包与索引分支不符：{link}')
         if link == 'controlled:yangquan.json':
             from samples import CHANNEL, SOURCES
             expected = {'files': SOURCES, 'first_line': 2, 'length': 64, 'channel': CHANNEL,
@@ -216,7 +223,7 @@ def _case(link, record, public, controlled, packs):
         if record['id'] == RIDGE and branch == IMPORT:
             branch = 'rank_deficient'
     case = items.get(record['id'] or record['scenario'], {}).get(branch)
-    if not case or not case.get('outputs'):
+    if not isinstance(case, dict) or not case.get('outputs'):
         raise ValueError(f'失效分支：{link}')
     return case
 
@@ -265,8 +272,10 @@ def verify(path, ids, controlled=None, *, frozen=None):
             resolve_output(results, controlled)
         # 仅独立输出的 public/ 可按合成子集复算。issues/ 必须包含全部受控条目。
         partial = frozen is not None and path.parent.name == 'public' and controlled is None
-        validate = validate_projects if project else validate_bindings
-        validate(public, ids, index['records'], book, partial=partial)
+        if project:
+            branches = validate_projects(public, ids, index['records'], book, partial=partial)
+        else:
+            validate_bindings(public, ids, index['records'], book, partial=partial)
     for record in index['records']:
         key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
@@ -278,7 +287,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
         if result is None:
             pending += ref is None
             continue
-        measured = ref if result == record['reference'] else _case(result, record, results, controlled, packs)
+        measured = ref if result == record['reference'] else _case(
+            result, record, results, controlled, packs, branches=branches[result] if project else None)
         if measured is not None:
             if measured is not ref and any(measured.get(field) != record[field]
                                            for field in ('client', 'batch', 'input_sha256', 'comparison_at')):

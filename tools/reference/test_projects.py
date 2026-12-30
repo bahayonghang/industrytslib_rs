@@ -3,6 +3,7 @@
 import unittest
 from collections import Counter
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from evidence import ROOT, digest, encode, inventory, load, save, verify
@@ -30,6 +31,33 @@ class ProjectTests(unittest.TestCase):
 
     def test_public_verification_counts_only_available_originals(self):
         self.assertEqual(verify(ROOT_EVIDENCE / 'issues/16.json', set(inventory())), (123, 117))
+
+    def test_result_packs_cannot_hide_unindexed_receipts(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'issues').mkdir()
+            (root / 'runs').mkdir()
+            index = root / 'issues/16.json'
+            copyfile(ROOT_EVIDENCE / 'issues/16.json', index)
+            for client in ('rust-sdk', 'cli', 'pyo3'):
+                link = f'runs/16-{client}.json'
+                copyfile(ROOT_EVIDENCE / link, root / link)
+            ids = set(inventory())
+            self.assertEqual(verify(index, ids, frozen=ROOT_EVIDENCE), (123, 117))
+            link = 'runs/16-cli.json'
+            pack = load(ROOT_EVIDENCE / link)
+            groups = pack['items']
+            name = 'MLTrainer:regressor:Ridge'
+            rows = groups[name]
+            receipt = rows['rank_deficient']
+            for target, key, value in [(rows, 'copy', receipt), (groups, 'extra', {}),
+                                       (groups, 'other', rows), (pack, 'copy', receipt)]:
+                with self.subTest(key=key):
+                    target[key] = value
+                    save(root / link, pack)
+                    del target[key]
+                    with self.assertRaisesRegex(ValueError, '项目结果包与索引分支不符'):
+                        verify(index, ids, frozen=ROOT_EVIDENCE)
 
     def test_index_requires_all_three_clients_even_without_private_files(self):
         from projects import validate_projects
