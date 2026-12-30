@@ -219,6 +219,31 @@ class PreprocessTests(unittest.TestCase):
             )
         self.assertEqual(tight.used_bytes, 0)
 
+    def test_time_interpolation_rejects_an_invalid_axis_before_copying_values(self):
+        data = {"x": [0.0, None, 9.0, None] * 256}
+        for name, options in (
+            ("impute_linear", {"limit_direction": "both"}),
+            ("impute_spline", {"degree": 3}),
+        ):
+            for budget, times in (
+                (8192, None),
+                (12000, [0, 1, 1, 3] * 256),
+                (1 << 20, None),
+                (1 << 20, list(reversed(range(1024)))),
+            ):
+                with self.subTest(name=name, budget=budget, missing=times is None):
+                    token = its.CancelToken(memory_bytes=budget)
+                    stream = its.Preprocessor(
+                        name, columns=["x"], online=False, token=token, missing_threshold=1.0,
+                        consider_trend=True, **options
+                    )
+                    resident = token.used_bytes
+                    with self.assertRaises(its.IndustryTSError) as caught:
+                        stream.transform(data, times=times)
+                    self.assertEqual((caught.exception.code, caught.exception.field), ("invalid_preprocess", "times"))
+                    self.assertNotIn("preprocess_columns", token.copies)
+                    self.assertEqual(token.used_bytes, resident)
+
     def test_time_axis_is_not_row_number_and_null_is_not_nan(self):
         params = {"missing_threshold": 1.0, "limit_direction": "both"}
         data = {"x": [0.0, None, 9.0, None], "other": [None, math.nan, 7.0, 9.0]}
@@ -470,6 +495,30 @@ class PreprocessTests(unittest.TestCase):
             self.assertEqual(caught.exception.field, "columns")
         self.assertNotIn("preprocess_columns", token.copies)
         self.assertEqual(stream.transform({"x": [None], "y": [None]})["values"], {"x": [None], "y": [None]})
+
+    def test_column_hash_cannot_reenter_an_admitted_frame(self):
+        extra = [1.0]
+
+        class Key(str):
+            armed = False
+
+            def __hash__(self):
+                if self.armed:
+                    self.armed = False
+                    extra.append(None)
+                return super().__hash__()
+
+        stream = its.Preprocessor("impute_forward_fill", columns=["x"])
+        saved = stream.dumps()
+        for name in ("extra", "x"):
+            key = Key(name)
+            data = {"x": [2.0], key: extra} if name == "extra" else {key: [2.0], "extra": extra}
+            key.armed = True
+            with self.assertRaises(its.ShapeError) as caught:
+                stream.transform(data)
+            self.assertEqual(caught.exception.field, "data")
+            self.assertEqual(extra, [1.0])
+            self.assertEqual(stream.dumps(), saved)
 
     def test_index_conversion_cannot_change_the_admitted_frame(self):
         data = {"x": [1]}

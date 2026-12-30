@@ -32,7 +32,7 @@ fn shape() -> PyErr {
         "invalid_shape",
         "data",
         "its-python.preprocess",
-        "需要已选列和等长、非空的数值列表，时间长度须与行数相同",
+        "列名须为内建字符串，所选列须齐全，数值列表须等长、非空，时间长度须与行数相同",
     ))
 }
 
@@ -66,7 +66,7 @@ const SCORE: &str = "_outlier_score";
 
 impl Preprocessor {
     /// 只读列元数据。按输入列反查生成列的来源，避免为每列拼接或复制长名称。
-    fn check_columns(&self, data: &Bound<'_, PyDict>, rows: usize) -> PyResult<()> {
+    fn check_columns(&self, data: &Bound<'_, PyDict>) -> PyResult<usize> {
         let difference;
         let suffixes: &[&str] = match &self.plan.steps()[0] {
             CleanStep::Causal(Transform::Difference {
@@ -81,10 +81,16 @@ impl Preprocessor {
         };
         let selected = |name: &str| self.index.position(&self.columns, name).is_some();
         let mut found = 0;
+        let mut rows = None;
         for (key, column) in data.iter() {
             self.token.ctx.check().map_err(error)?;
+            // 必须先遍历字典槽位，不能用列名查表。子类的哈希和比较都能回调并修改列。
+            if !key.is_exact_instance_of::<PyString>() {
+                return Err(shape());
+            }
             let name = key.extract::<&str>().map_err(|_| shape())?;
-            if name.is_empty() || column.cast::<PyList>().map_err(|_| shape())?.len() != rows {
+            let len = column.cast::<PyList>().map_err(|_| shape())?.len();
+            if name.is_empty() || len == 0 || *rows.get_or_insert(len) != len {
                 return Err(shape());
             }
             found += usize::from(selected(name));
@@ -98,7 +104,7 @@ impl Preprocessor {
         if found != self.columns.len() {
             return Err(shape());
         }
-        Ok(())
+        rows.ok_or_else(shape)
     }
 
     pub(super) fn snapshot<'py>(
@@ -110,25 +116,13 @@ impl Preprocessor {
         let start = Instant::now();
         let ctx = &self.token.ctx;
         ctx.check().map_err(error)?;
-        let first = data.get_item(&self.columns[0])?.ok_or_else(shape)?;
-        let rows = first.cast::<PyList>().map_err(|_| shape())?.len();
-        if rows == 0 || times.is_some_and(|t| t.len() != rows) {
+        let rows = self.check_columns(data)?;
+        if times.is_some_and(|axis| axis.len() != rows) {
             return Err(shape());
         }
-        self.check_columns(data, rows)?;
-        let count = self.columns.len();
-        let mut slots = count.saturating_mul(rows);
-        for i in 0..count {
-            if i.is_multiple_of(1024) {
-                ctx.check().map_err(error)?;
-            }
-            slots = slots.saturating_add(self.progress.prefix(i).len());
-        }
-        let bytes = slots
-            .saturating_mul(size_of::<Option<f64>>())
-            .saturating_add(count.saturating_mul(size_of::<Vec<Option<f64>>>()))
-            .saturating_add(times.map_or(0, |t| t.len().saturating_mul(size_of::<i64>())));
-        let permit = ctx.reserve(bytes).map_err(error)?;
+        // 时间轴先单独准入。必需坐标缺失或不递增时，不申请任何观测列的空间。
+        let axis_bytes = times.map_or(0, |_| rows.saturating_mul(size_of::<i64>()));
+        let axis_permit = ctx.reserve(axis_bytes).map_err(error)?;
         let times = if let Some(axis) = times {
             // __index__ 可重入并改变列表或输入表。始终只读已准入的行数，
             // 非内建整数转换后重新核对模式；普通整数轴无需再次扫描列头。
@@ -142,16 +136,29 @@ impl Preprocessor {
                 recheck |= !tick.is_exact_instance_of::<PyInt>();
                 ticks.push(tick.extract::<i64>().map_err(|_| shape())?);
             }
-            if recheck {
-                if axis.len() != rows {
-                    return Err(shape());
-                }
-                self.check_columns(data, rows)?;
+            if recheck && (axis.len() != rows || self.check_columns(data)? != rows) {
+                return Err(shape());
             }
             Some(ticks)
         } else {
             None
         };
+        self.plan.steps()[0]
+            .interpolation_axis(times.as_deref())
+            .map_err(error)?;
+        let count = self.columns.len();
+        let mut slots = count.saturating_mul(rows);
+        for i in 0..count {
+            if i.is_multiple_of(1024) {
+                ctx.check().map_err(error)?;
+            }
+            slots = slots.saturating_add(self.progress.prefix(i).len());
+        }
+        let bytes = slots
+            .saturating_mul(size_of::<Option<f64>>())
+            .saturating_add(count.saturating_mul(size_of::<Vec<Option<f64>>>()))
+            .saturating_add(axis_bytes);
+        let permit = ctx.resize(axis_permit, bytes).map_err(error)?;
         let frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
@@ -165,12 +172,10 @@ impl Preprocessor {
             let name = key.extract::<&str>().map_err(|_| shape())?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
             let selected = self.index.position(&self.columns, name).is_some();
-            if !selected || difference {
-                frame.values.set_item(&key, list.get_slice(0, rows))?;
-            }
             if !selected {
+                let frozen = list.get_slice(0, rows);
                 let mask = PyList::empty(py);
-                for (row, value) in list.iter().enumerate() {
+                for (row, value) in frozen.iter().enumerate() {
                     if row.is_multiple_of(1024) {
                         ctx.check().map_err(error)?;
                     }
@@ -179,8 +184,12 @@ impl Preprocessor {
                         !value.is_exact_instance_of::<PyInt>() && missing(number(&value)?),
                     )?;
                 }
+                frame.values.set_item(&key, frozen)?;
                 frame.missing.set_item(key, mask)?;
             } else {
+                if difference {
+                    frame.values.set_item(&key, list.get_slice(0, rows))?;
+                }
                 // 预占原列顺序，结果写回时不因选择顺序重排。
                 frame.missing.set_item(key, py.None())?;
             }

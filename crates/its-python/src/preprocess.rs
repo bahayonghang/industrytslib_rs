@@ -144,16 +144,7 @@ impl Preprocessor {
                 let column = batch
                     .permit
                     .split_off(input.capacity() * size_of::<Option<f64>>())?;
-                let times = if matches!(
-                    step,
-                    CleanStep::Linear {
-                        consider_trend: true,
-                        ..
-                    } | CleanStep::ImputeSpline {
-                        consider_trend: true,
-                        ..
-                    }
-                ) {
+                let times = if step.requires_time() {
                     batch.times.as_deref().map(|axis| (axis, &batch.permit))
                 } else {
                     None
@@ -209,7 +200,7 @@ impl Preprocessor {
         let (frame, input) = self.snapshot(py, data, times)?;
         let computed = compute(py, &self.token, |ctx| self.run(ctx, input))?;
         let result = frame.finish(py, self, &computed.outputs)?;
-        // 包括最后一列计算、输出重名检查和 Python 对象构造；任何失败都不能消耗本批。
+        // 包括最后一列计算和 Python 对象构造；任何失败都不能消耗本批。
         self.token.ctx.check().map_err(error)?;
         self.progress = computed.next;
         self.history = computed.history;

@@ -69,6 +69,30 @@ pub enum CleanStep {
     },
 }
 
+impl CleanStep {
+    /// 只有按时间插补的步骤读取坐标，其余步骤按行处理。
+    pub fn requires_time(&self) -> bool {
+        matches!(
+            self,
+            Self::Linear {
+                consider_trend: true,
+                ..
+            } | Self::ImputeSpline {
+                consider_trend: true,
+                ..
+            }
+        )
+    }
+
+    /// 在读取观测前校验时间插值的必需坐标。未按时间插值时不改变原有按行语义。
+    pub fn interpolation_axis<'a>(
+        &self,
+        times: Option<&'a [i64]>,
+    ) -> Result<Option<&'a [i64]>, Error> {
+        impute::axis(self.requires_time(), times)
+    }
+}
+
 /// 构造时拒绝非因果组合，不在收到首个采样点后才报错。
 #[derive(Debug)]
 pub struct CleanPlan {
@@ -317,11 +341,11 @@ impl CleanPlan {
                 }
                 CleanStep::ImputeSpline {
                     missing_threshold,
-                    consider_trend,
                     degree,
                     smoothing_factor,
+                    ..
                 } => {
-                    let axis = impute::axis(*consider_trend, times)?;
+                    let axis = step.interpolation_axis(times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         crate::spline::apply(
                             ctx,
@@ -335,11 +359,11 @@ impl CleanPlan {
                 }
                 CleanStep::Linear {
                     missing_threshold,
-                    consider_trend,
                     limit_direction,
                     limit,
+                    ..
                 } if self.mode == Mode::Offline => {
-                    let axis = impute::axis(*consider_trend, times)?;
+                    let axis = step.interpolation_axis(times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         impute::linear(
                             ctx,
