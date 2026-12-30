@@ -22,6 +22,34 @@ fn ctx() -> RunContext {
 }
 
 #[test]
+fn reserved_spec_is_not_charged_twice_or_transferred_between_requests() -> Result<()> {
+    let make = || {
+        let mut problem = spec();
+        problem.context = Some("x".repeat(65_536));
+        problem
+    };
+    let probe = ctx();
+    let config = Config::new(6, 0);
+    let baseline = Grid.start(make(), config.clone(), probe.clone())?;
+    let tight = RunContext::new(probe.peak_bytes(), None);
+    let permit = tight.reserve(65_536)?;
+    let session = Grid.start_reserved(make(), config.clone(), tight.clone(), permit)?;
+    assert_eq!(tight.used_bytes(), probe.used_bytes());
+    assert_eq!(session.spec(), baseline.spec());
+    drop(session);
+    assert_eq!(tight.used_bytes(), 0);
+    let foreign = tight.reserve(65_536)?;
+    assert!(matches!(
+        Grid.start_reserved(make(), config, probe.clone(), foreign),
+        Err(e) if e.code == "invalid_config" && e.field == "memory_bytes"
+    ));
+    assert_eq!(tight.used_bytes(), 0);
+    drop(baseline);
+    assert_eq!(probe.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let tiny = RunContext::new(1, None);
     assert!(matches!(

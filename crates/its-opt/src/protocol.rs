@@ -65,9 +65,14 @@ impl FrozenSpec {
     pub(crate) fn freeze(
         spec: Cow<'_, ProblemSpec>,
         ctx: &RunContext,
+        prepared: Option<MemoryPermit>,
     ) -> Result<(Arc<Self>, Arc<Columns>)> {
         let (bytes, columns_bytes) = Self::heap(&spec, matches!(spec, Cow::Owned(_)));
-        let permit = ctx.reserve(bytes + size_of::<Self>())?;
+        let bytes = bytes + size_of::<Self>();
+        let permit = match prepared {
+            Some(permit) => ctx.resize(permit, bytes)?,
+            None => ctx.reserve(bytes)?,
+        };
         let columns_permit = ctx.reserve(columns_bytes)?;
         spec.validate()?;
         let mut columns = Columns::from(spec.as_ref());

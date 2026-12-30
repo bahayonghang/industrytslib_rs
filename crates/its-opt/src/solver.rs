@@ -175,7 +175,7 @@ pub trait Solver: Clone + Sized {
     ) -> Result<AskTell<Self>> {
         AskTell::new(self, std::borrow::Cow::Owned(spec), config, context, None)
     }
-    /// 将同一请求为求解器输入预留的许可直接交给会话。只补差额，释放临时工作区。
+    /// 接管同一请求为求解器输入或问题规格预留的许可。按实际保留容量补差或释放余额。
     fn start_reserved(
         self,
         spec: ProblemSpec,

@@ -204,10 +204,8 @@ pub(super) fn start(
     drop(copy);
     let mut solver = Nsga2::new(population);
     solver.eliminate_duplicates = dedup;
-    // SDK 接管规格后按实际容量重新计费，不在会话期间重复持有临时许可。
     let session = compute(py, token, move |ctx| {
-        drop(permit);
-        solver.start(spec, Config::new(budget, seed), ctx.clone())
+        solver.start_reserved(spec, Config::new(budget, seed), ctx.clone(), permit)
     })?;
     Ok((session, population, dictionaries))
 }

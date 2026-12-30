@@ -117,11 +117,16 @@ impl<S: Solver> AskTell<S> {
         prepared: Option<MemoryPermit>,
     ) -> Result<Self> {
         let retained = solver.retained_bytes();
-        let solver_inputs = match prepared {
-            Some(permit) => context.resize(permit, retained)?,
+        // 规格容量遍历期间仍须占用原许可，不能先释放再与同一请求的其它工作争抢。
+        let mut prepared = prepared;
+        let solver_inputs = match &mut prepared {
+            Some(permit) => {
+                let inputs = permit.split_off(retained.min(permit.bytes()))?;
+                context.resize(inputs, retained)?
+            }
             None => context.reserve(retained)?,
         };
-        let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
+        let (frozen, columns) = FrozenSpec::freeze(spec, &context, prepared)?;
         let spec = &frozen.spec;
         let iteration = solver.iteration(spec)?;
         if config.micro_batch == 0 || config.budget == 0 || config.archive_capacity == Some(0) {
