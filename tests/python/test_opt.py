@@ -375,6 +375,40 @@ class BatchOptimization(unittest.TestCase):
             self.assertEqual((late.exception.batch_id, late.exception.stats.actual_rows), (0, 4))
             self.assertEqual((session.stats.calls, session.stats.committed), (1, 0))
 
+    def test_timeout_seen_by_ask_or_result_survives_cancel_and_late_accounting(self):
+        for first in ('ask', 'result'):
+            with self.subTest(first=first):
+                token = its.CancelToken(timeout_ms=500)
+                with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+                    reply = scores(session.ask())
+                    threading.Event().wait(.51)
+                    with self.assertRaises(its.TimeoutError) as observed:
+                        getattr(session, first)()
+                    self.assertEqual(observed.exception.stats.calls, 0)
+                    session.cancel()
+                    with self.assertRaises(its.TimeoutError) as late:
+                        session.tell(reply)
+                    e = late.exception
+                    self.assertEqual((e.run_id, e.batch_id, e.stage), (reply.ids[0].run, 0, 'initial'))
+                    self.assertEqual((e.stats.calls, e.stats.actual_rows, e.stats.committed), (1, 4, 0))
+                    with self.assertRaises(its.OptimizationError) as duplicate:
+                        session.tell(reply)
+                    self.assertEqual((duplicate.exception.code, session.stats.actual_rows), ('closed', 4))
+
+    def test_closed_observers_keep_stats_but_only_live_batch_identity(self):
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
+            reply = scores(session.ask())
+            run = reply.ids[0].run
+        for identity in [(0, 'initial'), (None, None)]:
+            if identity[0] is None:
+                del reply
+            for observe in (session.ask, session.result):
+                with self.assertRaises(its.CancelledError) as caught:
+                    observe()
+                e = caught.exception
+                self.assertEqual((e.batch_id, e.stage), identity)
+                self.assertEqual((e.run_id, e.stats.issued, e.stats.committed), (run, 4, 0))
+
     def test_expired_late_batch_does_not_label_an_earlier_reply(self):
         with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
             old = scores(session.ask())

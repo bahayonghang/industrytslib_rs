@@ -19,15 +19,6 @@ fn invalid(code: &'static str, field: &str, reason: &str) -> PyErr {
     error(Error::new(code, field, "its-opt", reason))
 }
 
-// 令牌可以在超时后再次取消，不能用后来的标志改写 SDK 已记录的停止原因。
-fn stopped(reason: Option<Stop>) -> Error {
-    match reason {
-        Some(Stop::Timeout) => Error::new("deadline_exceeded", "deadline", "context", "任务已超时"),
-        Some(Stop::Cancelled) => Error::new("cancelled", "run", "context", "任务已取消"),
-        _ => Error::new("closed", "session", "its-opt", "会话已关闭"),
-    }
-}
-
 #[pyclass(name = "_OptSession", module = "industrytslib_rs._native")]
 struct OptSession {
     inner: Option<Session>,
@@ -37,14 +28,29 @@ struct OptSession {
     pending: Option<Pending>,
     late: Option<late::Ticket>,
     closed_stop: Option<Stop>,
+    closed_run: Option<u64>,
     closed_stats: its_opt::Stats,
 }
 
 impl OptSession {
-    fn current(&self) -> PyResult<&Session> {
-        self.inner
-            .as_ref()
-            .ok_or_else(|| error(stopped(self.closed_stop)))
+    fn closed_error(&self) -> PyErr {
+        if matches!(self.closed_stop, Some(Stop::Cancelled | Stop::Timeout)) {
+            error(self.token.ctx.check().expect_err("已停止请求的原因不可变"))
+        } else {
+            invalid("closed", "session", "会话已关闭")
+        }
+    }
+
+    // ask 和 result 都在发出或交付前检查同一个请求。关闭后仍从保留的统计和在途身份补全异常。
+    fn current(&self, py: Python<'_>) -> PyResult<&Session> {
+        let cause = match &self.inner {
+            Some(session) => match self.token.ctx.check() {
+                Ok(()) => return Ok(session),
+                Err(e) => error(e),
+            },
+            None => self.closed_error(),
+        };
+        Err(self.diagnostic(py, cause, self.pending_id())?)
     }
 
     fn submit(&mut self, py: Python<'_>, scores: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -59,7 +65,7 @@ impl OptSession {
                 self.late = None;
             }
             result?;
-            return Err(error(stopped(self.closed_stop)));
+            return Err(self.closed_error());
         };
         let pending = self
             .pending
@@ -72,11 +78,11 @@ impl OptSession {
         // 完整快照必须交给 SDK 校验并核账。即使已经收到中断，也要先通知会话
         // 禁止更新种群，等计量完成后再向调用者重抛原信号。
         let signal = py.check_signals().inspect_err(|_| self.token.ctx.cancel());
-        let result = worker(py, &self.token, |_| {
+        let result = worker(py, &self.token, |ctx| {
             if let Err(e) = session.tell(replies) {
                 // 前一次非法回传可能已使 SDK 关闭批次。只有首次合法迟到核账才优先报告停止原因。
                 if e.code == "closed" && session.report().stats.actual_rows != before {
-                    return Err(stopped(session.report().stop));
+                    ctx.check()?;
                 }
                 return Err(e);
             }
@@ -114,9 +120,15 @@ impl OptSession {
             value.setattr("run_id", id.run)?;
             value.setattr("batch_id", id.batch)?;
             value.setattr("stage", batch::stage_name(id.stage))?;
-        } else if let Some(last) = self.inner.as_ref().and_then(|s| s.report().events.last()) {
-            // 两批之间只有运行标识仍然有效，上次已提交的批次不是本次失败的候选。
-            value.setattr("run_id", last.candidate.id.run)?;
+        } else if let Some(run) = self
+            .inner
+            .as_ref()
+            .and_then(|s| s.report().events.last())
+            .map(|last| last.candidate.id.run)
+            .or(self.closed_run)
+        {
+            // 批次失效后只有运行标识仍然有效。
+            value.setattr("run_id", run)?;
         }
         Ok(exception)
     }
@@ -169,6 +181,7 @@ impl OptSession {
             pending: None,
             late: None,
             closed_stop: None,
+            closed_run: None,
             closed_stats: its_opt::Stats::default(),
         })
     }
@@ -182,13 +195,7 @@ impl OptSession {
     }
 
     fn ask<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, CandidateBatch>>> {
-        let reason = self.current()?.report().stop;
-        if matches!(reason, Some(Stop::Cancelled | Stop::Timeout)) {
-            return Err(self.diagnostic(py, error(stopped(reason)), self.pending_id())?);
-        }
-        if let Err(stop) = self.token.ctx.check() {
-            return Err(self.diagnostic(py, error(stop), self.pending_id())?);
-        }
+        self.current(py)?;
         if let Some(event) = self.pending_id() {
             let reason = invalid("in_flight", "batch", "上一批尚未收齐");
             return Err(self.diagnostic(py, reason, Some(event))?);
@@ -222,10 +229,7 @@ impl OptSession {
     }
 
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, SolveResult>> {
-        let report = self.current()?.report();
-        if matches!(report.stop, Some(Stop::Cancelled | Stop::Timeout)) {
-            return Err(self.diagnostic(py, error(stopped(report.stop)), self.pending_id())?);
-        }
+        let report = self.current(py)?.report();
         match result::publish(py, &self.token, report) {
             Err(e) => Err(self.diagnostic(py, e, self.pending_id())?),
             Ok(result) => Ok(result),
@@ -243,6 +247,11 @@ impl OptSession {
                 let _ = session.ask();
             }
             self.closed_stop = session.report().stop;
+            self.closed_run = session
+                .report()
+                .events
+                .last()
+                .map(|event| event.candidate.id.run);
             self.closed_stats = session.report().stats;
             if let (Some(pending), Some(stopped)) = (self.pending.take(), session.late_since()) {
                 let candidate = &session.report().events.last().unwrap().candidate;
