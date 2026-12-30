@@ -23,6 +23,14 @@ fn tensors(data: &Data) -> [&Tensor; 4] {
     ]
 }
 
+impl Sgd {
+    /// 单步所需工作区及候选参数，单位为 float32 元素。旧动量与更新时的临时方向同时存在。
+    pub fn working_set(&self, shape: &Shapes) -> (Count<usize>, Count<usize>) {
+        let (work, candidate) = shape.training(self.momentum != 0.);
+        (velocity(&self.velocity) + work, candidate)
+    }
+}
+
 pub(super) fn step(
     run: &RunContext,
     model: &DLinear,
@@ -38,15 +46,9 @@ pub(super) fn step(
             error
         }
     })?;
-    let (work, candidate) = shape.training(optimizer.momentum != 0.);
+    let (work, candidate) = optimizer.working_set(&shape);
     Ok(Plan {
-        peak: batch_bytes(
-            run,
-            model,
-            [input, target],
-            velocity(&optimizer.velocity) + work,
-            prepaid,
-        )?,
+        peak: batch_bytes(run, model, [input, target], work, prepaid)?,
         result: bytes(candidate)?,
     })
 }

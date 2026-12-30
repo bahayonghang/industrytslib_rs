@@ -98,7 +98,7 @@ impl Sgd {
         model: &mut DLinear,
         input: &Tensor,
         target: &Tensor,
-        prepaid: Option<BatchPermits<'_>>,
+        prepaid: Option<(BatchPermits<'_>, &mut Workspace)>,
     ) -> Result<(Step, MemoryPermit), Error> {
         run.check()?;
         if !self.velocity.is_empty()
@@ -108,9 +108,17 @@ impl Sgd {
         {
             return Err(invalid("optimizer", "已有动量的参数名或形状与模型不符"));
         }
-        let plan = workspace::step(run, model, input, target, self, prepaid)?;
-        let mut workspace = Workspace::reserve(run, plan.peak)?;
-        let backward = workspace.backward_reserved(model, input, target, prepaid)?;
+        let (paid, workspace) = prepaid.unzip();
+        let plan = workspace::step(run, model, input, target, self, paid)?;
+        let mut local;
+        let workspace = if let Some(workspace) = workspace {
+            workspace.check(run, plan.peak)?;
+            workspace
+        } else {
+            local = Workspace::reserve(run, plan.peak)?;
+            &mut local
+        };
+        let backward = workspace.backward_reserved(model, input, target, paid)?;
         let Update {
             model: updated,
             velocity,

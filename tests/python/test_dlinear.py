@@ -114,6 +114,7 @@ class DLinearTest(unittest.TestCase):
         with self.assertRaises(its.ResourceError):
             model.predict(x, channels=["x"], token=small)
         self.assertEqual(small.used_bytes, 0)
+        self.assertFalse(small.copies)
         del model
         self.assertEqual(token.used_bytes, y.nbytes)
         del y
@@ -132,6 +133,12 @@ class DLinearTest(unittest.TestCase):
         token = its.CancelToken(memory_bytes=15 * (1 << 20) + (1 << 19))
         model = its.DLinear(**config, weights=weights, token=token)
         resident = token.used_bytes
+        small = its.CancelToken(memory_bytes=14 << 20)
+        with self.assertRaises(its.ResourceError):
+            model.step(x, target, channels=["x"], token=small, lr=0.125,
+                       valid=np.ones_like(x, dtype=bool), target_valid=np.ones_like(target, dtype=bool))
+        self.assertFalse(small.copies)
+        self.assertEqual(small.used_bytes, 0)
         trace = model.step(x, target, channels=["x"], lr=0.125)
         self.assertEqual(trace["loss"], 1.0)
         np.testing.assert_array_equal(trace["prediction"], np.zeros_like(target))

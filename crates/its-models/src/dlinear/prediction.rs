@@ -163,19 +163,27 @@ impl DLinear {
         &self,
         input: &Tensor,
         run: &RunContext,
-        prepaid: Option<BatchPermits<'_>>,
+        prepaid: Option<(BatchPermits<'_>, &mut Workspace)>,
     ) -> Result<Prediction, Error> {
         run.check()?;
         let shape = Shapes::batch(self, input, None)?;
-        let peak = batch_bytes(run, self, [input], shape.inference(), prepaid)?;
-        let mut permit = run.reserve(peak)?;
+        let (paid, workspace) = prepaid.unzip();
+        let peak = batch_bytes(run, self, [input], shape.inference(), paid)?;
+        let mut local;
+        let workspace = if let Some(workspace) = workspace {
+            workspace.check(run, peak)?;
+            workspace
+        } else {
+            local = Workspace::reserve(run, peak)?;
+            &mut local
+        };
         let values = self
             .evaluate(&input.detach(), false)
             .map_err(backend)?
             .prediction;
         let result = Prediction {
             values,
-            _permit: permit.split_off(bytes(shape.future)?)?,
+            _permit: workspace.split_off(bytes(shape.future)?)?,
         };
         run.check()?;
         Ok(result)
@@ -266,7 +274,7 @@ impl Workspace {
     ) -> Result<Backward<Pending<'_>>, Error> {
         self.run.check()?;
         let (required, result) = backward_plan(&self.run, model, input, target, prepaid)?;
-        self.check(required)?;
+        self.check(&self.run, required)?;
         let data = model.differentiate(input, target).map_err(backend)?;
         self.run.check()?;
         Ok(Backward {

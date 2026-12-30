@@ -5,16 +5,14 @@ use std::time::Instant;
 
 use candle_core::{Device, Tensor};
 use its_core::{Error, MemoryPermit, RunContext};
-use its_models::dlinear::workspace::{self, BatchPermits};
+use its_models::dlinear::workspace::{self, BatchPermits, Shapes, Workspace, bytes};
 use its_models::dlinear::{Config, DLinear, ID, Named, TensorView};
 use its_train::dlinear::Sgd;
 use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::buffer::{
-    Snapshot, check_names, input, names, require_copy, snapshot, snapshot_with, view,
-};
+use crate::buffer::{Snapshot, check_names, input, names, require_copy, snapshot_with, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
@@ -92,27 +90,38 @@ impl<'a, 'py> WindowInput<'a, 'py> {
         })
     }
 
-    // 只有所有轴、列名和复制策略都已通过预检，才能取得数据和掩码。
-    fn snapshot(self, token: &CancelToken) -> PyResult<Window> {
+    fn mask_bytes(&self) -> usize {
+        self.valid.map_or(0, |mask| {
+            mask.len().saturating_add(size_of_val(mask.shape()))
+        })
+    }
+
+    // 只有所有轴、列名和整批空间都已通过预检，才能取得数据和掩码。
+    fn snapshot(self, token: &CancelToken, work: &mut Workspace) -> PyResult<Window> {
         Ok(Window {
-            data: snapshot(self.data, true, token)?,
+            data: snapshot_with(self.data, token, |n| work.split_off(n))?,
             valid: self
                 .valid
-                .map(|mask| snapshot(mask, true, token))
+                .map(|mask| snapshot_with(mask, token, |n| work.split_off(n)))
                 .transpose()?,
         })
     }
 }
 
 impl Window {
-    fn tensor(self) -> Result<(Tensor, MemoryPermit), Error> {
-        if self.valid.is_some_and(|mask| mask.values.contains(&false)) {
-            return Err(Error::new(
-                "invalid_data",
-                "valid",
-                ID,
-                "DLinear 不接受缺失观测或监督",
-            ));
+    fn tensor(self, work: &mut Workspace) -> Result<(Tensor, MemoryPermit), Error> {
+        if let Some(mask) = self.valid {
+            if mask.values.contains(&false) {
+                return Err(Error::new(
+                    "invalid_data",
+                    "valid",
+                    ID,
+                    "DLinear 不接受缺失观测或监督",
+                ));
+            }
+            drop((mask.values, mask.shape));
+            work.reclaim(mask.permit)?;
+            work.reclaim(mask._shape)?;
         }
         // Candle 接收并继续持有该维度向量；映射到模型权重时维度已由参数表预留。
         let mut data = self.data;
@@ -134,13 +143,59 @@ fn tensor(
     Ok((value, permit))
 }
 
+const AXES: usize = size_of::<[usize; 3]>();
+const TRACE: usize = 7;
+
+fn index_bytes(count: usize) -> usize {
+    count.saturating_mul(size_of::<(&str, Snapshot<f32>)>())
+}
+
+// 每对投影矩阵和偏置共三个轴；分解、预测及输入梯度各有三个轴。
+fn output_headers(parameters: usize, trace: usize) -> usize {
+    index_bytes(parameters + trace).saturating_add((parameters / 2 + trace).saturating_mul(AXES))
+}
+
+// 掩码只在快照阶段存在，张量交付时复用已经释放的输入和求解工作区。
+fn batch_space(
+    model: &DLinear,
+    history: &WindowInput<'_, '_>,
+    training: Option<(&WindowInput<'_, '_>, &Sgd)>,
+    ctx: &RunContext,
+) -> Result<Workspace, Error> {
+    let shape = Shapes::new(model.config(), history.data.shape()[0]);
+    let (input, masks, compute, delivery) = if let Some((target, optimizer)) = training {
+        let (work, candidate) = optimizer.working_set(&shape);
+        let (_, backward) = shape.backward();
+        let exported = bytes(candidate + backward + shape.backward_values())?;
+        (
+            bytes(shape.history + shape.future)?.saturating_add(2 * AXES),
+            history.mask_bytes().saturating_add(target.mask_bytes()),
+            bytes(work)?,
+            exported.saturating_add(output_headers(model.parameters().iter().len(), TRACE)),
+        )
+    } else {
+        (
+            bytes(shape.history)?.saturating_add(AXES),
+            history.mask_bytes(),
+            bytes(shape.inference())?,
+            bytes(shape.future + shape.future)?.saturating_add(AXES),
+        )
+    };
+    Workspace::reserve(ctx, input.saturating_add(masks.max(compute)).max(delivery))
+}
+
 // 只在导出时复制一次数值，形状和索引的临时空间不随 NumPy 视图常驻。
-fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, Error> {
+fn export(
+    value: TensorView<'_>,
+    token: &CancelToken,
+    work: &mut Workspace,
+) -> Result<Snapshot<f32>, Error> {
+    token.ctx.check()?;
     Snapshot::copy_from(
         token,
         value.dims(),
         "tensor_to_numpy",
-        |bytes| token.ctx.reserve(bytes),
+        |bytes| work.split_off(bytes),
         || value.to_flat_vec().map_err(backend),
     )
 }
@@ -148,15 +203,12 @@ fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, E
 fn named<'a, 'v>(
     values: impl ExactSizeIterator<Item = (&'a str, TensorView<'v>)>,
     token: &CancelToken,
+    work: &mut Workspace,
 ) -> Result<Outputs<'a>, Error> {
-    let permit = token.ctx.reserve(
-        values
-            .len()
-            .saturating_mul(size_of::<(&str, Snapshot<f32>)>()),
-    )?;
+    let permit = work.split_off(index_bytes(values.len()))?;
     let mut items = Vec::with_capacity(values.len());
     for (key, value) in values {
-        items.push((key, export(value, token)?));
+        items.push((key, export(value, token, work)?));
     }
     Ok(Outputs {
         items,
@@ -341,7 +393,13 @@ impl PyDLinear {
         let token = token.unwrap_or(&self.token);
         let model = &self.model;
         let _borrow = self.borrow_model(&token.ctx)?;
-        let data = compute(py, token, |_| named(model.parameters().iter(), token))?;
+        let data = compute(py, token, |ctx| {
+            let params = model.parameters().iter();
+            let capacity = bytes(workspace::parameters(model.config()))?
+                .saturating_add(output_headers(params.len(), 0));
+            let mut work = Workspace::reserve(ctx, capacity)?;
+            named(params, token, &mut work)
+        })?;
         dictionary(py, data)
     }
 
@@ -357,17 +415,19 @@ impl PyDLinear {
         let history = self.history(&x, channels, copy, token)?;
         let model = &self.model;
         let borrowed = self.borrow_model(&token.ctx)?;
-        let history = history.snapshot(token)?;
+        let mut work = batch_space(model, &history, None, &token.ctx).map_err(error)?;
+        let history = history.snapshot(token, &mut work)?;
         let resident = borrowed.as_ref().unwrap_or(&self.permit);
         let data = compute(py, token, |ctx| {
-            let (x, input) = history.tensor()?;
+            let (x, input) = history.tensor(&mut work)?;
             let paid = BatchPermits {
                 model: resident,
                 data: &input,
             };
-            let result = model.forward_reserved(&x, ctx, Some(paid))?;
-            drop((x, input));
-            export(result.values(), token)
+            let result = model.forward_reserved(&x, ctx, Some((paid, &mut work)))?;
+            drop(x);
+            work.reclaim(input)?;
+            export(result.values(), token, &mut work)
         })?;
         freeze(py, data)
     }
@@ -400,45 +460,55 @@ impl PyDLinear {
             return Err(invalid("target", "监督批次与历史批次不一致"));
         }
         let borrowed = self.borrow_model(&token.ctx)?;
-        let history = history.snapshot(token)?;
-        let target = target.snapshot(token)?;
+        let mut work = batch_space(
+            &self.model,
+            &history,
+            Some((&target, &optimizer)),
+            &token.ctx,
+        )
+        .map_err(error)?;
+        let history = history.snapshot(token, &mut work)?;
+        let target = target.snapshot(token, &mut work)?;
         // 浅克隆共享旧投影。更新后的模型、前向、梯度和 Python 视图全部就绪才提交。
         let resident = borrowed.as_ref().unwrap_or(&self.permit);
         let model = &self.model;
         let (loss, arrays, gradients, staged) = compute(py, token, |ctx| {
             let mut candidate = model.clone();
-            let (x, mut input) = history.tensor()?;
-            let (target, supervision) = target.tensor()?;
+            let (x, mut input) = history.tensor(&mut work)?;
+            let (target, supervision) = target.tensor(&mut work)?;
             input.merge(supervision)?;
             let paid = BatchPermits {
                 model: resident,
                 data: &input,
             };
-            let (step, permit) =
-                optimizer.step_reserved(ctx, &mut candidate, &x, &target, Some(paid))?;
+            let (step, permit) = optimizer.step_reserved(
+                ctx,
+                &mut candidate,
+                &x,
+                &target,
+                Some((paid, &mut work)),
+            )?;
             // 错误或取消时先释放候选，再归还许可；成功时保留到所有视图冻结之后。
             let staged = (candidate, permit);
-            drop((x, target, input));
-            let arrays = named(
-                [
-                    ("padded", step.padded()),
-                    ("residual", step.residual()),
-                    ("trend", step.trend()),
-                    ("seasonal_projection", step.seasonal_projection()),
-                    ("trend_projection", step.trend_projection()),
-                    ("prediction", step.prediction()),
-                    ("input_gradient", step.input_gradient()),
-                ]
-                .into_iter(),
-                token,
-            )?;
+            drop((x, target));
+            work.reclaim(input)?;
+            let trace: [(_, _); TRACE] = [
+                ("padded", step.padded()),
+                ("residual", step.residual()),
+                ("trend", step.trend()),
+                ("seasonal_projection", step.seasonal_projection()),
+                ("trend_projection", step.trend_projection()),
+                ("prediction", step.prediction()),
+                ("input_gradient", step.input_gradient()),
+            ];
+            let arrays = named(trace.into_iter(), token, &mut work)?;
             // 梯度按同一具名参数表构造，两张有序表逐项对应；借用模型名称至字典冻结。
             let gradients = model
                 .parameters()
                 .iter()
                 .zip(step.gradients())
                 .map(|((key, _), (_, value))| (key, value));
-            let gradients = named(gradients, token)?;
+            let gradients = named(gradients, token, &mut work)?;
             Ok((step.loss(), arrays, gradients, staged))
         })?;
         let result = dictionary(py, arrays)?;

@@ -247,7 +247,8 @@ impl Shapes {
         self.future + self.future + Count(2) // 差、平方、和、均值
     }
 
-    pub(super) fn inference(&self) -> Words {
+    /// 推理期间除模型和输入外的峰值，含预测张量。
+    pub fn inference(&self) -> Words {
         // 输入和参数均不求导，滑窗只同时持有前后两次累加值。
         let moving = self.padded + self.history + self.history + Count(1);
         moving.max(self.trace + self.linear)
@@ -267,9 +268,14 @@ impl Shapes {
         (backward.max(update), candidate)
     }
 
+    /// 分解、投影、预测、输入梯度和参数梯度的数值总量，不含具名索引。
+    pub fn backward_values(&self) -> Words {
+        self.trace + self.history + self.parameters
+    }
+
     /// 反传峰值及导出结果；调用方另计参数和优化器。
     pub fn backward(&self) -> (Words, Words) {
-        let result = self.trace + self.history + self.parameters + self.named_index;
+        let result = self.backward_values() + self.named_index;
         (self.backprop() + self.named_index, result)
     }
 
@@ -298,7 +304,6 @@ impl Shapes {
 pub struct Workspace {
     pub(super) run: RunContext,
     permit: MemoryPermit,
-    capacity: usize,
 }
 
 impl Workspace {
@@ -306,19 +311,22 @@ impl Workspace {
         Ok(Self {
             run: run.clone(),
             permit: run.reserve(capacity)?,
-            capacity,
         })
     }
 
     pub fn split_off(&mut self, size: usize) -> Result<MemoryPermit, Error> {
-        let permit = self.permit.split_off(size)?;
-        self.capacity -= size;
-        Ok(permit)
+        self.permit.split_off(size)
     }
 
-    pub(super) fn check(&self, required: usize) -> Result<(), Error> {
-        self.run.check()?;
-        if required > self.capacity {
+    /// 输入或掩码释放后把该份额度移回工作区，供后续计算或导出复用。
+    pub fn reclaim(&mut self, permit: MemoryPermit) -> Result<(), Error> {
+        self.permit.merge(permit)
+    }
+
+    /// 复核已预留工作区属于本次执行且足以容纳实际张量。
+    pub fn check(&self, run: &RunContext, required: usize) -> Result<(), Error> {
+        run.check()?;
+        if required > self.permit.bytes_in(run) {
             return Err(exhausted());
         }
         Ok(())
@@ -366,7 +374,7 @@ impl Validation<'_> {
             let extra = self
                 .workspace
                 .run
-                .reserve(required - self.workspace.capacity)?;
+                .reserve(required - self.workspace.permit.bytes())?;
             self.extra = Some((required, extra));
         }
         Ok(())
@@ -375,7 +383,7 @@ impl Validation<'_> {
     fn capacity(&self) -> usize {
         self.extra
             .as_ref()
-            .map_or(self.workspace.capacity, |(size, _)| *size)
+            .map_or(self.workspace.permit.bytes(), |(size, _)| *size)
     }
     pub fn mse(&mut self, model: &DLinear, input: &Tensor, target: &Tensor) -> Result<f32, Error> {
         let run = &self.workspace.run;
