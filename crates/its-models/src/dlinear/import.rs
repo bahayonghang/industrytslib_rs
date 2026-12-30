@@ -12,7 +12,8 @@ use super::{Config, DLinear, ID, KEY_CAPACITY, Named, SEASONAL, TREND, workspace
 pub struct ImportPlan(Config);
 
 impl Config {
-    pub(super) fn valid_window(&self) -> bool {
+    /// 只检查时间轴，可在取得通道和投影权重前调用。
+    pub fn valid_window(&self) -> bool {
         self.seq_len != 0 && self.pred_len != 0 && !self.moving_avg.is_multiple_of(2)
     }
 

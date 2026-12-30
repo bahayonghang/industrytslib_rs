@@ -421,6 +421,35 @@ class DLinearTest(unittest.TestCase):
         del updated, gradient
         self.assertEqual(token.used_bytes, 0)
 
+    def test_step_preflight_checks_optimizer_and_both_windows_before_copy(self):
+        model = its.DLinear(**self.config, weights=self.weights)
+        x = np.ones((1024, 3, 2), np.float32)
+        y = x[:, :1]
+        args = dict(x=x, target=y, channels=self.channels, lr=0.125)
+        for change, code, field in (
+            *[({"lr": rate}, "invalid_training", "optimizer")
+              for rate in (0, -1, float("inf"), float("nan"), 2**24 + 1)],
+            ({"target": y[:1]}, "invalid_shape", "target"),
+            ({"target": y.astype(np.float64)}, "invalid_shape", "target"),
+            ({"target_valid": np.ones_like(x, dtype=bool)}, "invalid_shape", "target"),
+            ({"target_valid": np.ones_like(y)}, "invalid_shape", "target"),
+            ({"valid": np.ones_like(y, dtype=bool)}, "invalid_shape", "x"),
+        ):
+            for limit in (8192, 1 << 22):
+                token = its.CancelToken(memory_bytes=limit)
+                with self.subTest(field=field, code=code, limit=limit):
+                    with self.assertRaises(its.IndustryTSError) as caught:
+                        model.step(**(args | change), token=token)
+                    self.assertEqual((caught.exception.code, caught.exception.field), (code, field))
+                    self.assertFalse(token.copies)
+                    self.assertEqual(token.used_bytes, 0)
+        stopped = its.CancelToken()
+        stopped.cancel()
+        with self.assertRaises(its.CancelledError):
+            model.step(**(args | {"lr": 0}), token=stopped)
+        for name, value in model.parameters().items():
+            np.testing.assert_array_equal(value, self.weights[name])
+
     def test_rejected_updates_never_change_parameters(self):
         model = its.DLinear(**self.config, weights=self.weights)
         y = np.zeros((2, 1, 2), np.float32)

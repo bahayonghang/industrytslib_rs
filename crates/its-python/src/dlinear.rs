@@ -12,7 +12,7 @@ use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::buffer::{Snapshot, names, require_copy, snapshot, view};
+use crate::buffer::{Snapshot, input, names, require_copy, snapshot, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
@@ -39,7 +39,14 @@ fn config(value: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<(Config, Me
                 "窗口、投影模式或通道类型无效",
             ))
         })?;
-    if seq_len == 0 || pred_len == 0 || moving_avg.is_multiple_of(2) {
+    let mut cfg = Config {
+        seq_len,
+        pred_len,
+        moving_avg,
+        individual,
+        channels: Vec::new(),
+    };
+    if !cfg.valid_window() {
         return Err(error(Error::new(
             "invalid_config",
             "config",
@@ -48,22 +55,8 @@ fn config(value: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<(Config, Me
         )));
     }
     let (channels, permit) = names(&channels, "channels", token)?;
-    Ok((
-        Config {
-            seq_len,
-            pred_len,
-            moving_avg,
-            individual,
-            channels,
-        },
-        permit,
-    ))
-}
-
-fn array<'a, 'py>(value: &'a Bound<'py, PyAny>, field: &str) -> PyResult<&'a Array<'py>> {
-    value
-        .cast::<PyArrayDyn<f32>>()
-        .map_err(|_| invalid(field, "需要 float32 NumPy 数组"))
+    cfg.channels = channels;
+    Ok((cfg, permit))
 }
 
 struct Window {
@@ -71,38 +64,45 @@ struct Window {
     valid: Option<Snapshot<bool>>,
 }
 
-impl Window {
-    fn read(
-        batch: Batch<'_>,
-        field: &str,
-        steps: usize,
-        columns: usize,
-        copy: bool,
-        token: &CancelToken,
-    ) -> PyResult<Self> {
-        let values = array(&batch.0, field)?;
+struct WindowInput<'a, 'py> {
+    data: &'a Array<'py>,
+    valid: Option<&'a Bound<'py, PyArrayDyn<bool>>>,
+}
+
+impl<'a, 'py> WindowInput<'a, 'py> {
+    fn check(batch: &'a Batch<'py>, field: &str, steps: usize, columns: usize) -> PyResult<Self> {
+        let values = input::<f32>(&batch.0, field, ID)?;
         let shape = values.shape();
         if shape.len() != 3 || shape[0] == 0 || shape[1..] != [steps, columns] {
             return Err(invalid(field, "必须按非空批次、时间步、通道排列"));
         }
         let valid = batch
             .1
-            .map(|mask| {
-                let mask = mask
-                    .cast::<PyArrayDyn<bool>>()
-                    .map_err(|_| invalid(field, "有效掩码必须是 bool 数组"))?;
-                if mask.shape() != shape {
-                    return Err(invalid(field, "有效掩码必须与数据逐轴一致"));
-                }
-                snapshot(mask, copy, token)
-            })
+            .as_ref()
+            .map(|mask| input::<bool>(mask, field, ID))
             .transpose()?;
+        if valid.is_some_and(|mask| mask.shape() != shape) {
+            return Err(invalid(field, "有效掩码必须与数据逐轴一致"));
+        }
         Ok(Self {
-            data: snapshot(values, copy, token)?,
+            data: values,
             valid,
         })
     }
 
+    // 只有所有轴、列名和复制策略都已通过预检，才能取得数据和掩码。
+    fn snapshot(self, token: &CancelToken) -> PyResult<Window> {
+        Ok(Window {
+            data: snapshot(self.data, true, token)?,
+            valid: self
+                .valid
+                .map(|mask| snapshot(mask, true, token))
+                .transpose()?,
+        })
+    }
+}
+
+impl Window {
     fn tensor(self) -> Result<(Tensor, MemoryPermit), Error> {
         if self.valid.is_some_and(|mask| mask.values.contains(&false)) {
             return Err(Error::new(
@@ -186,13 +186,13 @@ impl PyDLinear {
         ctx.reserve(self.permit.bytes()).map(Some).map_err(error)
     }
 
-    fn history(
+    fn history<'a, 'py>(
         &self,
-        batch: Batch<'_>,
+        batch: &'a Batch<'py>,
         channels: &Bound<'_, PyAny>,
         copy: bool,
         token: &CancelToken,
-    ) -> PyResult<Window> {
+    ) -> PyResult<WindowInput<'a, 'py>> {
         token.ctx.check().map_err(error)?;
         require_copy(copy)?;
         let cfg = self.model.config();
@@ -212,7 +212,7 @@ impl PyDLinear {
                 return Err(mismatch());
             }
         }
-        Window::read(batch, "x", cfg.seq_len, cfg.channels.len(), copy, token)
+        WindowInput::check(batch, "x", cfg.seq_len, cfg.channels.len())
     }
 }
 
@@ -257,14 +257,14 @@ impl PyDLinear {
         plan.check_shapes(|name, shape| {
             token.ctx.check().map_err(error)?;
             let value = weights.get_item(name)?.ok_or_else(incompatible)?;
-            if array(&value, "weights")?.shape() != shape {
+            if input::<f32>(&value, "weights", ID)?.shape() != shape {
                 return Err(incompatible());
             }
             Ok(())
         })?;
         let mut parameters = Named::new();
         for (key, value) in weights.iter() {
-            let data = snapshot(array(&value, "weights")?, copy, &token)?;
+            let data = snapshot(input::<f32>(&value, "weights", ID)?, copy, &token)?;
             let (value, storage) = tensor(data.values, data.shape, data.permit).map_err(error)?;
             permit.merge(storage).map_err(error)?;
             let start = Instant::now();
@@ -344,9 +344,10 @@ impl PyDLinear {
     ) -> PyResult<Array<'py>> {
         let py = x.0.py();
         let token = token.unwrap_or(&self.token);
-        let history = self.history(x, channels, copy, token)?;
+        let history = self.history(&x, channels, copy, token)?;
         let model = &self.model;
         let borrowed = self.borrow_model(&token.ctx)?;
+        let history = history.snapshot(token)?;
         let resident = borrowed.as_ref().unwrap_or(&self.permit);
         let data = compute(py, token, |ctx| {
             let (x, input) = history.tensor()?;
@@ -366,27 +367,32 @@ impl PyDLinear {
         x: Batch<'py>,
         target: Batch<'py>,
         channels: &Bound<'py, PyAny>,
-        lr: f32,
+        lr: &Bound<'py, PyAny>,
         copy: bool,
         token: Option<&CancelToken>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let py = x.0.py();
         let token = token.unwrap_or(&self.token);
-        let history = self.history(x, channels, copy, token)?;
+        token.ctx.check().map_err(error)?;
+        let lr = crate::scalar::float32(lr, || {
+            error(Error::new(
+                "invalid_training",
+                "optimizer",
+                ID,
+                "学习率须为 float32 实数，整数必须能精确表示",
+            ))
+        })?;
+        let mut optimizer = Sgd::new(lr, 0.).map_err(error)?;
+        let history = self.history(&x, channels, copy, token)?;
         let cfg = self.model.config();
-        let target = Window::read(
-            target,
-            "target",
-            cfg.pred_len,
-            cfg.channels.len(),
-            copy,
-            token,
-        )?;
-        if target.data.shape[0] != history.data.shape[0] {
+        let target = WindowInput::check(&target, "target", cfg.pred_len, cfg.channels.len())?;
+        if target.data.shape()[0] != history.data.shape()[0] {
             return Err(invalid("target", "监督批次与历史批次不一致"));
         }
-        // 浅克隆共享旧投影。更新后的模型、前向、梯度和 Python 视图全部就绪才提交。
         let borrowed = self.borrow_model(&token.ctx)?;
+        let history = history.snapshot(token)?;
+        let target = target.snapshot(token)?;
+        // 浅克隆共享旧投影。更新后的模型、前向、梯度和 Python 视图全部就绪才提交。
         let resident = borrowed.as_ref().unwrap_or(&self.permit);
         let model = &self.model;
         let (loss, arrays, gradients, staged) = compute(py, token, |ctx| {
@@ -399,7 +405,7 @@ impl PyDLinear {
                 data: &input,
             };
             let (step, permit) =
-                Sgd::new(lr, 0.)?.step_reserved(ctx, &mut candidate, &x, &target, Some(paid))?;
+                optimizer.step_reserved(ctx, &mut candidate, &x, &target, Some(paid))?;
             // 错误或取消时先释放候选，再归还许可；成功时保留到所有视图冻结之后。
             let staged = (candidate, permit);
             drop((x, target, input));
