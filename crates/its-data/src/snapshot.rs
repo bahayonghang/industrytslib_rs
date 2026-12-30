@@ -90,7 +90,7 @@ pub struct Snapshot {
     visible_at: i64,
     version: [u8; 32],
     rows: Vec<Observation>,
-    permits: Vec<MemoryPermit>,
+    permit: MemoryPermit,
 }
 
 impl Snapshot {
@@ -143,11 +143,28 @@ pub struct SnapshotBuilder<'a> {
 }
 
 impl<'a> SnapshotBuilder<'a> {
+    /// 一行同时持有观测元数据和所有投影值。
+    pub fn row_bytes(width: usize) -> usize {
+        size_of::<Observation>().saturating_add(width.saturating_mul(size_of::<Option<f64>>()))
+    }
+
     pub fn new(
         source: &str,
         req: &Scan<'_>,
         version: [u8; 32],
         context: &'a RunContext,
+    ) -> Result<Self, Error> {
+        Self::new_reserved(source, req, version, context, 0, context.reserve(0)?)
+    }
+
+    /// 已知行数的适配器在复制输入前一并计费，建表时按实际投影和行数复核、移交。
+    pub fn new_reserved(
+        source: &str,
+        req: &Scan<'_>,
+        version: [u8; 32],
+        context: &'a RunContext,
+        count: usize,
+        permit: MemoryPermit,
     ) -> Result<Self, Error> {
         context.check()?;
         if req.version.is_some_and(|v| v != version) {
@@ -184,7 +201,13 @@ impl<'a> SnapshotBuilder<'a> {
                 .iter()
                 .map(|s| size_of::<Signal>() + s.name.len() + s.unit.len())
                 .sum::<usize>();
-        let permit = context.reserve(bytes)?;
+        let total =
+            bytes.saturating_add(count.saturating_mul(Self::row_bytes(req.projection.len())));
+        let permit = context.resize(permit, total)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| {
+            Error::new("resource_exhausted", "memory_bytes", source, "快照内存不足")
+        })?;
         Ok(Self {
             snapshot: Snapshot {
                 source: source.into(),
@@ -195,8 +218,8 @@ impl<'a> SnapshotBuilder<'a> {
                 samples: req.samples.clone(),
                 visible_at: req.visible_at,
                 version,
-                rows: vec![],
-                permits: vec![permit],
+                rows,
+                permit,
             },
             context,
         })
@@ -244,9 +267,7 @@ impl<'a> SnapshotBuilder<'a> {
         if snap.rows.len() == snap.rows.capacity() {
             let additional = snap.rows.len().max(1);
             let bytes = additional
-                .checked_mul(
-                    size_of::<Observation>() + snap.signals.len() * size_of::<Option<f64>>(),
-                )
+                .checked_mul(Self::row_bytes(snap.signals.len()))
                 .ok_or_else(|| {
                     Error::new(
                         "resource_exhausted",
@@ -264,7 +285,7 @@ impl<'a> SnapshotBuilder<'a> {
                     "快照内存不足",
                 )
             })?;
-            snap.permits.push(permit);
+            snap.permit.merge(permit)?;
         }
         Ok(())
     }
