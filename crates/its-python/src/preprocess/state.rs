@@ -117,6 +117,37 @@ impl Progress {
         }
     }
 
+    pub(super) fn next_bytes(
+        &self,
+        ctx: &RunContext,
+        step: &CleanStep,
+        count: usize,
+        batch: usize,
+    ) -> Result<usize, Error> {
+        let mut bytes = count.saturating_mul(size_of::<History>());
+        if let CleanStep::Causal(transform) = step {
+            if self.columns.is_empty() {
+                return Ok(
+                    bytes.saturating_add(transform.requirements(batch)?.1.saturating_mul(count))
+                );
+            }
+        }
+        for index in 0..count {
+            ctx.check()?;
+            let storage = match self.columns.get(index) {
+                Some(History::Native(state)) => state.next_batch_bytes(batch)?,
+                _ => self
+                    .prefix(index)
+                    .len()
+                    .saturating_add(batch)
+                    .min(width(step))
+                    .saturating_mul(size_of::<Option<u64>>()),
+            };
+            bytes = bytes.saturating_add(storage);
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn resident_bytes(&self, ctx: &RunContext) -> Result<usize, Error> {
         let mut bytes = self.columns.capacity() * size_of::<History>();
         for history in &self.columns {
@@ -172,21 +203,6 @@ impl Progress {
         }
         Ok(())
     }
-}
-
-pub(super) fn history_bytes(step: &CleanStep, count: usize, rows: usize) -> Result<usize, Error> {
-    if rows == 0 {
-        return Ok(0);
-    }
-    let per_column = match step {
-        CleanStep::Causal(t) => t.requirements(rows)?.1,
-        _ => width(step)
-            .min(rows)
-            .saturating_mul(size_of::<Option<u64>>()),
-    };
-    Ok(per_column
-        .saturating_add(size_of::<History>())
-        .saturating_mul(count))
 }
 
 impl Preprocessor {

@@ -40,10 +40,26 @@ fn number(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
     if value.is_none() {
         return Ok(None);
     }
-    if value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>() {
+    if value.is_exact_instance_of::<PyFloat>() {
         return value.extract().map(Some).map_err(|_| shape());
     }
-    Err(shape())
+    if !value.is_exact_instance_of::<PyInt>() {
+        return Err(shape());
+    }
+    let inexact = || {
+        error(Error::new(
+            "invalid_data",
+            "data",
+            "its-python.preprocess",
+            "整数不能无损表示为 float64",
+        ))
+    };
+    let number = value.extract::<f64>().map_err(|_| inexact())?;
+    // Python 按整数的完整精度与浮点数比较；大于 2^53 的整数中也有可精确表示的值。
+    if number.abs() >= (1_u64 << 53) as f64 && !value.eq(number)? {
+        return Err(inexact());
+    }
+    Ok(Some(number))
 }
 
 fn missing(value: Option<f64>) -> bool {
@@ -106,7 +122,10 @@ impl Preprocessor {
                     if row.is_multiple_of(1024) {
                         ctx.check().map_err(error)?;
                     }
-                    mask.append(missing(number(&value)?))?;
+                    // 未选列沿用原始 Python 对象，判断整数是否缺失无需转换精度。
+                    mask.append(
+                        !value.is_exact_instance_of::<PyInt>() && missing(number(&value)?),
+                    )?;
                 }
                 frame.missing.set_item(key, mask)?;
             } else {

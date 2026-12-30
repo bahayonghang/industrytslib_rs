@@ -54,6 +54,10 @@ fn subtract(a: Option<f64>, b: Option<f64>) -> Result<Option<f64>, Error> {
 }
 
 impl Difference {
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
     pub(super) fn storage(&self, rows: usize) -> Option<usize> {
         (self.rows == rows).then_some(
             (self.levels.capacity() + self.seasonal.capacity()) * size_of::<Option<f64>>(),

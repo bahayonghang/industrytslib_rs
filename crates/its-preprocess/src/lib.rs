@@ -90,6 +90,17 @@ fn clone_capacity(len: usize) -> usize {
     if len == 0 { 0 } else { len.next_power_of_two() }
 }
 
+// Vec 和 VecDeque 逐行增长时，计入初始容量和向上扩容的空间。
+fn storage<T>(n: usize) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    n.max(4)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .saturating_mul(size_of::<T>())
+}
+
 fn clone_window<T: Copy>(values: &VecDeque<T>) -> VecDeque<T> {
     let mut copy = VecDeque::with_capacity(clone_capacity(values.len()));
     copy.extend(values.iter().copied());
@@ -123,16 +134,6 @@ impl Transform {
     /// 按给定段长计算单列的最大预热行数、运行状态字节数。计划阶段不复制权重。
     pub fn requirements(&self, rows: usize) -> Result<(usize, usize), Error> {
         self.validate()?;
-        // Vec 和 VecDeque 逐次增长时，计入初始容量和向上扩容的空间。
-        let storage = |n: usize, size: usize| {
-            if n == 0 {
-                return 0;
-            }
-            n.max(4)
-                .checked_next_power_of_two()
-                .unwrap_or(usize::MAX)
-                .saturating_mul(size)
-        };
         let (warmup, bytes) = match self {
             Self::ForwardFill { limit } => (limit.unwrap_or(rows), 0),
             Self::Difference {
@@ -140,28 +141,15 @@ impl Transform {
                 seasonal_periods,
             } => {
                 let lag = difference::lag(*seasonal_periods);
-                let size = size_of::<Option<f64>>();
-                let levels = storage((*order).min(rows).saturating_mul(2), size);
-                let seasonal = storage(lag.min(rows.saturating_sub(*order)), size);
+                let levels = storage::<Option<f64>>((*order).min(rows).saturating_mul(2));
+                let seasonal = storage::<Option<f64>>(lag.min(rows.saturating_sub(*order)));
                 (order.saturating_add(lag), levels.saturating_add(seasonal))
             }
-            Self::Simple { window } => {
-                let n = window - 1;
-                let history = storage(n.min(rows), size_of::<f64>());
-                // 每行至多插入两次；不重叠的非零分量分别占据不同的二进制位。
-                let parts = if n == 0 {
-                    0
-                } else {
-                    rows.saturating_mul(2).min(2099)
-                };
-                (n, history.saturating_add(storage(parts, size_of::<f64>())))
-            }
-            Self::Weighted { weights } => {
-                Weighted::new(weights)?;
-                let n = weights.len() - 1;
-                let history = storage(n.min(rows), size_of::<f64>());
-                (n, history.saturating_add(size_of_val(weights.as_slice())))
-            }
+            Self::Simple { window } => (window - 1, Simple::default().next_bytes(*window, rows)),
+            Self::Weighted { weights } => (
+                weights.len().saturating_sub(1),
+                Weighted::new(weights)?.next_bytes(weights, rows),
+            ),
             Self::Exponential { alpha, .. } => (if *alpha == 1. { 0 } else { rows }, 0),
             Self::AutoDifference => return Err(unsupported_order()),
         };
@@ -253,6 +241,22 @@ impl ColumnState {
 
     pub fn transform(&self) -> &Transform {
         &self.0.transform
+    }
+
+    /// 复制当前状态并推进一批的容量上界。旧状态由调用者另行持有，成功后才能替换。
+    pub fn next_batch_bytes(&self, rows: usize) -> Result<usize, Error> {
+        let bytes = match (&self.0.history, self.transform()) {
+            (History::Simple(mean), Transform::Simple { window }) => mean.next_bytes(*window, rows),
+            (History::Weighted(mean), Transform::Weighted { weights }) => {
+                mean.next_bytes(weights, rows)
+            }
+            (History::Difference(diff), transform) => {
+                return Ok(transform.requirements(diff.rows().saturating_add(rows))?.1);
+            }
+            (History::Forward { .. } | History::Exponential(_), _) => 0,
+            _ => unreachable!("变换及其历史已在构造或重载时核对"),
+        };
+        Ok(size_of::<Self>().saturating_add(bytes))
     }
 
     /// 核对所属流的累计行数，并按实际容量计入状态本身、历史队列及自有权重。

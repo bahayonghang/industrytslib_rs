@@ -111,6 +111,33 @@ class PreprocessTests(unittest.TestCase):
             tail = its.Preprocessor.loads(stream.dumps()).transform({"x": [10.0]})
             self.assertAlmostEqual(tail["values"]["x"][0], last)
 
+    def test_integer_precision_is_checked_before_advancing_history(self):
+        stream = its.Preprocessor("series_difference", columns=["x"], order=1)
+        stream.transform({"x": [2**53]})
+        checkpoint = stream.dumps()
+        for value in (2**53 + 1, -(2**53 + 1), 2**100 + 1, 2**1024):
+            with self.subTest(bits=value.bit_length(), negative=value < 0):
+                with self.assertRaises(its.DataQualityError) as err:
+                    stream.transform({"x": [0, value]})
+                self.assertEqual((err.exception.code, err.exception.field), ("invalid_data", "data"))
+                self.assertEqual(stream.dumps(), checkpoint)
+        tail = stream.transform({"x": [2**53 + 2, 2**100], "id": [2**53 + 1, 2**1024]})
+        self.assertEqual(tail["values"]["x_diff_1"][0], 2)
+        self.assertEqual(tail["values"]["id"], [2**53 + 1, 2**1024])
+        self.assertEqual(tail["missing"]["id"], [False, False])
+
+    def test_gaps_do_not_charge_expired_history_on_the_next_batch(self):
+        stream = its.Preprocessor(
+            "smooth_moving_average", columns=["x"], window_size=10000, method="simple",
+            token=its.CancelToken(memory_bytes=80 << 10),
+        )
+        for _ in range(65):
+            self.assertEqual(stream.transform({"x": [None] * 64})["values"]["x"], [None] * 64)
+        restored = its.Preprocessor.loads(stream.dumps(), token=its.CancelToken(memory_bytes=80 << 10))
+        for processor in (stream, restored):
+            self.assertEqual(processor.transform({"x": [7, 8]})["values"]["x"], [None, None])
+            self.assertEqual(json.loads(processor.dumps())["progress"]["rows"], 4162)
+
     def test_nan_is_a_distinct_window_member_and_survives_checkpoint(self):
         stream = its.Preprocessor("smooth_median", columns=["x"], window_size=3, center=False)
         stream.transform({"x": [math.nan, 1.0]})

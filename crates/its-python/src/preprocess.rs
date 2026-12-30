@@ -13,7 +13,7 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PyList},
 };
-use state::{History, Progress, history_bytes};
+use state::{History, Progress};
 use std::time::Instant;
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -81,7 +81,11 @@ impl Preprocessor {
             .rows
             .checked_add(batch.rows)
             .ok_or_else(|| invalid("rows", "累计行数溢出"))?;
-        let history = ctx.reserve(history_bytes(step, count, if online { rows } else { 0 })?)?;
+        let history = ctx.reserve(if online {
+            self.progress.next_bytes(ctx, step, count, batch.rows)?
+        } else {
+            0
+        })?;
         let mut work = count.saturating_mul(size_of::<Output>());
         if let CleanStep::Causal(transform) = step {
             work = work.saturating_add(

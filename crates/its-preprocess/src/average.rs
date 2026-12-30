@@ -44,6 +44,21 @@ impl PartialEq for Simple {
 }
 
 impl Simple {
+    pub(super) fn next_bytes(&self, window: usize, rows: usize) -> usize {
+        if window == 1 {
+            return 0;
+        }
+        let values = self.values.len().saturating_add(rows).min(window - 1);
+        // 重载后首次更新须从原始窗口重建和。每行至多新增两个不重叠的二进制分量。
+        let current = if self.parts.is_empty() && self.nan_count == 0 {
+            self.values.len()
+        } else {
+            self.parts.len()
+        };
+        let parts = current.saturating_add(rows.saturating_mul(2)).min(2099);
+        crate::storage::<f64>(values).saturating_add(crate::storage::<f64>(parts))
+    }
+
     pub(super) fn storage(&self, rows: usize) -> Option<usize> {
         // 空值会截断连续窗口，队列长度只能给出累计行数的下界。
         (self.values.len() <= rows)
@@ -198,6 +213,15 @@ impl Clone for Weighted {
 }
 
 impl Weighted {
+    pub(super) fn next_bytes(&self, weights: &[f64], rows: usize) -> usize {
+        let values = self
+            .values
+            .len()
+            .saturating_add(rows)
+            .min(weights.len() - 1);
+        crate::storage::<f64>(values).saturating_add(size_of_val(weights))
+    }
+
     pub(super) fn storage(&self, rows: usize) -> Option<usize> {
         (self.values.len() <= rows).then_some(self.values.capacity() * size_of::<f64>())
     }
