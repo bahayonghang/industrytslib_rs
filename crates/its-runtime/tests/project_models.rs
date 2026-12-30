@@ -142,6 +142,22 @@ fn single_step_uses_the_masked_axes_and_reloads_the_update() {
     // dMSE/dy = -2；趋势权重变为 [0.5, 2]，两路偏置各增加 0.5。
     assert_eq!(output["updated_prediction"], json!([[[5.5]]]));
     assert_eq!(output["reloaded_prediction"], json!([[[5.5]]]));
+    input["optimizer"]["lr"] = json!(16_777_216);
+    let result = execute(dir.path(), dlinear::ID, "train", &input).unwrap();
+    // 增量为 14 倍学习率，原预测 2 在这一级 float32 间距下舍入。
+    assert_eq!(
+        result["outputs"]["reloaded_prediction"],
+        json!([[[234881024.]]])
+    );
+    for lr in [json!(16_777_217), json!("1"), json!(true), json!(1e40)] {
+        input["optimizer"]["lr"] = lr;
+        let err = execute(dir.path(), dlinear::ID, "train", &input).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_data", "optimizer.lr")
+        );
+    }
+    input["optimizer"]["lr"] = json!(0.25);
     input["target_valid"] = json!([[[false]]]);
     assert_eq!(
         execute(dir.path(), dlinear::ID, "train", &input)

@@ -10,7 +10,7 @@ default = []
 publication = ["dep:tempfile", "dep:sha2", "dep:serde_json"]
 ridge = ["publication", "its-models/ridge"]
 dlinear = ["publication", "its-models/dlinear", "dep:candle-core"]
-project = ["ridge", "dlinear", "dep:its-opt", "dep:its-preprocess", "dep:its-train", "dep:chrono"]
+project = ["ridge", "dlinear", "dep:its-opt", "dep:its-preprocess", "dep:its-train", "dep:chrono", "serde_json/raw_value"]
 
 [dependencies]
 its-core.workspace = true

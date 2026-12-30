@@ -3,18 +3,18 @@
 mod config;
 mod frame;
 
-use super::{Output, decode};
-use frame::{Frame, Info, Selection, Summary};
+use super::{Output, decode, number};
+use frame::{Cell, Frame, Info, Selection, Summary};
 use its_core::{Error, RunContext};
 use its_preprocess::{CleanPlan, CleanStep, ColumnState, Transform};
-use serde_json::{Number, Value};
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 pub(super) fn supports(id: &str) -> bool {
     config::entry(id).is_some()
 }
 
-fn invalid(field: &'static str, reason: &'static str) -> Error {
+fn invalid(field: &str, reason: &'static str) -> Error {
     Error::new(
         "invalid_preprocess",
         field,
@@ -23,17 +23,12 @@ fn invalid(field: &'static str, reason: &'static str) -> Error {
     )
 }
 
-fn exact_number(number: &Number) -> Result<f64, Error> {
-    let bad = || invalid("value", "需要有限的 Float64 数值，整数须能精确表示");
-    let value = number.as_f64().ok_or_else(bad)?;
-    if !value.is_finite() || number.as_i128().is_some_and(|n| value as i128 != n) {
-        return Err(bad());
-    }
-    Ok(value)
+fn exact_number(field: &str, raw: &RawValue) -> Result<f64, Error> {
+    number::float64(raw).ok_or_else(|| invalid(field, "需要有限的 Float64 数值，整数须能精确表示"))
 }
 
 pub(super) fn run(id: &str, input: &[u8], ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
-    let mut frame: Frame = decode(input)?;
+    let mut frame: Frame<'_> = decode(input)?;
     let mut settings = ctx.reserve(size_of::<CleanStep>())?;
     let (names, step) = config::parse(id, &mut frame, ctx, &mut settings)?;
     // 先拒绝非因果组合和非法配置，再读取任何一列的观测和坐标。
@@ -53,7 +48,7 @@ pub(super) fn run(id: &str, input: &[u8], ctx: &RunContext, out: &mut Output) ->
 }
 
 fn transform_columns(
-    frame: &mut Frame,
+    frame: &mut Frame<'_>,
     selected: &Selection,
     transform: &Transform,
     ctx: &RunContext,
@@ -111,15 +106,15 @@ fn transform_columns(
     Ok(())
 }
 
-fn finite(value: Option<f64>) -> Result<Value, Error> {
+fn finite(value: Option<f64>) -> Result<Cell<'static>, Error> {
     if value.is_some_and(|v| !v.is_finite()) {
         return Err(invalid("values", "变换结果不是有限数"));
     }
-    Ok(Value::from(value))
+    Ok(Cell::Number(value))
 }
 
 fn clean_columns(
-    frame: &mut Frame,
+    frame: &mut Frame<'_>,
     selected: &Selection,
     plan: &CleanPlan,
     ctx: &RunContext,
@@ -137,7 +132,7 @@ fn clean_columns(
         let mut values = Vec::with_capacity(selected.rows);
         for chunk in frame.values[name].chunks(1024) {
             ctx.check()?;
-            values.extend(chunk.iter().map(Value::as_f64));
+            values.extend(chunk.iter().map(Cell::as_f64));
         }
         if let Some(indices) = frame.nan_indices.get(name) {
             for &row in indices {
@@ -151,10 +146,10 @@ fn clean_columns(
             frame.append(
                 flag,
                 "Boolean",
-                detection.flags.iter().copied().map(Value::Bool).collect(),
+                detection.flags.iter().copied().map(Cell::Flag).collect(),
                 vec![false; selected.rows],
             )?;
-            let mut values = vec![Value::Null; selected.rows];
+            let mut values = vec![Cell::Number(None); selected.rows];
             let mut mask = vec![false; selected.rows];
             let nan = write_cleaned(
                 detection.scores.iter().copied().map(Some),
@@ -183,7 +178,7 @@ fn clean_columns(
 // SDK 的 Some(NaN) 表示带来源的浮点缺失。它和 None 都写 null，只有前者记入行号。
 fn write_cleaned(
     mut output: impl Iterator<Item = Option<f64>> + Clone,
-    values: &mut [Value],
+    values: &mut [Cell<'_>],
     mask: &mut [bool],
     ctx: &RunContext,
 ) -> Result<Vec<usize>, Error> {
@@ -202,11 +197,11 @@ fn write_cleaned(
                 nan.reserve_exact(1 + remaining);
             }
             nan.push(row);
-            *cell = Value::Null;
+            *cell = Cell::Number(None);
         } else {
             *cell = finite(value)?;
         }
-        mask[row] = cell.is_null();
+        mask[row] = value.is_none_or(f64::is_nan);
     }
     Ok(nan)
 }

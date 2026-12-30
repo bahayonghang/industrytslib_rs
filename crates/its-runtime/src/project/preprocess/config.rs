@@ -4,14 +4,14 @@ use super::{Frame, exact_number, invalid};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Number, Value};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, value::RawValue};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Constructor {
+pub(super) struct Constructor<'a> {
     pub time_column: String,
-    missing_threshold: Option<Number>,
+    #[serde(borrow)]
+    missing_threshold: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -27,7 +27,6 @@ struct Difference {
 struct Window {
     window_size: usize,
     center: bool,
-    weights: Option<Vec<Number>>,
     min_periods: Option<usize>,
 }
 
@@ -36,32 +35,36 @@ fn parameters<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
         .map_err(|_| invalid("parameters", "参数缺失、类型错误或含有未知参数"))
 }
 
-fn tagged(variant: &str, options: BTreeMap<String, Value>) -> Value {
-    let fields = Value::Object(Map::from_iter(options));
-    Value::Object(Map::from_iter([(variant.into(), fields)]))
+fn from_raw<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, Error> {
+    serde_json::from_str(raw.get()).map_err(|_| invalid("parameters", "参数类型错误"))
+}
+
+fn tagged(variant: &str, options: Map<String, Value>) -> Value {
+    Value::Object(Map::from_iter([(variant.into(), Value::Object(options))]))
 }
 
 fn moving_average(
-    mut options: BTreeMap<String, Value>,
+    mut options: Map<String, Value>,
+    raw_weights: Option<&RawValue>,
     ctx: &RunContext,
     permit: &mut MemoryPermit,
 ) -> Result<Transform, Error> {
     let method = options.remove("method");
     let method = method.as_ref().and_then(Value::as_str);
-    if method == Some("exponential") {
+    if method == Some("exponential") && raw_weights.is_none() {
         return parameters(tagged("Exponential", options));
     }
-    let window: Window = parameters(Value::Object(Map::from_iter(options)))?;
+    let window: Window = parameters(Value::Object(options))?;
+    let weights: Option<Vec<&RawValue>> = raw_weights.map(from_raw).transpose()?.flatten();
     if window.center || window.min_periods.is_some() {
         return Err(invalid("window_size", "移动平均只支持非居中完整窗口"));
     }
     match method {
-        Some("simple") if window.weights.is_none() => Ok(Transform::Simple {
+        Some("simple") if weights.is_none() => Ok(Transform::Simple {
             window: window.window_size,
         }),
         Some("weighted") => {
-            if window
-                .weights
+            if weights
                 .as_ref()
                 .is_some_and(|w| w.len() != window.window_size)
             {
@@ -69,12 +72,12 @@ fn moving_average(
             }
             // 省略显式权重时 SDK 按窗宽创建默认向量，不能只按输入文件大小计费。
             permit.merge(ctx.reserve(window.window_size.saturating_mul(size_of::<f64>()))?)?;
-            let weights = if let Some(values) = window.weights {
+            let weights = if let Some(values) = weights {
                 let mut weights = Vec::with_capacity(values.len());
                 for chunk in values.chunks(1024) {
                     ctx.check()?;
                     for value in chunk {
-                        weights.push(exact_number(value)?);
+                        weights.push(exact_number("weights", value)?);
                     }
                 }
                 Some(weights)
@@ -118,14 +121,13 @@ pub(super) fn entry(id: &str) -> Option<(&'static str, &'static str)> {
 
 pub(super) fn parse(
     id: &str,
-    frame: &mut Frame,
+    frame: &mut Frame<'_>,
     ctx: &RunContext,
     permit: &mut MemoryPermit,
 ) -> Result<(Vec<String>, CleanStep), Error> {
-    let mut options = std::mem::take(&mut frame.parameters);
-    let selected = parameters(
-        options
-            .remove("columns")
+    let mut raw = std::mem::take(&mut frame.parameters);
+    let selected = from_raw(
+        raw.remove("columns")
             .ok_or_else(|| invalid("columns", "缺少所选列"))?,
     )?;
     let (expected, variant) = entry(id).ok_or_else(|| invalid("id", "不支持的预处理规范 ID"))?;
@@ -144,10 +146,9 @@ pub(super) fn parse(
         .constructor
         .0
         .missing_threshold
-        .as_ref()
-        .map(exact_number)
+        .map(|value| exact_number("missing_threshold", value))
         .transpose()?;
-    if options.contains_key("missing_threshold")
+    if raw.contains_key("missing_threshold")
         || threshold.is_some() != matches!(variant, "ForwardFill" | "Linear" | "ImputeSpline")
     {
         return Err(invalid(
@@ -155,21 +156,24 @@ pub(super) fn parse(
             "仅填补和插值构造参数须指定缺失比例",
         ));
     }
-    for (name, value) in &options {
-        if matches!(
-            name.as_str(),
-            "alpha"
-                | "smoothing_factor"
-                | "threshold"
-                | "iqr_factor"
-                | "frac"
-                | "delta"
-                | "quantile"
-                | "bandwidth"
-        ) && let Value::Number(number) = value
-        {
-            exact_number(number)?;
-        }
+    let weights = if variant == "Average" {
+        raw.remove("weights")
+    } else {
+        None
+    };
+    // 列名和权重是仅有的数组。其余参数只接受标量，不能让对象伪装成数字。
+    let mut options = Map::new();
+    for (name, value) in raw {
+        let parsed = match name.as_str() {
+            "smoothing_factor" if value.get() == "null" => Value::Null,
+            "alpha" | "smoothing_factor" | "threshold" | "iqr_factor" | "frac" | "delta"
+            | "quantile" | "bandwidth" => Value::from(exact_number(&name, value)?),
+            _ if value.get().starts_with(['{', '[']) => {
+                return Err(invalid("parameters", "需要标量参数"));
+            }
+            _ => from_raw(value)?,
+        };
+        options.insert(name, parsed);
     }
     let step = match variant {
         "ForwardFill" => {
@@ -182,14 +186,14 @@ pub(super) fn parse(
             if auto || options.get("order").and_then(Value::as_str) == Some("auto") {
                 CleanStep::Causal(Transform::AutoDifference)
             } else {
-                let diff: Difference = parameters(Value::Object(Map::from_iter(options)))?;
+                let diff: Difference = parameters(Value::Object(options))?;
                 CleanStep::Causal(Transform::Difference {
                     order: diff.order,
                     seasonal_periods: diff.seasonal.then_some(diff.seasonal_periods),
                 })
             }
         }
-        "Average" => CleanStep::Causal(moving_average(options, ctx, permit)?),
+        "Average" => CleanStep::Causal(moving_average(options, weights, ctx, permit)?),
         _ => {
             if let Some(value) = threshold {
                 options.insert("missing_threshold".into(), Value::from(value));

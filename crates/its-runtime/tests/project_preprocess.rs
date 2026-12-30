@@ -6,6 +6,12 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn run(name: &str, data: &Value, ctx: &RunContext) -> Result<Value, Error> {
+    let result = run_raw(name, &serde_json::to_vec(data).unwrap(), ctx)?;
+    let mut receipt: Value = serde_json::from_slice(result.as_bytes()).unwrap();
+    Ok(receipt["outputs"].take())
+}
+
+fn run_raw(name: &str, data: &[u8], ctx: &RunContext) -> Result<project::RunResult, Error> {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project.toml");
     fs::write(
@@ -20,14 +26,8 @@ input = "frame.json"
         ),
     )
     .unwrap();
-    fs::write(
-        dir.path().join("frame.json"),
-        serde_json::to_vec(data).unwrap(),
-    )
-    .unwrap();
-    let result = project::run(&project, ctx)?;
-    let mut receipt: Value = serde_json::from_slice(result.as_bytes()).unwrap();
-    Ok(receipt["outputs"].take())
+    fs::write(dir.path().join("frame.json"), data).unwrap();
+    project::run(&project, ctx)
 }
 
 fn frame() -> Value {
@@ -180,6 +180,106 @@ fn reject_inconsistent_masks_and_inexact_observations_before_filling() {
         assert_eq!(err.field, field, "{path}");
         assert_eq!(ctx.used_bytes(), 0);
     }
+}
+
+#[test]
+fn selected_integers_must_be_exact_but_unselected_literals_survive() {
+    use serde::Deserialize;
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        #[serde(borrow)]
+        outputs: Outputs<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Outputs<'a> {
+        #[serde(borrow)]
+        values: std::collections::BTreeMap<String, Vec<&'a RawValue>>,
+    }
+
+    let ctx = RunContext::new(4 << 20, None);
+    let mut input = frame();
+    input["values"]["x"][0] = json!("selected");
+    input["values"]["other"][0] = json!("untouched");
+    let template = input
+        .to_string()
+        .replace("\"untouched\"", "18446744073709551617");
+    let fill = |literal: &str| {
+        let bytes = template.replace("\"selected\"", literal);
+        run_raw("impute_forward_fill", bytes.as_bytes(), &ctx)
+    };
+    for (literal, expected) in [
+        ("9007199254740994", 9007199254740994.0),
+        ("-18446744073709551616", -18446744073709551616.0),
+        ("340282366920938463463374607431768211456", 2_f64.powi(128)),
+        ("2.5e1", 25.0),
+    ] {
+        let result = fill(literal).unwrap();
+        let receipt: Receipt<'_> = serde_json::from_slice(result.as_bytes()).unwrap();
+        let columns = receipt.outputs.values;
+        assert_eq!(columns["other"][0].get(), "18446744073709551617");
+        assert_eq!(columns["x"][1].get().parse::<f64>().unwrap(), expected);
+    }
+    for literal in [
+        "18446744073709551617",
+        "-9223372036854775809",
+        "340282366920938463463374607431768211455",
+        "1e999",
+        "true",
+        "\"2\"",
+    ] {
+        let err = fill(literal).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_preprocess", "value"),
+            "{literal}"
+        );
+    }
+    // 伪造内部数字标记的对象在解码时就应被拒绝，不能进入数值转换。
+    let malformed = fill(r#"{"$serde_json::private::RawValue":"2"}"#).unwrap_err();
+    assert_eq!(malformed.code, "invalid_data");
+    assert!(malformed.field.starts_with("values.x[0]"));
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
+fn floating_parameters_keep_integer_precision_through_window_and_detector_dispatch() {
+    let ctx = RunContext::new(4 << 20, None);
+    let mut input = frame();
+    input["constructor"]["missing_threshold"] = json!(9007199254740993_u64);
+    let err = run("impute_forward_fill", &input, &ctx).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_preprocess", "missing_threshold")
+    );
+    input["constructor"] = json!({"time_column":"ts"});
+    input["entrypoint"] =
+        json!("industrytslib.utils.ts_process.smoothing.MovingAverageSmoothing.smooth");
+    input["parameters"] = json!({"columns":["x"], "method":"weighted", "center":false,
+        "window_size":2, "weights":[9007199254740992_u64, 9007199254740992_u64]});
+    input["values"]["x"][1] = json!(4);
+    input["missing"]["x"][1] = json!(false);
+    let output = run("smooth_moving_average", &input, &ctx).unwrap();
+    assert_eq!(output["values"]["x"], json!([null, 3.0, null, null]));
+    let bad = input
+        .to_string()
+        .replace("9007199254740992", "18446744073709551617");
+    let err = run_raw("smooth_moving_average", bad.as_bytes(), &ctx).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_preprocess", "weights")
+    );
+    input["mode"] = json!("offline");
+    input["entrypoint"] =
+        json!("industrytslib.utils.ts_process.outliers.ZScoreOutlierDetector.detect");
+    input["parameters"] = json!({"columns":["x"], "threshold":9007199254740993_u64});
+    let err = run("outlier_zscore", &input, &ctx).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_preprocess", "threshold")
+    );
+    assert_eq!(ctx.used_bytes(), 0);
 }
 
 #[test]

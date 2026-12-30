@@ -1,6 +1,7 @@
 //! CPU 项目的三端共享入口。模型和求解器仅按已装配的规范 ID 分派，项目不能执行脚本。
 
 mod models;
+mod number;
 mod output;
 mod preprocess;
 mod search;

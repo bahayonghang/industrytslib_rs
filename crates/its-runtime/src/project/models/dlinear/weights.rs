@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::project::number::Checked;
 use candle_core::{Device, Tensor};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_models::dlinear::{DLinear, ID, ImportPlan, Named, workspace};
@@ -29,9 +30,9 @@ impl<'de> Deserialize<'de> for Weights {
                 let mut values = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     let parameter = if key.ends_with(".weight") {
-                        Parameter::Weight(map.next_value()?)
+                        Parameter::Weight(map.next_value::<Checked<Vec<Vec<f32>>>>()?.0)
                     } else if key.ends_with(".bias") {
-                        Parameter::Bias(map.next_value()?)
+                        Parameter::Bias(map.next_value::<Checked<Vec<f32>>>()?.0)
                     } else {
                         return Err(M::Error::custom("未知投影参数"));
                     };

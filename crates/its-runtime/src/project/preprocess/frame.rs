@@ -5,10 +5,10 @@ use chrono::DateTime;
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_preprocess::{CleanStep, DifferenceInfo, Mode, Transform};
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{MapAccess, Visitor},
 };
-use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
 // 不能让同名列或同名参数在反序列化时被后一个值覆盖。
@@ -38,21 +38,55 @@ where
     input.deserialize_map(Fields(PhantomData))
 }
 
+// 原列借用快照中的完整字面量，避免未选列、差分或检测保留的原列经浮点重编码。
+// 仅选中列在整帧检查时缓存一次已核对的数值；变换和清洗不再解析原文。
+#[derive(Clone)]
+pub(super) enum Cell<'a> {
+    Source(&'a RawValue, Option<f64>),
+    Number(Option<f64>),
+    Flag(bool),
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Cell<'a> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(Self::Source(<&RawValue>::deserialize(input)?, None))
+    }
+}
+
+impl Serialize for Cell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Source(raw, _) => raw.serialize(serializer),
+            Self::Number(value) => value.serialize(serializer),
+            Self::Flag(flag) => flag.serialize(serializer),
+        }
+    }
+}
+
+impl Cell<'_> {
+    pub(super) fn as_f64(&self) -> Option<f64> {
+        let Self::Source(_, value) = self else {
+            unreachable!("只读取已校验的原始观测列")
+        };
+        *value
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Frame {
+pub(super) struct Frame<'a> {
     #[serde(skip_serializing)]
     pub mode: Mode,
     #[serde(skip_serializing)]
     pub entrypoint: String,
-    #[serde(skip_serializing)]
-    pub constructor: Object<Constructor>,
-    #[serde(skip_serializing, deserialize_with = "unique")]
-    pub parameters: BTreeMap<String, Value>,
+    #[serde(borrow, skip_serializing)]
+    pub constructor: Object<Constructor<'a>>,
+    #[serde(borrow, skip_serializing, deserialize_with = "unique")]
+    pub parameters: BTreeMap<String, &'a RawValue>,
     pub columns: Vec<String>,
     dtypes: Vec<String>,
-    #[serde(deserialize_with = "unique")]
-    pub values: BTreeMap<String, Vec<Value>>,
+    #[serde(borrow, deserialize_with = "unique")]
+    pub values: BTreeMap<String, Vec<Cell<'a>>>,
     #[serde(deserialize_with = "unique")]
     pub missing: BTreeMap<String, Vec<bool>>,
     #[serde(deserialize_with = "unique")]
@@ -78,13 +112,17 @@ pub(super) struct Summary {
 
 const DATETIME: &str = "Datetime(time_unit='us', time_zone='UTC')";
 
-fn timestamp(dtype: &str, value: &Value) -> Result<i64, Error> {
+// 普通字符串直接借用；只有含 JSON 转义的文本才需要解码缓冲。
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+fn timestamp(dtype: &str, value: &str) -> Result<i64, Error> {
     let bad = || invalid("times", "时间须为微秒整数或带时区的微秒时间戳");
     match dtype {
-        "Int64" => value.as_i64().ok_or_else(bad),
+        "Int64" => serde_json::from_str(value).map_err(|_| bad()),
         DATETIME => {
-            let dt =
-                DateTime::parse_from_rfc3339(value.as_str().ok_or_else(bad)?).map_err(|_| bad())?;
+            let Text(text) = serde_json::from_str(value).map_err(|_| bad())?;
+            let dt = DateTime::parse_from_rfc3339(&text).map_err(|_| bad())?;
             if !dt.timestamp_subsec_nanos().is_multiple_of(1000) {
                 return Err(bad());
             }
@@ -101,9 +139,9 @@ pub(super) struct Selection {
     _index: MemoryPermit,
 }
 
-impl Frame {
+impl<'a> Frame<'a> {
     pub fn validate(
-        &self,
+        &mut self,
         names: &[String],
         step: &CleanStep,
         ctx: &RunContext,
@@ -164,7 +202,7 @@ impl Frame {
             let dtype = self.dtypes[i].as_str();
             let values = self
                 .values
-                .get(name)
+                .get_mut(name)
                 .ok_or_else(|| invalid("values", "缺少值列"))?;
             let mask = self
                 .missing
@@ -189,11 +227,15 @@ impl Frame {
                 return Err(invalid("nan_indices", "NaN 位置无效或增量变换不接受 NaN"));
             }
             let mut previous = None;
-            for (row, value) in values.iter().enumerate() {
+            for (row, cell) in values.iter_mut().enumerate() {
                 if row.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                if value.is_null() != mask[row] {
+                let Cell::Source(raw, observation) = cell else {
+                    unreachable!("只校验输入快照")
+                };
+                let value = raw.get();
+                if (value == "null") != mask[row] {
                     return Err(invalid("missing", "空值与缺失掩码错位"));
                 }
                 if name == time {
@@ -205,17 +247,17 @@ impl Frame {
                     if let Some((ticks, _)) = &mut times {
                         ticks.push(tick);
                     }
-                } else if !value.is_null() {
-                    match (dtype, value) {
-                        ("Float64", Value::Number(number)) => {
-                            if selected[i] {
-                                exact_number(number)?;
-                            }
+                } else if value != "null" {
+                    match dtype {
+                        "Float64" if selected[i] => {
+                            *observation = Some(exact_number("value", raw)?)
                         }
-                        ("Boolean", Value::Bool(_)) | ("String", Value::String(_)) => {}
-                        ("Int64", _) if value.is_i64() => {}
-                        ("UInt64", _) if value.is_u64() => {}
-                        (DATETIME, _) => {
+                        "Float64" if value.parse::<f64>().is_ok_and(f64::is_finite) => {}
+                        "Boolean" if matches!(value, "true" | "false") => {}
+                        "String" if serde_json::from_str::<Text<'_>>(value).is_ok() => {}
+                        "Int64" if serde_json::from_str::<i64>(value).is_ok() => {}
+                        "UInt64" if serde_json::from_str::<u64>(value).is_ok() => {}
+                        DATETIME => {
                             timestamp(dtype, value)?;
                         }
                         _ => return Err(invalid("dtypes", "观测值与声明类型不匹配")),
@@ -247,7 +289,7 @@ impl Frame {
         let rows = selected.rows;
         let mut bytes = extra
             .saturating_mul(rows)
-            .saturating_mul(size_of::<Value>() + size_of::<bool>());
+            .saturating_mul(size_of::<Cell<'_>>() + size_of::<bool>());
         if !matches!(step, CleanStep::Causal(_)) {
             bytes = bytes.saturating_add(n.saturating_mul(rows).saturating_mul(size_of::<usize>()));
         }
@@ -264,7 +306,7 @@ impl Frame {
         if extra != 0 {
             bytes = bytes
                 .saturating_add(total.saturating_mul(2 * size_of::<String>()))
-                .saturating_add(nodes(total, size_of::<Vec<Value>>()).saturating_mul(2));
+                .saturating_add(nodes(total, size_of::<Vec<Cell<'_>>>()).saturating_mul(2));
         }
         bytes = bytes.saturating_add(if matches!(step, CleanStep::Causal(_)) {
             nodes(n, size_of::<DifferenceInfo>())
@@ -289,7 +331,7 @@ impl Frame {
         &mut self,
         name: String,
         dtype: &str,
-        values: Vec<Value>,
+        values: Vec<Cell<'a>>,
         missing: Vec<bool>,
     ) -> Result<(), Error> {
         if self.values.contains_key(&name) {

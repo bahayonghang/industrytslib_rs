@@ -9,6 +9,7 @@ use its_train::dlinear::Sgd;
 use serde::{Deserialize, Serialize};
 
 use super::{Array, Output, decode};
+use crate::project::number;
 use weights::Weights;
 
 mod trace;
@@ -20,6 +21,7 @@ type Batch<T> = Vec<Vec<Vec<T>>>;
 #[serde(deny_unknown_fields)]
 struct Inference {
     config: Object<Config>,
+    #[serde(deserialize_with = "number::checked::<_, Batch<f32>>")]
     x: Batch<f32>,
 }
 
@@ -37,8 +39,10 @@ struct Training {
     weights: Weights,
     optimizer: Object<Optimizer>,
     loss: String,
+    #[serde(deserialize_with = "number::checked::<_, Batch<f32>>")]
     x: Batch<f32>,
     valid: Batch<bool>,
+    #[serde(deserialize_with = "number::checked::<_, Batch<f32>>")]
     target: Batch<f32>,
     target_valid: Batch<bool>,
     x_mark_enc: (),
@@ -61,6 +65,7 @@ struct Forecast {
 #[serde(deny_unknown_fields)]
 struct Optimizer {
     name: String,
+    #[serde(deserialize_with = "number::checked::<_, f32>")]
     lr: f32,
 }
 
