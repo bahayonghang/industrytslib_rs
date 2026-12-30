@@ -1861,7 +1861,9 @@ dependencies = [
  "its-data",
  "its-dataset",
  "its-models",
+ "its-opt",
  "its-preprocess",
+ "its-runtime",
  "its-train",
  "ndarray",
  "numpy",
@@ -1880,8 +1882,12 @@ name = "its-runtime"
 version = "0.1.0"
 dependencies = [
  "candle-core",
+ "chrono",
  "its-core",
  "its-models",
+ "its-opt",
+ "its-preprocess",
+ "its-train",
  "serde",
  "serde_json",
  "serde_path_to_error",

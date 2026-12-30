@@ -10,6 +10,7 @@ rust-version = "1.95.0"
 
 [workspace.dependencies]
 its-core = { path = "crates/its-core", default-features = false }
+its-opt = { path = "crates/its-opt", default-features = false }
 its-data = { path = "crates/its-data", default-features = false }
 its-dataset = { path = "crates/its-dataset", default-features = false }
 its-train = { path = "crates/its-train", default-features = false }

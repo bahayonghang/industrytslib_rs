@@ -166,6 +166,11 @@ impl RunContext {
         Ok(())
     }
 
+    /// 请求开始时冻结的配额，不随临时缓冲区的释放变化。
+    pub fn memory_limit(&self) -> usize {
+        self.0.limit
+    }
+
     pub fn used_bytes(&self) -> usize {
         self.0.used.load(Ordering::Relaxed)
     }

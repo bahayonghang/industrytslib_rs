@@ -22,7 +22,7 @@ use journal::{local, version_name};
 
 type Hash = [u8; 32];
 
-fn hex(bytes: Hash) -> String {
+pub(crate) fn hex(bytes: Hash) -> String {
     use std::fmt::Write;
     let mut text = String::with_capacity(64);
     for byte in bytes {

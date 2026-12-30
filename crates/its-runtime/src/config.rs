@@ -118,7 +118,7 @@ fn syntax_field(text: &str, error: &toml::de::Error) -> String {
     )
 }
 
-fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, origin: &Path) -> Result<T, Error> {
     let de = toml::de::Deserializer::parse(text).map_err(|error| {
         Error::new(
             "invalid_toml",
@@ -180,7 +180,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn resolve(&self, text: &str, origin: &Path) -> Result<(&Entry<'a>, &'static str), Error> {
-        let project = parse(text, origin)?;
+        let project: Project = parse(text, origin)?;
         let err =
             |code, field, reason| Error::new(code, field, origin.display().to_string(), reason);
         if project.schema_version != 1 {
