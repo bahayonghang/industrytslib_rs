@@ -12,7 +12,9 @@ use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::buffer::{Snapshot, check_names, input, names, require_copy, snapshot, view};
+use crate::buffer::{
+    Snapshot, check_names, input, names, require_copy, snapshot, snapshot_with, view,
+};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
@@ -134,9 +136,13 @@ fn tensor(
 
 // 只在导出时复制一次数值，形状和索引的临时空间不随 NumPy 视图常驻。
 fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, Error> {
-    Snapshot::copy_from(token, value.dims(), "tensor_to_numpy", || {
-        value.to_flat_vec().map_err(backend)
-    })
+    Snapshot::copy_from(
+        token,
+        value.dims(),
+        "tensor_to_numpy",
+        |bytes| token.ctx.reserve(bytes),
+        || value.to_flat_vec().map_err(backend),
+    )
 }
 
 fn named<'a, 'v>(
@@ -258,18 +264,26 @@ impl PyDLinear {
             }
             Ok(())
         })?;
+        // 全部投影验证通过后一次准入权重和替换最大矩阵的工作区。导入前不再申请额度。
+        let values = workspace::bytes(workspace::parameters(plan.config())).map_err(error)?;
+        let mut prepaid = token
+            .ctx
+            .reserve(values.saturating_add(scratch))
+            .map_err(error)?;
         let mut parameters = Named::new();
         for (key, value) in weights.iter() {
-            let data = snapshot(input::<f32>(&value, "weights", ID)?, copy, &token)?;
+            let array = input::<f32>(&value, "weights", ID)?;
+            let data = snapshot_with(array, &token, |bytes| prepaid.split_off(bytes))?;
             let (value, storage) = tensor(data.values, data.shape, data.permit).map_err(error)?;
             permit.merge(storage).map_err(error)?;
+            // 张量的形状已计入参数表，归还快照阶段借用的临时额度。
+            prepaid.merge(data._shape).map_err(error)?;
             let start = Instant::now();
             let name = key.extract::<String>().map_err(|_| incompatible())?;
             token.record_copy("parameter_names", name.len(), start.elapsed());
             parameters.insert(name, value);
         }
         // 构造器逐个用私有变量替换输入张量，常驻部分沿用快照许可。
-        let _scratch = token.ctx.reserve(scratch).map_err(error)?;
         let model = compute(settings.py(), &token, |_| {
             plan.import(parameters).map_err(|_| {
                 Error::new(

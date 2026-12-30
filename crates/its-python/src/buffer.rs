@@ -9,7 +9,7 @@ use its_models::ridge::Values;
 use ndarray::{ArrayViewD, IxDyn};
 use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::{CancelToken, error};
 
@@ -26,6 +26,7 @@ impl<T> Snapshot<T> {
         token: &CancelToken,
         shape: &[usize],
         reason: &'static str,
+        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
         copy: impl FnOnce() -> Result<Vec<T>, Error>,
     ) -> Result<Self, Error> {
         let bytes = shape
@@ -34,7 +35,7 @@ impl<T> Snapshot<T> {
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid_array("快照字节数溢出"))?;
         let dims = size_of_val(shape);
-        let mut permit = token.ctx.reserve(bytes + dims)?;
+        let mut permit = reserve(bytes + dims)?;
         let shape_permit = permit.split_off(dims)?;
         let start = Instant::now();
         let values = copy()?;
@@ -88,6 +89,20 @@ impl NameIndex {
             .ok()
             .map(|i| self.order[i])
     }
+}
+
+/// Python 的 **kwargs 可保留 str 子类。先遍历槽位，确保查表和按文本解码看到同一组参数。
+pub(crate) fn check_keywords(
+    options: &Bound<'_, PyDict>,
+    invalid: impl Fn() -> PyErr,
+) -> PyResult<()> {
+    if options
+        .iter()
+        .any(|(key, _)| !key.is_exact_instance_of::<PyString>())
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// 只从具体序列读取，防止自定义迭代器在计量和快照之间改变长度或内容。
@@ -199,8 +214,17 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
     copy: bool,
     token: &CancelToken,
 ) -> PyResult<Snapshot<T>> {
-    token.ctx.check().map_err(error)?;
     require_copy(copy)?;
+    snapshot_with(array, token, |bytes| token.ctx.reserve(bytes))
+}
+
+/// 整组输入已取得许可时，从同一份预算切分，不在复制途中重新竞争额度。
+pub(crate) fn snapshot_with<T: Element + Copy + 'static>(
+    array: &Bound<'_, PyArrayDyn<T>>,
+    token: &CancelToken,
+    reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+) -> PyResult<Snapshot<T>> {
+    token.ctx.check().map_err(error)?;
     // 安全性：已附着解释器，类型已核实且借用仍有效。按当前 ABI 读取标志，不回调子类的 flags 属性。
     let flags = unsafe { (*numpy::npyffi::_PyArray_GET_ITEM_DATA(array.as_array_ptr())).flags };
     let reason = if !array.is_c_contiguous() {
@@ -211,7 +235,7 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
         "numpy_readonly_alias"
     };
     let source = array.try_readonly().map_err(|_| invalid("数组正在写入"))?;
-    Snapshot::copy_from(token, array.shape(), reason, || {
+    Snapshot::copy_from(token, array.shape(), reason, reserve, || {
         // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<bool>() {
             let raw = array.as_raw_array().cast::<u8>();
@@ -226,7 +250,11 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
                 .map_err(|_| invalid_array("无法读取连续数组"))?
                 .to_vec()
         } else {
-            source.as_array().iter().copied().collect()
+            // 普通迭代器 collect 会为短切片分配额外槽位，超出随视图保留的许可。
+            let view = source.as_array();
+            let mut values = Vec::with_capacity(view.len());
+            values.extend(view.iter().copied());
+            values
         })
     })
     .map_err(error)

@@ -315,6 +315,25 @@ class DLinearTest(unittest.TestCase):
                 )
                 self.assertEqual(token.used_bytes, 0)
 
+    def test_import_reserves_both_projections_and_scratch_before_copy(self):
+        config = self.config | {"channels": ["x"], "seq_len": 16384}
+        weights = {
+            name: np.zeros((1, 16384), np.float32) if name.endswith(".weight") else value
+            for name, value in self.weights.items()
+        }
+        # 两个投影各 64 KiB。导入时还要替换一个矩阵，但不需要第二份完整模型。
+        small = its.CancelToken(memory_bytes=160 << 10)
+        with self.assertRaises(its.ResourceError):
+            its.DLinear(**config, weights=weights, token=small)
+        self.assertEqual(set(small.copies), {"config_names"})
+        self.assertEqual(small.used_bytes, 0)
+        enough = its.CancelToken(memory_bytes=201 << 10)
+        model = its.DLinear(**config, weights=weights, token=enough)
+        self.assertGreaterEqual(enough.peak_bytes - enough.used_bytes, 64 << 10)
+        self.assertEqual(enough.copies["numpy_writable"]["bytes"], sum(v.nbytes for v in weights.values()))
+        del model
+        self.assertEqual(enough.used_bytes, 0)
+
     def test_preflight_channel_workspace_is_temporary(self):
         channels = [f"x{i}" for i in range(1024)]
         config = self.config | {"channels": channels, "seq_len": 2048}
