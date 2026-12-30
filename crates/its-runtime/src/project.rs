@@ -95,7 +95,11 @@ impl Project {
             _ => {
                 return Err(invalid(
                     "unsupported_capability",
-                    "search",
+                    if self.search.is_some() {
+                        "search"
+                    } else {
+                        "response"
+                    },
                     "只有 Ridge 训练项目可同时指定独立响应标定和候选搜索",
                 ));
             }

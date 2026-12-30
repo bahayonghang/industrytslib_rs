@@ -112,17 +112,22 @@ input="windows.json"
         self.reject('resource_exhausted', 1, stage='project', run_id=None)
         self.file.write_bytes((self.project + _SEARCH.replace('budget = 24', 'budget = 23')).encode())
         self.reject('budget', field='search.budget')
-        self.file.write_bytes((self.project.replace(_RIDGE, 'time_series:forecasting:DLinear') + _SEARCH).encode())
-        self.reject('unsupported_capability')
+        dlinear = self.project.replace(_RIDGE, 'time_series:forecasting:DLinear')
+        self.file.write_bytes((dlinear + _SEARCH).encode())
+        self.reject('unsupported_capability', field='search')
         self.data.unlink()
+        for model in (dlinear, self.project):
+            for section, field in [(_RESPONSE, 'response'), (_SEARCH.removeprefix(_RESPONSE), 'search')]:
+                with self.subTest(model=model, field=field):
+                    self.file.write_bytes((model + section).encode())
+                    self.reject('unsupported_capability', field=field)
         for old, new, code in [('budget = 24', 'budget = 23', 'budget'),
                                ('tolerance = 0.5', 'tolerance = -0.5', 'invalid_search'),
                                ('population = 8', 'population = 1', 'invalid_search'),
                                ('feature = "action"', 'feature = "history"', 'invalid_search'),
                                ('step = 0', 'step = 1', 'invalid_search'),
                                ('[[2.0, 1.0]]', '[[2.0]]', 'invalid_search'),
-                               ('[1.0, 2.0]', '[1.0]', 'invalid_search'),
-                               (_RESPONSE, '', 'unsupported_capability')]:
+                               ('[1.0, 2.0]', '[1.0]', 'invalid_search')]:
             with self.subTest(option=old):
                 self.file.write_bytes((self.project + _SEARCH.replace(old, new)).encode())
                 self.reject(code)
