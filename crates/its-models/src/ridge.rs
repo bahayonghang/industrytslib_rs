@@ -1,8 +1,8 @@
 //! Ridge 的单源时序适配。窗口维序为样本、时间、通道，矩阵按行展平。
 
 use its_core::{Error, MemoryPermit, RunContext};
-pub use its_ml::ridge::Values;
-use its_ml::ridge::{Matrix, Ridge, column_mean};
+pub use its_ml::ridge::{Matrix, Values};
+use its_ml::ridge::{Ridge, column_mean};
 use serde::{Deserialize, Serialize};
 
 mod package;
@@ -349,8 +349,18 @@ impl RidgePlan {
         space: Space,
         ctx: &RunContext,
     ) -> Result<(), Error> {
-        self.prepare_flat(windows, self.structure.seq_len, space, false, ctx)?;
+        self.design_matrix(windows, space, ctx)?;
         Ok(())
+    }
+
+    /// 快照经变换后即为已校验的矩阵，拟合和预测无需再次扫描。
+    pub fn design_matrix<'a>(
+        &self,
+        windows: &'a mut [f64],
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<Matrix<'a>, Error> {
+        self.prepare_flat(windows, self.structure.seq_len, space, false, ctx)
     }
 
     /// 每个标签样本可带历史前缀；只把末尾预测步压到缓冲区前部，返回有效矩阵。
@@ -361,6 +371,19 @@ impl RidgePlan {
         space: Space,
         ctx: &RunContext,
     ) -> Result<&'a mut [f64], Error> {
+        let matrix = self.label_matrix(targets, sample_steps, space, ctx)?;
+        let len = matrix.as_slice().len();
+        Ok(&mut targets[..len])
+    }
+
+    /// 标签快照可有历史前缀；矩阵仅借用原地压紧后的有效部分。
+    pub fn label_matrix<'a>(
+        &self,
+        targets: &'a mut [f64],
+        sample_steps: usize,
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<Matrix<'a>, Error> {
         self.prepare_flat(targets, sample_steps, space, true, ctx)
     }
 
@@ -371,30 +394,23 @@ impl RidgePlan {
         space: Space,
         labels: bool,
         ctx: &RunContext,
-    ) -> Result<&'a mut [f64], Error> {
+    ) -> Result<Matrix<'a>, Error> {
         ctx.check()?;
         let (field, steps, channels) = self.shape(labels);
         let stride = sample_steps.checked_mul(channels).ok_or_else(overflow)?;
-        if sample_steps < steps || values.is_empty() || !values.len().is_multiple_of(stride) {
-            return Err(invalid(field, "样本为空或时间步、通道与窗口定义不匹配"));
-        }
         let width = steps * channels;
-        let mut write = 0usize;
-        for end in (stride..=values.len()).step_by(stride) {
-            for read in end - width..end {
-                if write.is_multiple_of(4096) {
-                    ctx.check()?;
-                }
-                // 写指针不超过读指针，历史前缀与标准化在同一遍完成。
-                let value = self.convert(values[read], write % channels, space, labels, field)?;
-                if write != read || space == Space::Raw {
-                    values[write] = value;
-                }
-                write += 1;
-            }
-        }
-        ctx.check()?;
-        Ok(&mut values[..write])
+        let matrix = if space == Space::Standardized && stride == width {
+            Matrix::new(values, width, ctx)
+        } else {
+            Matrix::map_tail(values, stride, width, ctx, |i, value| {
+                self.convert(value, i % channels, space, labels)
+            })
+        };
+        matrix.map_err(|error| match error.field.as_str() {
+            "shape" => invalid(field, "样本为空或时间步、通道与窗口定义不匹配"),
+            "data" => invalid(field, "样本存在非有限值"),
+            _ => error,
+        })
     }
 
     fn shape(&self, labels: bool) -> (&'static str, usize, usize) {
@@ -451,7 +467,11 @@ impl RidgePlan {
                     if index.is_multiple_of(4096) {
                         ctx.check()?;
                     }
-                    flat[index] = self.convert(value, i, space, labels, field)?;
+                    let value = self.convert(value, i, space, labels);
+                    if !value.is_finite() {
+                        return Err(invalid(field, "样本存在非有限值"));
+                    }
+                    flat[index] = value;
                     index += 1;
                 }
             }
@@ -459,15 +479,8 @@ impl RidgePlan {
         ctx.check()
     }
 
-    fn convert(
-        &self,
-        value: f64,
-        channel: usize,
-        space: Space,
-        labels: bool,
-        field: &str,
-    ) -> Result<f64, Error> {
-        let value = match space {
+    fn convert(&self, value: f64, channel: usize, space: Space, labels: bool) -> f64 {
+        match space {
             Space::Standardized => value,
             Space::Raw => {
                 let column = if labels {
@@ -477,11 +490,7 @@ impl RidgePlan {
                 };
                 self.standardize(value, column)
             }
-        };
-        if !value.is_finite() {
-            return Err(invalid(field, "样本存在非有限值"));
         }
-        Ok(value)
     }
 
     fn standardize(&self, value: f64, column: usize) -> f64 {
@@ -496,6 +505,16 @@ impl RidgePlan {
         self.structure.pred_len * self.targets.len()
     }
 
+    /// 设计和标签快照另计，计划本身持有的列、索引和标准化参数不重复计费。
+    pub fn fit_bytes(&self, rows: usize) -> Result<usize, Error> {
+        Ridge::fit_bytes(
+            rows,
+            self.input_size(),
+            self.output_size(),
+            self.structure.fit_intercept,
+        )
+    }
+
     /// 只用 design 和 labels 得到的标准化矩阵拟合，不接收测试窗口。
     pub fn fit(
         self,
@@ -503,12 +522,30 @@ impl RidgePlan {
         labels: &[f64],
         ctx: &RunContext,
     ) -> Result<RidgeModel, Error> {
-        let regression = Ridge::fit(
-            Matrix::new(design, self.input_size(), ctx)?,
-            Matrix::new(labels, self.output_size(), ctx)?,
+        let design = Matrix::new(design, self.input_size(), ctx)?;
+        let labels = Matrix::new(labels, self.output_size(), ctx)?;
+        self.fit_reserved(design, labels, ctx, None)
+    }
+
+    /// 核对两轴后交给求解器按实际样本数复核预付许可。
+    pub fn fit_reserved(
+        self,
+        design: Matrix<'_>,
+        labels: Matrix<'_>,
+        ctx: &RunContext,
+        prepaid: Option<MemoryPermit>,
+    ) -> Result<RidgeModel, Error> {
+        ctx.check()?;
+        if design.cols() != self.input_size() || labels.cols() != self.output_size() {
+            return Err(invalid("shape", "设计矩阵或标签宽度与计划不匹配"));
+        }
+        let regression = Ridge::fit_reserved(
+            design,
+            labels,
             self.structure.alpha,
             self.structure.fit_intercept,
             ctx,
+            prepaid,
         )?;
         Ok(RidgeModel {
             plan: self,
@@ -526,6 +563,17 @@ pub struct RidgeModel {
 impl RidgeModel {
     /// 在借用期间独立核算常驻模型。计划、标准化和回归器可能分别由不同请求创建。
     pub fn borrow_model(&self, ctx: &RunContext) -> Result<Option<MemoryPermit>, Error> {
+        let bytes = self.borrowed_bytes(ctx)?;
+        if bytes == 0 {
+            ctx.check()?;
+            Ok(None)
+        } else {
+            ctx.reserve(bytes).map(Some)
+        }
+    }
+
+    /// 与输入一起预留时，只补计本请求尚未持有的底层分配。
+    pub fn borrowed_bytes(&self, ctx: &RunContext) -> Result<usize, Error> {
         let mut bytes = self.regression.borrowed_bytes(ctx);
         for permit in [
             &self.plan._columns,
@@ -536,11 +584,33 @@ impl RidgeModel {
                 .checked_add(permit.bytes() - permit.bytes_in(ctx))
                 .ok_or_else(overflow)?;
         }
-        if bytes == 0 {
-            ctx.check()?;
-            Ok(None)
+        Ok(bytes)
+    }
+
+    /// 独占窗口可以原地标准化，除窗口外只需借入的模型和连续结果。
+    pub fn prediction_bytes(&self, rows: usize, ctx: &RunContext) -> Result<usize, Error> {
+        self.borrowed_bytes(ctx)?
+            .checked_add(Values::bytes(rows, self.plan.output_size())?)
+            .ok_or_else(overflow)
+    }
+
+    /// 预测期间保留借入模型的份额，仅将结果许可留给外部视图。
+    pub fn predict_reserved(
+        &self,
+        design: Matrix<'_>,
+        original_units: bool,
+        ctx: &RunContext,
+        mut permit: MemoryPermit,
+    ) -> Result<Values, Error> {
+        ctx.check()?;
+        let _model = permit.split_off(self.borrowed_bytes(ctx)?)?;
+        let values = self
+            .regression
+            .predict_reserved(design, ctx, Some(permit))?;
+        if original_units {
+            self.inverse(values, ctx)
         } else {
-            ctx.reserve(bytes).map(Some)
+            Ok(values)
         }
     }
 

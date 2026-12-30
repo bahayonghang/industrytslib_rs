@@ -65,6 +65,46 @@ impl<'a> Matrix<'a> {
         Ok(Self { data, cols })
     }
 
+    /// 每行只保留末尾 cols 个值，变换、压紧和有限性检查一次完成。
+    pub fn map_tail(
+        data: &'a mut [f64],
+        stride: usize,
+        cols: usize,
+        ctx: &RunContext,
+        map: impl Fn(usize, f64) -> f64,
+    ) -> Result<Self, Error> {
+        ctx.check()?;
+        if cols == 0 || cols > stride || data.is_empty() || !data.len().is_multiple_of(stride) {
+            return Err(invalid("shape", "矩阵行为空或行宽与步长不匹配"));
+        }
+        let mut write = 0;
+        for end in (stride..=data.len()).step_by(stride) {
+            for read in end - cols..end {
+                checkpoint(write, ctx)?;
+                // 写指针不超过读指针，尚未读取的行不会被覆盖。
+                let value = map(write, data[read]);
+                if !value.is_finite() {
+                    return Err(invalid("data", "矩阵中存在非有限值"));
+                }
+                data[write] = value;
+                write += 1;
+            }
+        }
+        ctx.check()?;
+        Ok(Self {
+            data: &data[..write],
+            cols,
+        })
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn as_slice(&self) -> &'a [f64] {
+        self.data
+    }
+
     fn view(self) -> MatRef<'a, f64> {
         MatRef::from_row_major_slice(self.data, self.data.len() / self.cols, self.cols)
     }
@@ -99,6 +139,21 @@ pub struct Ridge {
 }
 
 impl Ridge {
+    /// 包括分解、投影和常驻参数的峰值；借入的设计矩阵和标签由调用方另计。
+    pub fn fit_bytes(
+        rows: usize,
+        features: usize,
+        outputs: usize,
+        fit_intercept: bool,
+    ) -> Result<usize, Error> {
+        if rows == 0 || features == 0 || outputs == 0 {
+            return Err(invalid("shape", "矩阵行列必须非空"));
+        }
+        memory::fit_bytes(rows, features, outputs, fit_intercept)
+            .map(|(peak, _)| peak)
+            .ok_or_else(memory::overflow)
+    }
+
     /// 最小化残差平方和加 alpha 倍系数平方和，不按样本数缩放正则项。
     pub fn fit(
         design: Matrix<'_>,
@@ -106,6 +161,18 @@ impl Ridge {
         alpha: f64,
         fit_intercept: bool,
         ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        Self::fit_reserved(design, labels, alpha, fit_intercept, ctx, None)
+    }
+
+    /// 快照调用方可预付完整求解峰值。按实际矩阵复核，只将常驻参数许可转交给模型。
+    pub fn fit_reserved(
+        design: Matrix<'_>,
+        labels: Matrix<'_>,
+        alpha: f64,
+        fit_intercept: bool,
+        ctx: &RunContext,
+        prepaid: Option<MemoryPermit>,
     ) -> Result<Self, Error> {
         ctx.check()?;
         if !alpha.is_finite() || alpha < 0. {
@@ -117,7 +184,7 @@ impl Ridge {
         let rows = design.view().nrows();
         let (peak, kept) = memory::fit_bytes(rows, design.cols, labels.cols, fit_intercept)
             .ok_or_else(memory::overflow)?;
-        let mut permit = ctx.reserve(peak)?;
+        let mut permit = memory::workspace(ctx, peak, prepaid)?;
         let (xc, yc);
         let (x, y, means) = if fit_intercept {
             xc = design.centered(ctx)?;
@@ -203,7 +270,9 @@ impl Ridge {
         ctx: &RunContext,
         permit: &mut MemoryPermit,
     ) -> Result<Self, Error> {
-        Self::checked_parts(coefficients, intercept, ctx, |n| permit.split_off(n))
+        Self::checked_parts(coefficients, intercept, ctx, |n| {
+            ctx.resize(permit.split_off(n)?, n)
+        })
     }
 
     fn checked_parts(
@@ -267,12 +336,22 @@ impl Ridge {
 
     /// 依次返回每个样本的全部输出。
     pub fn predict(&self, design: Matrix<'_>, ctx: &RunContext) -> Result<Values, Error> {
+        self.predict_reserved(design, ctx, None)
+    }
+
+    /// 输入已是设计矩阵，不另建行缓冲区；输出接管全部预测许可。
+    pub fn predict_reserved(
+        &self,
+        design: Matrix<'_>,
+        ctx: &RunContext,
+        prepaid: Option<MemoryPermit>,
+    ) -> Result<Values, Error> {
         ctx.check()?;
         if design.cols != self.coefficients[0].len() {
             return Err(invalid("design", "预测特征数与系数不匹配"));
         }
         let outputs = self.intercept.len();
-        let mut result = Values::zeros(design.view().nrows(), outputs, ctx)?;
+        let mut result = Values::zeros_reserved(design.view().nrows(), outputs, ctx, prepaid)?;
         for (row, predictions) in design
             .data
             .chunks_exact(design.cols)
@@ -331,4 +410,32 @@ fn dot(a: &[f64], b: &[f64], ctx: &RunContext) -> Result<f64, Error> {
         sum += x * y;
     }
     Ok(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepaid_solver_and_prediction_reject_foreign_or_missized_permits() {
+        let run = RunContext::new(1 << 20, None);
+        let other = RunContext::new(1 << 20, None);
+        let matrix = Matrix::new(&[1., 2.], 1, &run).unwrap();
+        let peak = Ridge::fit_bytes(2, 1, 1, true).unwrap();
+        for permit in [other.reserve(peak), run.reserve(peak - 1)] {
+            let err = Ridge::fit_reserved(matrix, matrix, 1., true, &run, Some(permit.unwrap()))
+                .unwrap_err();
+            assert_eq!(err.field, "memory_bytes");
+        }
+        let model = Ridge::from_parts(vec![vec![1.]], vec![0.], &run).unwrap();
+        let output = 2 * size_of::<f64>();
+        for permit in [other.reserve(output), run.reserve(output * 2)] {
+            let err = model
+                .predict_reserved(matrix, &run, Some(permit.unwrap()))
+                .unwrap_err();
+            assert_eq!(err.field, "memory_bytes");
+        }
+        drop(model);
+        assert_eq!((run.used_bytes(), other.used_bytes()), (0, 0));
+    }
 }

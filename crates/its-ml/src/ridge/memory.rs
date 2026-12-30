@@ -8,6 +8,27 @@ pub(super) fn overflow() -> Error {
     super::invalid("shape", "矩阵维度或工作区字节数溢出")
 }
 
+// 按实际矩阵重算的峰值必须与本请求交来的额度完全一致，不能在读取输入后补差额。
+pub(super) fn workspace(
+    ctx: &RunContext,
+    bytes: usize,
+    prepaid: Option<MemoryPermit>,
+) -> Result<MemoryPermit, Error> {
+    match prepaid {
+        None => ctx.reserve(bytes),
+        Some(permit) if permit.bytes_in(ctx) == bytes => {
+            ctx.check()?;
+            Ok(permit)
+        }
+        Some(_) => Err(Error::new(
+            "invalid_config",
+            "memory_bytes",
+            "Ridge",
+            "预留许可与当前请求或矩阵维度不匹配",
+        )),
+    }
+}
+
 /// 行连续的展平数据或预测值。只暴露切片，不能取走分配或改变容量。
 #[derive(Debug)]
 pub struct Values {
@@ -16,11 +37,25 @@ pub struct Values {
 }
 
 impl Values {
+    pub fn bytes(rows: usize, cols: usize) -> Result<usize, Error> {
+        rows.checked_mul(cols)
+            .and_then(bytes::<f64>)
+            .ok_or_else(overflow)
+    }
+
     pub fn zeros(rows: usize, cols: usize, ctx: &RunContext) -> Result<Self, Error> {
-        let n = rows.checked_mul(cols).ok_or_else(overflow)?;
-        let permit = ctx.reserve(bytes::<f64>(n).ok_or_else(overflow)?)?;
+        Self::zeros_reserved(rows, cols, ctx, None)
+    }
+
+    pub(super) fn zeros_reserved(
+        rows: usize,
+        cols: usize,
+        ctx: &RunContext,
+        prepaid: Option<MemoryPermit>,
+    ) -> Result<Self, Error> {
+        let permit = workspace(ctx, Self::bytes(rows, cols)?, prepaid)?;
         Ok(Self {
-            data: vec![0.; n],
+            data: vec![0.; rows * cols],
             _permit: permit,
         })
     }
@@ -31,12 +66,11 @@ impl Values {
         features: usize,
         ctx: &RunContext,
     ) -> Result<(Self, MemoryPermit), Error> {
-        let n = rows.checked_mul(outputs).ok_or_else(overflow)?;
-        let kept = bytes::<f64>(n).ok_or_else(overflow)?;
+        let kept = Self::bytes(rows, outputs)?;
         let scratch = bytes::<f64>(features).ok_or_else(overflow)?;
         let mut permit = ctx.reserve(kept.checked_add(scratch).ok_or_else(overflow)?)?;
         let values = Self {
-            data: vec![0.; n],
+            data: vec![0.; rows * outputs],
             _permit: permit.split_off(kept)?,
         };
         Ok((values, permit))
