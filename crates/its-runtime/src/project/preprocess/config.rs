@@ -54,8 +54,9 @@ fn parameters<T: DeserializeOwned>(
     })
 }
 
-fn from_raw<'a, T: Deserialize<'a>>(field: &str, raw: &'a RawValue) -> Result<T, Error> {
-    serde_json::from_str(raw.get()).map_err(|_| invalid(field, "参数类型错误"))
+fn from_raw<'a, T: Deserialize<'a>>(name: &str, raw: &'a RawValue) -> Result<T, Error> {
+    serde_json::from_str(raw.get())
+        .map_err(|_| invalid(format!("parameters.{name}"), "参数类型错误"))
 }
 
 pub(super) fn parameter_path(mut e: Error) -> Error {
@@ -87,7 +88,7 @@ fn moving_average(
     }
     let window: Window = parameters(options, None)?;
     let weights: Option<Vec<&RawValue>> = raw_weights
-        .map(|v| from_raw("parameters.weights", v))
+        .map(|v| from_raw("weights", v))
         .transpose()?
         .flatten();
     if window.center {
@@ -170,7 +171,7 @@ pub(super) fn parse(
 ) -> Result<(Vec<String>, CleanStep), Error> {
     let mut raw = std::mem::take(&mut frame.parameters);
     let selected = from_raw(
-        "parameters.columns",
+        "columns",
         raw.remove("columns")
             .ok_or_else(|| invalid("parameters.columns", "缺少所选列"))?,
     )?;
@@ -216,12 +217,12 @@ pub(super) fn parse(
             "smoothing_factor" if value.get() == "null" => Value::Null,
             "alpha" | "smoothing_factor" | "threshold" | "iqr_factor" | "frac" | "delta"
             | "quantile" | "bandwidth" => {
-                Value::from(exact_number(|| name.clone(), value).map_err(parameter_path)?)
+                Value::from(exact_number(|| format!("parameters.{name}"), value)?)
             }
             _ if value.get().starts_with(['{', '[']) => {
                 return Err(invalid(format!("parameters.{name}"), "需要标量参数"));
             }
-            _ => from_raw(&name, value).map_err(parameter_path)?,
+            _ => from_raw(&name, value)?,
         };
         options.insert(name, parsed);
     }

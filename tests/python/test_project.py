@@ -302,6 +302,19 @@ input="windows.json"
             ('F', [], 'invalid_config'), ('G', [], 'invalid_config'), ('H', [], 'invalid_config'),
         ])
 
+    def test_parameter_decode_keeps_nested_names_separate_from_sdk_aliases(self):
+        model = 'direct:preprocess:smooth_savgol'
+        project = self.project.replace(_RIDGE, model).replace('"train"', '"transform"')
+        self.file.write_bytes(project.encode())
+        path = Path(__file__).resolve().parents[2] / 'evidence/references/synthetic.json'
+        frame = json.loads(path.read_bytes())['items'][model]['full']['inputs']
+        for name in ('mode', 'window', 'memory_bytes'):
+            with self.subTest(name=name):
+                data = dict(frame, parameters={**frame['parameters'], name: 'overflow'})
+                raw = json.dumps(data).replace('"overflow"', '1e999')
+                self.data.write_bytes(raw.encode())
+                self.reject('invalid_preprocess', stage='transform', field=f'parameters.{name}')
+
     def test_invalid_action_values_point_to_the_offending_scalar_before_opening_data(self):
         self.data.unlink()
         for old, new, field in [
