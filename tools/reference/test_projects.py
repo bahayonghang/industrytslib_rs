@@ -1,0 +1,116 @@
+"""用已归档的真实索引和合成原件验证三端回放，不要求安装 wheel。"""
+
+import unittest
+from collections import Counter
+
+from evidence import ROOT, digest, inventory, load, verify
+from rules import VERSION
+
+ROOT_EVIDENCE = ROOT / 'evidence'
+
+
+class ProjectTests(unittest.TestCase):
+    def test_sources_keep_each_approved_branch_and_original_provenance(self):
+        from projects import sources
+
+        cases = sources(ROOT_EVIDENCE, set(inventory()))
+        self.assertEqual(len({name for name, _, _ in cases}), 16)
+        self.assertEqual(Counter(scene for _, _, scene in cases), {'synthetic': 41, 'yangquan': 39})
+        for issue in (13, 15):
+            for row in load(ROOT_EVIDENCE / f'issues/{issue}.json')['records']:
+                self.assertEqual(cases[row['id'], row['branch'], row['scenario']], row)
+        self.assertEqual(
+            {branch for name, branch, _ in cases if name == 'direct:preprocess:series_difference'},
+            {'first', 'second', 'period_one', 'seasonal'},
+        )
+        self.assertNotIn(('optimization:solver:NSGA2', 'synthetic_zdt1_2d', 'yangquan'), cases)
+        self.assertNotIn(('MLTrainer:regressor:Ridge', 'joblib_import', 'yangquan'), cases)
+
+    def test_public_verification_counts_only_available_originals(self):
+        self.assertEqual(verify(ROOT_EVIDENCE / 'issues/16.json', set(inventory())), (123, 117))
+
+    def test_index_requires_all_three_clients_even_without_private_files(self):
+        from projects import validate_projects
+
+        records = load(ROOT_EVIDENCE / 'issues/16.json')['records']
+        ids = set(inventory())
+        book = load(ROOT_EVIDENCE / f'rules/{VERSION}.json')
+        for rows in (records[:-1], records + records[:1], records[:-1] + records[:1],
+                     [r for r in records if r['client'] != 'cli'],
+                     [r for r in records if r['scenario'] == 'synthetic']):
+            with self.subTest(count=len(rows)), self.assertRaisesRegex(ValueError, '三端'):
+                validate_projects(ROOT_EVIDENCE, ids, rows, book, partial=False)
+
+    def test_private_index_rejects_mixed_sources_builds_and_measurements(self):
+        from projects import validate_projects
+
+        rows = load(ROOT_EVIDENCE / 'issues/16.json')['records']
+        ids = set(inventory())
+        book = load(ROOT_EVIDENCE / f'rules/{VERSION}.json')
+        solver = [r for r in rows if r['branch'] == 'fixed_population']
+        private = next(r for r in solver if r['client'] == 'pyo3' and r['scenario'] == 'yangquan')
+        public = next(r for r in solver if r['client'] == 'pyo3' and r['scenario'] == 'synthetic')
+        cli = next(r for r in solver if r['client'] == 'cli' and r['scenario'] == 'yangquan')
+        perf = private['performance']
+        other = cli['performance']
+        for target, field, replacement, reason in (
+            (private, 'input_sha256', public['input_sha256'], '来源'),
+            (private, 'reference', public['reference'], '来源'),
+            (private, 'approval', None, '来源'),
+            (private, 'batch', perf['origin']['batch'], '批次'),
+            (private, 'result', cli['result'], '产物'),
+            (private, 'performance', other, '计量'),
+            (perf, 'origin', public['performance']['origin'], '来源'),
+            (perf, 'response_sha256', public['performance']['response_sha256'], '摘要'),
+            (perf, 'receipt_sha256', other['receipt_sha256'], '摘要'),
+            (other['build'], 'binary_sha256', perf['binary_sha256'], '构建'),
+            (perf['binding_ns'], 0, perf['wall_ns'][0], '调用耗时'),
+            (perf['wall_ns'], 1, 0, '耗时'),
+            (other['peak_bytes'], 2, True, '峰值'),
+            (other, 'units', other['units'] + 1, '工作量'),
+        ):
+            with self.subTest(field=field):
+                old = target[field]
+                target[field] = replacement
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        validate_projects(ROOT_EVIDENCE, ids, rows, book, partial=False)
+                finally:
+                    target[field] = old
+
+    def test_trials_cannot_substitute_the_loaded_extension_or_a_different_response(self):
+        from projects import sources, summarize
+
+        row = next(r for r in load(ROOT_EVIDENCE / 'issues/16.json')['records']
+                   if r['client'] == 'pyo3' and r['branch'] == 'synthetic_zdt1_2d')
+        source = sources(ROOT_EVIDENCE, set(inventory()))[row['id'], row['branch'], row['scenario']]
+        actual = load(ROOT_EVIDENCE / row['result'])['items'][row['id']][row['branch']]
+        trial = actual['trials'][1]
+        for field, value in (('extension_sha256', source['performance']['binary_sha256']),
+                             ('response_sha256', digest(actual['outputs'])),
+                             ('copies', {})):
+            with self.subTest(field=field):
+                old = trial[field]
+                trial[field] = value
+                with self.assertRaisesRegex(ValueError, '扩展|响应|复制'):
+                    summarize(actual, source, 5120, 'evaluations')
+                trial[field] = old
+
+    def test_rehashing_an_altered_project_manifest_does_not_authorize_it(self):
+        from projects import summarize, validate_run
+
+        book = load(ROOT_EVIDENCE / f'rules/{VERSION}.json')
+        row = next(r for r in load(ROOT_EVIDENCE / 'issues/16.json')['records']
+                   if r['client'] == 'cli' and r['scenario'] == 'synthetic' and r['branch'] == 'rank_deficient')
+        source = next(r for r in load(ROOT_EVIDENCE / 'issues/15.json')['records']
+                      if r['scenario'] == 'synthetic' and r['branch'] == 'rank_deficient')
+        ref = load(ROOT_EVIDENCE / row['reference'])['items'][row['id']][row['branch']]
+        actual = load(ROOT_EVIDENCE / row['result'])['items'][row['id']][row['branch']]
+        actual['manifest']['project_sha256'] = row['input_sha256']
+        response = digest({k: actual[k] for k in ('manifest', 'outputs', 'search')})
+        for trial in actual['trials']:
+            trial['response_sha256'] = response
+        perf = source['performance']
+        row['performance'] = summarize(actual, source, perf['units'], perf['unit'])
+        with self.assertRaises(ValueError):
+            validate_run(book, row, ref, actual)

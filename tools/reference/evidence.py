@@ -235,6 +235,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from bindings import ISSUE as BINDING_ISSUE
     from bindings import validate_bindings, validate_run
     from native import TICKETS, validate_index, validate_measurement
+    from projects import ISSUE as PROJECT_ISSUE
+    from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
     from services import ISSUES, check_observed, validate_services
     number = index['issue']
@@ -242,13 +244,14 @@ def verify(path, ids, controlled=None, *, frozen=None):
     service = number in ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
-    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or binding or number == 3 else None
+    project = number == PROJECT_ISSUE
+    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or binding or project or number == 3 else None
     for record in index['records']:
         key = _record_key(record, ids)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
-        if (record['status'] == 'passed' and not (native or binding)
+        if (record['status'] == 'passed' and not (native or binding or project)
                 or record['status'] == 'contract_verified' and not (service or publication)):
             raise ValueError('参考记录不得代签算法通过')
     if native:
@@ -257,12 +260,13 @@ def verify(path, ids, controlled=None, *, frozen=None):
         validate_services(public, number, index['records'])
     elif publication:
         validate_publication(public, index['records'])
-    elif binding:
+    elif binding or project:
         if controlled is not None:
             resolve_output(results, controlled)
         # 仅独立输出的 public/ 可按合成子集复算。issues/ 必须包含全部受控条目。
         partial = frozen is not None and path.parent.name == 'public' and controlled is None
-        validate_bindings(public, ids, index['records'], book, partial=partial)
+        validate = validate_projects if project else validate_bindings
+        validate(public, ids, index['records'], book, partial=partial)
     for record in index['records']:
         key = (record['id'], record['branch'], record['scenario'])
         ref = _case(record['reference'], record, public, controlled, packs)
@@ -285,6 +289,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
                 validate_measurement(book, record, ref, measured)
             elif binding and ref is not None:
                 validate_run(book, record, ref, measured)
+            elif project and ref is not None:
+                validate_project_run(book, record, ref, measured)
             elif service:
                 check_observed(record['branch'], ref, measured['outputs'])
             elif publication:
@@ -392,10 +398,11 @@ def verify_freeze(root):
 def issue_paths(root):
     from bindings import ISSUE as BINDING_ISSUE
     from native import TICKETS
+    from projects import ISSUE as PROJECT_ISSUE
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *TICKETS, *ISSUES, ISSUE, BINDING_ISSUE}
+    required = {2, 3, *TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
