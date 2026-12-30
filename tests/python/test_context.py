@@ -1,7 +1,10 @@
 """用实际训练中的请求确认 GIL、取消、截止和字节许可。"""
 
+import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import industrytslib_rs as its
 import numpy as np
@@ -68,6 +71,51 @@ class RequestContext(unittest.TestCase):
                 self.assertEqual(token.active_calls, 0)
                 with self.assertRaises(its.CancelledError):
                     fit(x[:2], token)
+
+    def test_cancelling_one_of_two_overlapping_fits_leaves_the_other_usable(self):
+        x = np.full((65_536, 32, 1), 7., dtype=np.float64)
+        left, right = its.CancelToken(), its.CancelToken()
+        start = threading.Barrier(2, timeout=10)
+        finished = threading.Event()
+
+        def train(token):
+            start.wait()
+            try:
+                return fit(x, token)
+            finally:
+                finished.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cancelled, surviving = [pool.submit(train, token) for token in (left, right)]
+            while not finished.is_set():
+                if left.active_calls and right.active_calls:
+                    left.cancel()
+                    break
+                finished.wait(0.0005)
+            else:
+                self.fail("两个独立请求没有同时进入 Rust 计算")
+            with self.assertRaises(its.CancelledError):
+                cancelled.result()
+            model = surviving.result()
+            self.assertEqual((left.active_calls, right.active_calls, left.used_bytes), (0, 0, 0))
+            np.testing.assert_allclose(model.predict(x[:2], columns=['value']), 7.)
+
+    def test_dlinear_save_budgets_escaped_structure_before_publishing(self):
+        weights = {}
+        for projection in ("Seasonal", "Trend"):
+            weights[f"Linear_{projection}.weight"] = np.ones((1, 1), np.float32)
+            weights[f"Linear_{projection}.bias"] = np.zeros(1, np.float32)
+        model = its.DLinear(seq_len=1, pred_len=1, moving_avg=1, individual=False,
+                            channels=["\x01" * 4096 + "v"], weights=weights)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "inference"
+            token = its.CancelToken(memory_bytes=8192)
+            with self.assertRaises(its.ResourceError):
+                model.save_inference(path, token=token)
+            self.assertEqual(token.used_bytes, 0)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            model.save_inference(path)
+            self.assertGreater((path / "structure.json").stat().st_size, 8192)
 
     def test_snapshot_accounts_for_layout_and_does_not_borrow_a_read_only_alias(self):
         token = its.CancelToken()
