@@ -171,6 +171,8 @@ with solver.start(spec, budget=320, seed=7) as session:
 
 已经启动的 Python 回调须等它安全退出。取消或超时后，首次合法回传仍报告停止原因，只计一次工作量，不更新种群。此前传错事件 ID 不占用这次核算，再次提交同一批则报 `closed`。从 `IndustryTSError.batch_id` 读取批次号，从 `stats` 读取求解统计。没有对应批次或求解统计时，相应字段为 `None`。
 
+问题规格从 Python 复制到求解器的过程中持续占用同一份配额。提前退出 `with` 会释放种群和求解工作区。外部仍持有在途事件 ID 时，保留该批核账所需的冻结规格、候选身份和应答额度，直到首次合法回传、释放最后一个在途 ID 或销毁会话。
+
 ## GIL 和缓冲区所有权
 
 绑定在持有 GIL 时检查 Python 对象并取得安全的所有权。长时间读取、训练、推理、求解及等待工作线程时用 PyO3 `detach`。跨线程只传可安全共享的自有数据和受管理的回调句柄，不能传借用的 Python 引用或裸指针。回调线程先 `attach`，不持有求解器锁调用 Python，默认每个会话串行调用，返回后先验证并取得结果快照，再继续计算。参见 [PyO3 并行调用](https://github.com/PyO3/pyo3/blob/2e717de77d14bb82238c2eeabfa656221d3f5531/guide/src/parallelism.md#L155-L174)。
