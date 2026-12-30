@@ -2,6 +2,8 @@
 
 import json
 import math
+import subprocess
+import sys
 import unittest
 
 import industrytslib_rs as its
@@ -126,7 +128,7 @@ class PreprocessTests(unittest.TestCase):
         self.assertEqual(tail["values"]["id"], [2**53 + 1, 2**1024])
         self.assertEqual(tail["missing"]["id"], [False, False])
 
-    def test_option_integer_precision_before_json_conversion(self):
+    def test_option_integer_precision_before_conversion(self):
         for value in (2**53 + 1, 2**100 + 1, 2**1024):
             for name, options, field in (
                 ("smooth_moving_average", dict(method="weighted", window_size=2, weights=[2**53, value]), "weights"),
@@ -146,6 +148,46 @@ class PreprocessTests(unittest.TestCase):
         # 整数配置不是浮点权重，不能套用 float64 可表示范围。
         stream = its.Preprocessor("impute_forward_fill", columns=["x"], limit=2**53 + 1)
         self.assertEqual(stream.transform({"x": [4, None]})["values"]["x"], [4, 4])
+
+    def test_keyword_comparison_cannot_switch_online_to_offline(self):
+        class Switch(str):
+            def __hash__(self):
+                return hash("online")
+
+            def __eq__(self, other):
+                return other == "online"
+
+        for call, args in ((its.Preprocessor, ()), (its.preprocess, ({"x": [0., 1., 2.]},))):
+            with self.subTest(api=call.__name__):
+                with self.assertRaises(its.ConfigurationError) as caught:
+                    call("outlier_zscore", *args, columns=["x"], threshold=2.,
+                         **{Switch("center"): False})
+                self.assertEqual(caught.exception.field, "options")
+
+    def test_large_configuration_is_refused_without_python_staging(self):
+        # 独立进程隔离 tracemalloc。调用者的输入先建好，只测交接产生的临时对象。
+        subprocess.run([sys.executable, "-I", "-B", "-c", """
+import tracemalloc
+import industrytslib_rs as its
+
+for params in (
+    dict(name="impute_forward_fill", columns=["x" * (1 << 20)]),
+    dict(name="smooth_moving_average", method="weighted", columns=["x"],
+         window_size=131072, weights=(1,) * 131072),
+):
+    token = its.CancelToken(memory_bytes=8192)
+    tracemalloc.start()
+    try:
+        its.Preprocessor(**params, token=token)
+    except its.ResourceError as error:
+        assert error.field == "memory_bytes"
+    else:
+        raise AssertionError("超额配置未被拒绝")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 128 << 10, peak
+    assert token.used_bytes == 0
+"""], check=True)
 
     def test_option_keys_cannot_hide_weights_from_precision_checks(self):
         class Alias(str):

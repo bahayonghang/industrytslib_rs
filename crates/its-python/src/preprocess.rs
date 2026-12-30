@@ -17,6 +17,7 @@ use state::{History, Progress};
 use std::time::Instant;
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(config::check_preprocess_keywords, m)?)?;
     m.add_class::<Preprocessor>()
 }
 
@@ -174,16 +175,11 @@ impl Preprocessor {
     ) -> PyResult<Self> {
         let token = token.cloned().unwrap_or_default();
         token.ctx.check().map_err(error)?;
-        let encoded = config::encode(config, &token.ctx)?;
-        let config = encoded.extract::<&str>()?;
-        let _input = token.ctx.reserve(config.len()).map_err(error)?;
-        let start = Instant::now();
-        let config = config.to_owned();
-        token.record_copy("preprocess_config", config.len(), start.elapsed());
+        let config = Config::read(config, &token)?;
         compute(py, &token, |ctx| {
             Self::build(
                 token.clone(),
-                Config::parse(ctx, &config)?,
+                config.parse(ctx)?,
                 Progress::default(),
                 ctx.reserve(0)?,
             )

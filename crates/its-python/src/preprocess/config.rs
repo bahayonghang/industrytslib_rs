@@ -1,109 +1,101 @@
 //! 只翻译公开参数名。步骤的数值约束和是否允许在线执行由 SDK 判定。
 
 use super::invalid;
-use crate::{buffer::check_keywords, error, scalar};
+use crate::{CancelToken, buffer, error, scalar};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
 use pyo3::{
     prelude::*,
-    types::{PyDict, PyInt, PyList, PyTuple},
+    types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::time::Instant;
 
-/// 列表和元组子类的迭代器可在第一次校验后改写内容。按内建布局冻结引用，
-/// JSON 编码和精度校验只遍历同一个普通元组，原本不可变的普通元组无需复制。
-fn freeze_weights<'py>(
-    options: &Bound<'py, PyDict>,
-    ctx: &RunContext,
-) -> PyResult<Option<(Bound<'py, PyTuple>, MemoryPermit)>> {
-    let Some(value) = options.get_item("weights")? else {
-        return Ok(None);
-    };
-    let reserve = |len: usize| {
-        ctx.reserve(len.saturating_mul(size_of::<usize>()))
-            .map_err(error)
-    };
-    if let Ok(list) = value.cast::<PyList>() {
-        let permit = reserve(list.len())?;
-        return Ok(Some((list.to_tuple(), permit)));
-    }
-    if !value.is_exact_instance_of::<PyTuple>()
-        && let Ok(tuple) = value.cast::<PyTuple>()
-    {
-        let permit = reserve(tuple.len())?;
-        return Ok(Some((tuple.get_slice(0, tuple.len()), permit)));
-    }
-    Ok(None)
+#[pyfunction]
+pub(super) fn check_preprocess_keywords(options: &Bound<'_, PyDict>) -> PyResult<()> {
+    buffer::check_keywords(options, || {
+        error(invalid("options", "参数名须为内建字符串"))
+    })
 }
 
-/// 在 JSON 解码器可能把任意精度整数舍入之前检查原始实参。窗口和阶数等整数参数不转浮点。
-pub(super) fn encode<'py>(
-    config: &Bound<'py, PyDict>,
-    ctx: &RunContext,
-) -> PyResult<Bound<'py, PyAny>> {
-    let bad_key = || error(invalid("options", "参数名须为内建字符串"));
-    check_keywords(config, bad_key)?;
-    let options = config
-        .get_item("options")?
-        .ok_or_else(|| error(invalid("options", "缺少步骤参数")))?
-        .cast_into::<PyDict>()?;
-    check_keywords(&options, bad_key)?;
-    let weights = freeze_weights(&options, ctx)?;
-    let (updated, params);
-    let (config, options) = if let Some((snapshot, _)) = &weights {
-        params = options.copy()?;
-        params.set_item("weights", snapshot)?;
-        updated = config.copy()?;
-        updated.set_item("options", &params)?;
-        (&updated, &params)
+fn bad_option() -> PyErr {
+    error(invalid("options", "参数缺失、类型错误或含有未知参数"))
+}
+
+fn number(item: &Bound<'_, PyAny>, field: &str) -> PyResult<Value> {
+    let bad = || {
+        error(Error::new(
+            "invalid_config",
+            field,
+            "its-python.preprocess",
+            "参数必须为有限的 float64 数值，整数须能精确表示",
+        ))
+    };
+    if item.is_instance_of::<PyBool>() {
+        return Err(bad());
+    }
+    let value = scalar::float64(item, bad)?;
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .ok_or_else(bad)
+}
+
+// 按内建布局冻结引用，不调用列表或元组子类的迭代器。数值只转换一次。
+fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Value, MemoryPermit)> {
+    let list = value.cast::<PyList>().ok();
+    let len = match list {
+        Some(list) => list.len(),
+        None => value.cast::<PyTuple>().map_err(|_| bad_option())?.len(),
+    };
+    // 反序列化期间参数数组和 SDK 权重可能共存。
+    let storage = ctx
+        .reserve(len.saturating_mul(size_of::<Value>() + size_of::<f64>()))
+        .map_err(error)?;
+    let frozen;
+    let _refs;
+    let items = if let Some(list) = list {
+        _refs = ctx
+            .reserve(len.saturating_mul(size_of::<usize>()))
+            .map_err(error)?;
+        frozen = list.to_tuple();
+        &frozen
     } else {
-        (config, &options)
+        value.cast::<PyTuple>()?
     };
-    for (key, value) in options.iter() {
-        let field = key.extract::<&str>()?;
-        let check = |item: &Bound<'_, PyAny>| -> PyResult<()> {
-            if item.is_instance_of::<PyInt>() {
-                scalar::float64(item, || {
-                    error(Error::new(
-                        "invalid_config",
-                        field,
-                        "its-python.preprocess",
-                        "整数不能无损表示为 float64",
-                    ))
-                })?;
-            }
-            Ok(())
-        };
-        match field {
-            "weights" if value.is_instance_of::<PyTuple>() => {
-                for (i, item) in value.cast::<PyTuple>()?.iter().enumerate() {
-                    if i.is_multiple_of(4096) {
-                        ctx.check().map_err(error)?;
-                    }
-                    check(&item)?;
-                }
-            }
-            "alpha" | "missing_threshold" | "smoothing_factor" | "iqr_factor" | "threshold"
-            | "quantile" | "bandwidth" | "frac" | "delta" => check(&value)?,
-            _ => {}
+    let mut values = Vec::with_capacity(len);
+    for (i, item) in items.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            ctx.check().map_err(error)?;
         }
+        values.push(number(&item, "weights")?);
     }
-    let py = config.py();
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("ensure_ascii", false)?;
-    kwargs.set_item("separators", (",", ":"))?;
-    py.import("json")?
-        .call_method("dumps", (config,), Some(&kwargs))
+    Ok((Value::Array(values), storage))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+fn scalar_option(field: &str, value: &Bound<'_, PyAny>) -> PyResult<Value> {
+    if value.is_none() {
+        return Ok(Value::Null);
+    }
+    match field {
+        "alpha" | "missing_threshold" | "smoothing_factor" | "iqr_factor" | "threshold"
+        | "quantile" | "bandwidth" | "frac" | "delta" => number(value, field),
+        _ if value.is_instance_of::<PyBool>() => Ok(Value::Bool(value.extract()?)),
+        _ if value.is_instance_of::<PyInt>() => value
+            .extract::<u64>()
+            .map(Value::from)
+            .map_err(|_| bad_option()),
+        _ if value.is_instance_of::<PyString>() => Ok(Value::String(value.extract()?)),
+        _ => Err(bad_option()),
+    }
+}
+
 pub(super) struct Config {
-    pub columns: Vec<String>,
-    pub online: bool,
+    columns: Vec<String>,
+    online: bool,
     name: String,
     options: Map<String, Value>,
+    permit: MemoryPermit,
 }
 
 #[derive(Deserialize)]
@@ -151,15 +143,75 @@ pub(super) fn weight_bytes(step: &CleanStep) -> usize {
 }
 
 impl Config {
-    pub fn parse(ctx: &RunContext, config: &str) -> Result<Settings, Error> {
-        // JSON 仅传递列名和配置，不经此处传输观测或缺失标记。
-        let mut decode = ctx.reserve(config.len().saturating_mul(32))?;
+    /// 直接接收列名和标量，不在 Python 构造一份无配额约束的完整配置文本。
+    pub fn read(config: &Bound<'_, PyDict>, token: &CancelToken) -> PyResult<Self> {
+        check_preprocess_keywords(config)?;
+        let get = |name| config.get_item(name)?.ok_or_else(bad_option);
+        if config.len() != 4 {
+            return Err(bad_option());
+        }
+        let options = get("options")?
+            .cast_into::<PyDict>()
+            .map_err(|_| bad_option())?;
+        check_preprocess_keywords(&options)?;
+        let online = get("online")?.extract::<bool>().map_err(|_| bad_option())?;
+        let name = get("name")?;
+        let name = name.extract::<&str>().map_err(|_| bad_option())?;
+        let (columns, mut permit) = buffer::names(&get("columns")?, "columns", token)?;
+        // 两张小映射（参数和带标签的步骤）按 B 树节点上界计费，字符串另算。
+        let node = 11 * size_of::<(String, Value)>() + 14 * size_of::<usize>();
+        let mut bytes = (2 + options.len() / 5)
+            .saturating_mul(node)
+            .saturating_add(name.len());
+        for (key, value) in options.iter() {
+            bytes = bytes.saturating_add(key.extract::<&str>()?.len());
+            if value.is_instance_of::<PyString>() {
+                bytes = bytes.saturating_add(value.extract::<&str>()?.len());
+            }
+        }
+        let ctx = &token.ctx;
+        permit
+            .merge(ctx.reserve(bytes).map_err(error)?)
+            .map_err(error)?;
+        let start = Instant::now();
+        let name = name.to_owned();
+        let mut params = Map::new();
+        let mut copied = name.len();
+        for (key, value) in options.iter() {
+            let field = key.extract::<&str>()?;
+            let item = if field == "weights" && !value.is_none() {
+                let (item, storage) = weights(&value, ctx)?;
+                permit.merge(storage).map_err(error)?;
+                item
+            } else {
+                scalar_option(field, &value)?
+            };
+            copied += field.len()
+                + match &item {
+                    Value::Array(values) => values.len() * size_of::<Value>(),
+                    Value::String(text) => text.len(),
+                    _ => size_of::<Value>(),
+                };
+            params.insert(field.to_owned(), item);
+        }
+        token.record_copy("preprocess_config", copied, start.elapsed());
+        Ok(Self {
+            columns,
+            online,
+            name,
+            options: params,
+            permit,
+        })
+    }
+
+    pub fn parse(self, ctx: &RunContext) -> Result<Settings, Error> {
         let Self {
             columns,
             online,
             name,
             options,
-        } = serde_json::from_str(config).map_err(options_error)?;
+            permit: mut decode,
+        } = self;
         let mode = if online { Mode::Online } else { Mode::Offline };
         let base = plan_bytes(ctx, &columns)?;
         let step = match name.as_str() {
@@ -174,7 +226,7 @@ impl Config {
                         weights,
                     } => {
                         if weights.is_none() {
-                            // 隐式权重没有出现在 JSON 中，须在 SDK 展开窗口前取得额度。
+                            // 隐式权重在 SDK 展开窗口前取得额度。
                             let bytes = window_size.saturating_mul(size_of::<f64>());
                             decode = ctx.resize(decode, base.saturating_add(bytes))?;
                         }

@@ -1,6 +1,18 @@
 """对等长数值列应用 Rust 预处理步骤；None 与 float('nan') 是不同的输入。"""
 
+from functools import wraps
+
 from . import _native
+
+
+def _checked_keywords(function):
+    # 显式参数绑定也会调用字符串子类的比较方法，必须先检查原始关键字。
+    @wraps(function)
+    def checked(*args, **kwargs):
+        _native.check_preprocess_keywords(kwargs)
+        return function(*args, **kwargs)
+
+    return checked
 
 
 class Preprocessor:
@@ -24,11 +36,13 @@ class Preprocessor:
 
     __slots__ = ("_processor",)
 
+    @_checked_keywords
     def __init__(self, name, *, columns, online=True, token=None, **options):
         self._processor = _native.Preprocessor(
             {"name": name, "columns": columns, "online": online, "options": options}, token
         )
 
+    @_checked_keywords
     def transform(self, data, *, times=None):
         """输入为列名到列表的字典；按时间插值须传严格递增、同单位的整数 times。
 
@@ -42,6 +56,7 @@ class Preprocessor:
         return self._processor.dumps()
 
     @classmethod
+    @_checked_keywords
     def loads(cls, state, *, token=None):
         """从 dumps 生成的字节重建并校验步骤和历史。"""
         obj = cls.__new__(cls)
@@ -49,6 +64,7 @@ class Preprocessor:
         return obj
 
 
+@_checked_keywords
 def preprocess(name, data, *, columns=None, online=True, times=None, token=None, **options):
     """对一个独立工况段执行一次 Preprocessor；省略 columns 时处理全部列。"""
     if columns is None:

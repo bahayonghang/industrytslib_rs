@@ -238,7 +238,7 @@ impl Preprocessor {
             version,
             mode,
             step,
-            columns,
+            mut columns,
             progress,
             digest: expected,
         } = snapshot;
@@ -254,6 +254,8 @@ impl Preprocessor {
         }
         progress.validate(ctx, mode, &step, columns.len())?;
         let history = progress.resident_bytes(ctx)?;
+        // 解码时列数未知，归还扩容留下的槽位，与直接从列列表构造的容量一致。
+        columns.shrink_to_fit();
         let settings = plan_bytes(ctx, &columns)? + weight_bytes(&step);
         let mut permit = ctx.resize(decode, settings + history)?;
         let history = permit.split_off(history)?;
