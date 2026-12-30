@@ -78,6 +78,15 @@ fn invalid(field: &'static str, reason: &'static str) -> Error {
     Error::new("invalid_dataset", field, "dataset", reason)
 }
 
+fn empty_partition() -> Error {
+    Error::new(
+        "empty_partition",
+        "labels",
+        "dataset",
+        "切分后存在无有效监督的分区",
+    )
+}
+
 fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
     let mut items = Vec::new();
     items.try_reserve_exact(capacity).map_err(|_| {
@@ -93,15 +102,34 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
 
 impl Plan {
     fn validate(&self) -> Result<(), Error> {
-        let span = self.validation_end.checked_sub(self.train_end);
+        let span = self
+            .validation_end
+            .checked_sub(self.train_end)
+            .ok_or_else(|| invalid("plan", "分区时间跨度溢出"))?;
         if self.step_ms <= 0
             || self.history == 0
             || self.horizon == 0
             || self.features.is_empty()
             || self.targets.is_empty()
-            || !span.is_some_and(|n| n > 0 && n % self.step_ms == 0)
+            || span <= 0
+            || span % self.step_ms != 0
         {
             return Err(invalid("plan", "时间边界、窗口或列定义无效"));
+        }
+        // 验证区两端在计划中已知。严格隔离时，历史和有限预热也不能跨左边界。
+        let validation = (span / self.step_ms) as usize;
+        let mut warmup = 0;
+        for feature in &self.features {
+            let (required, _, _) = feature.requirements(validation)?;
+            warmup = warmup.max(required);
+        }
+        let before = if self.strict {
+            self.history.saturating_add(warmup)
+        } else {
+            0
+        };
+        if self.horizon.saturating_add(before) > validation {
+            return Err(empty_partition());
         }
         Ok(())
     }
@@ -176,13 +204,13 @@ struct Input<'a> {
     state_bytes: usize,
 }
 
-impl<'a> Input<'a> {
-    fn new(sources: &[&'a Snapshot], feature: &Feature, rows: usize) -> Result<Self, Error> {
-        let binding = Binding::resolve(sources, &feature.column)?;
+impl Feature {
+    // 预检只需验证区的有限预热上界，建索引时则按整个数据段计算运行空间。
+    fn requirements(&self, rows: usize) -> Result<(usize, bool, usize), Error> {
         let mut required = 0usize;
         let mut from_start = false;
         let mut state_bytes = 0usize;
-        for transform in &feature.transforms {
+        for transform in &self.transforms {
             if matches!(transform, Transform::ForwardFill { limit: None }) {
                 return Err(invalid("limit", "前向填补须声明最大间隔"));
             }
@@ -195,6 +223,14 @@ impl<'a> Input<'a> {
             }
             state_bytes = state_bytes.saturating_add(bytes);
         }
+        Ok((required, from_start, state_bytes))
+    }
+}
+
+impl<'a> Input<'a> {
+    fn new(sources: &[&'a Snapshot], feature: &Feature, rows: usize) -> Result<Self, Error> {
+        let binding = Binding::resolve(sources, &feature.column)?;
+        let (required, from_start, state_bytes) = feature.requirements(rows)?;
         Ok(Self {
             binding,
             warmup: if from_start { rows } else { required },
@@ -383,12 +419,7 @@ impl<'a> Dataset<'a> {
             populated[partition as usize] = true;
         }
         if populated.contains(&false) {
-            return Err(Error::new(
-                "empty_partition",
-                "labels",
-                "dataset",
-                "切分后存在无有效监督的分区",
-            ));
+            return Err(empty_partition());
         }
         let prefixes = Prefixes::build(&plan, &inputs, &windows, ctx)?;
         ctx.check()?;

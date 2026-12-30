@@ -11,7 +11,7 @@ use its_data::Snapshot;
 use its_dataset::{Column, Dataset, Feature, Partition, Plan, PreparedDataset, Stats};
 use pyo3::{
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBytes, PyDict, PyList},
 };
 use self_cell::self_cell;
 use std::{sync::Arc, time::Instant};
@@ -53,6 +53,22 @@ struct Store {
 impl Store {
     fn data(&self) -> &Dataset<'_> {
         self.index.borrow_dependent()
+    }
+
+    fn features(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.data()
+            .config()
+            .features
+            .iter()
+            .map(|f| f.column.signal.as_str())
+    }
+
+    fn targets(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.data()
+            .config()
+            .targets
+            .iter()
+            .map(|c| c.signal.as_str())
     }
 }
 
@@ -341,34 +357,26 @@ impl PyDataset {
     }
 
     #[getter]
-    fn features(&self) -> Vec<&str> {
-        self.store
-            .data()
-            .config()
-            .features
-            .iter()
-            .map(|f| f.column.signal.as_str())
-            .collect()
+    fn features<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.store.features())
     }
 
     #[getter]
-    fn targets(&self) -> Vec<&str> {
-        self.store
-            .data()
-            .config()
-            .targets
-            .iter()
-            .map(|c| c.signal.as_str())
-            .collect()
+    fn targets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, self.store.targets())
     }
 
     /// 按声明列序返回冻结训练统计量，不含验证或测试数据。
     #[getter]
     fn fit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let fit = self.store.data().fit();
-        let group = |names: Vec<&str>, stats: &[Stats]| -> PyResult<_> {
+        fn group<'py, 'a>(
+            py: Python<'py>,
+            names: impl Iterator<Item = &'a str>,
+            stats: &[Stats],
+        ) -> PyResult<Bound<'py, PyDict>> {
             let columns = PyDict::new(py);
-            for (name, stat) in names.into_iter().zip(stats) {
+            for (name, stat) in names.zip(stats) {
                 let values = PyDict::new(py);
                 values.set_item("count", stat.count)?;
                 values.set_item("mean", stat.mean)?;
@@ -376,10 +384,10 @@ impl PyDataset {
                 columns.set_item(name, values)?;
             }
             Ok(columns)
-        };
+        }
         let result = PyDict::new(py);
-        result.set_item("features", group(self.features(), &fit.features)?)?;
-        result.set_item("targets", group(self.targets(), &fit.targets)?)?;
+        result.set_item("features", group(py, self.store.features(), &fit.features)?)?;
+        result.set_item("targets", group(py, self.store.targets(), &fit.targets)?)?;
         Ok(result)
     }
 

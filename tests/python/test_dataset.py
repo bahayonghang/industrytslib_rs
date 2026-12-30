@@ -191,6 +191,28 @@ class DatasetTest(unittest.TestCase):
                 data = its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **PLAN)
                 self.assertEqual(data.features, PLAN["features"])
 
+    def test_impossible_validation_partition_keeps_the_stream_reusable(self):
+        table = chunked()
+        for changes in ({"strict": True}, {"horizon": 4}, {"strict": True, "history": 2**64 - 1}):
+            with self.subTest(changes=changes):
+                stream = SingleUse(table)
+                token = its.CancelToken()
+                with self.assertRaises(its.DataQualityError) as caught:
+                    its.Dataset.from_arrow(
+                        stream, time="time", columns=COLUMNS, token=token, **(PLAN | changes)
+                    )
+                self.assertEqual(caught.exception.code, "empty_partition")
+                self.assertIs(stream.table, table)
+                self.assertEqual(token.used_bytes, 0)
+                # 严格模式下恰好容纳两行历史和一行标签。
+                data = its.Dataset.from_arrow(
+                    stream, time="time", columns=COLUMNS, **(PLAN | {"strict": True, "horizon": 1})
+                )
+                self.assertEqual(data.features, ["b", "a"])
+                self.assertEqual(data.targets, ["y"])
+                self.assertEqual(list(data.fit["features"]), data.features)
+                self.assertEqual(list(data.fit["targets"]), data.targets)
+
     def test_time_roles_are_distinct_before_taking_the_stream(self):
         table = chunked()
         for time, published in (("", None), ("time", ""), ("time", "time"), ("a", None), ("time", "b")):
