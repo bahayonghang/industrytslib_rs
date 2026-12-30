@@ -1,10 +1,61 @@
 //! 只翻译公开参数名。步骤的数值约束和是否允许在线执行由 SDK 判定。
 
 use super::invalid;
+use crate::{error, scalar};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyInt, PyList, PyTuple},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+
+/// 在 JSON 解码器可能把任意精度整数舍入之前检查原始实参。窗口和阶数等整数参数不转浮点。
+pub(super) fn encode<'py>(
+    config: &Bound<'py, PyDict>,
+    ctx: &RunContext,
+) -> PyResult<Bound<'py, PyAny>> {
+    let options = config
+        .get_item("options")?
+        .ok_or_else(|| error(invalid("options", "缺少步骤参数")))?
+        .cast_into::<PyDict>()?;
+    for (key, value) in options.iter() {
+        let field = key.extract::<&str>()?;
+        let check = |item: &Bound<'_, PyAny>| -> PyResult<()> {
+            if item.is_instance_of::<PyInt>() {
+                scalar::float64(item, || {
+                    error(Error::new(
+                        "invalid_config",
+                        field,
+                        "its-python.preprocess",
+                        "整数不能无损表示为 float64",
+                    ))
+                })?;
+            }
+            Ok(())
+        };
+        match field {
+            "weights" if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() => {
+                for (i, item) in value.try_iter()?.enumerate() {
+                    if i.is_multiple_of(4096) {
+                        ctx.check().map_err(error)?;
+                    }
+                    check(&item?)?;
+                }
+            }
+            "alpha" | "missing_threshold" | "smoothing_factor" | "iqr_factor" | "threshold"
+            | "quantile" | "bandwidth" | "frac" | "delta" => check(&value)?,
+            _ => {}
+        }
+    }
+    let py = config.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("ensure_ascii", false)?;
+    kwargs.set_item("separators", (",", ":"))?;
+    py.import("json")?
+        .call_method("dumps", (config,), Some(&kwargs))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

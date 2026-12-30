@@ -126,6 +126,27 @@ class PreprocessTests(unittest.TestCase):
         self.assertEqual(tail["values"]["id"], [2**53 + 1, 2**1024])
         self.assertEqual(tail["missing"]["id"], [False, False])
 
+    def test_option_integer_precision_before_json_conversion(self):
+        for value in (2**53 + 1, 2**100 + 1, 2**1024):
+            for name, options, field in (
+                ("smooth_moving_average", dict(method="weighted", window_size=2, weights=[2**53, value]), "weights"),
+                ("outlier_zscore", dict(threshold=value), "threshold"),
+                ("smooth_gaussian_kernel", dict(bandwidth=value), "bandwidth"),
+            ):
+                token = its.CancelToken()
+                with self.subTest(name=name, bits=value.bit_length()):
+                    with self.assertRaises(its.ConfigurationError) as caught:
+                        its.Preprocessor(name, columns=["x"], online=False, token=token, **options)
+                    self.assertEqual((caught.exception.code, caught.exception.field), ("invalid_config", field))
+                    self.assertEqual(token.used_bytes, 0)
+        stream = its.Preprocessor(
+            "smooth_moving_average", columns=["x"], method="weighted", window_size=2, weights=(2**100, 2**100)
+        )
+        self.assertEqual(stream.transform({"x": [2, 4]})["values"]["x"][-1], 3)
+        # 整数配置不是浮点权重，不能套用 float64 可表示范围。
+        stream = its.Preprocessor("impute_forward_fill", columns=["x"], limit=2**53 + 1)
+        self.assertEqual(stream.transform({"x": [4, None]})["values"]["x"], [4, 4])
+
     def test_gaps_do_not_charge_expired_history_on_the_next_batch(self):
         stream = its.Preprocessor(
             "smooth_moving_average", columns=["x"], window_size=10000, method="simple",

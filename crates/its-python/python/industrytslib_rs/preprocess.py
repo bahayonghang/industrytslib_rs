@@ -1,7 +1,5 @@
 """对等长数值列应用 Rust 预处理步骤；None 与 float('nan') 是不同的输入。"""
 
-import json
-
 from . import _native
 
 
@@ -27,13 +25,9 @@ class Preprocessor:
     __slots__ = ("_processor",)
 
     def __init__(self, name, *, columns, online=True, token=None, **options):
-        # 只有配置经 JSON；观测值直接按 Python 标量交接，NaN 不会变成 null。
-        config = json.dumps(
-            {"name": name, "columns": columns, "online": online, "options": options},
-            ensure_ascii=False,
-            separators=(",", ":"),
+        self._processor = _native.Preprocessor(
+            {"name": name, "columns": columns, "online": online, "options": options}, token
         )
-        self._processor = _native.Preprocessor(config, token)
 
     def transform(self, data, *, times=None):
         """输入为列名到列表的字典；按时间插值须传严格递增、同单位的整数 times。

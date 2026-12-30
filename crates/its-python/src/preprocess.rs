@@ -176,8 +176,15 @@ impl Preprocessor {
 impl Preprocessor {
     #[new]
     #[pyo3(signature = (config, token=None))]
-    fn new(py: Python<'_>, config: &str, token: Option<&CancelToken>) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        config: &Bound<'_, PyDict>,
+        token: Option<&CancelToken>,
+    ) -> PyResult<Self> {
         let token = token.cloned().unwrap_or_default();
+        token.ctx.check().map_err(error)?;
+        let encoded = config::encode(config, &token.ctx)?;
+        let config = encoded.extract::<&str>()?;
         let _input = token.ctx.reserve(config.len()).map_err(error)?;
         let start = Instant::now();
         let config = config.to_owned();

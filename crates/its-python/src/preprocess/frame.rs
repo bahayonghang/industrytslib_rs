@@ -54,12 +54,7 @@ fn number(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
             "整数不能无损表示为 float64",
         ))
     };
-    let number = value.extract::<f64>().map_err(|_| inexact())?;
-    // Python 按整数的完整精度与浮点数比较；大于 2^53 的整数中也有可精确表示的值。
-    if number.abs() >= (1_u64 << 53) as f64 && !value.eq(number)? {
-        return Err(inexact());
-    }
-    Ok(Some(number))
+    crate::scalar::float64(value, inexact).map(Some)
 }
 
 fn missing(value: Option<f64>) -> bool {

@@ -9,6 +9,7 @@ mod errors;
 mod package;
 mod preprocess;
 mod ridge;
+mod scalar;
 
 use context::{CancelToken, compute};
 use errors::error;

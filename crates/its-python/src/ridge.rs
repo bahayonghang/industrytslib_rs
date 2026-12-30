@@ -9,7 +9,7 @@ use numpy::{PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PySequence, PyString, PyTuple};
 
-use crate::buffer::{Snapshot, names, require_copy, ridge_view, snapshot, view};
+use crate::buffer::{Snapshot, input, names, require_copy, ridge_view, snapshot, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f64>>;
@@ -22,9 +22,7 @@ fn batch<'a, 'py>(
     value: &'a Bound<'py, PyAny>,
     field: &str,
 ) -> PyResult<(&'a Array<'py>, [usize; 3])> {
-    let array = value
-        .cast::<PyArrayDyn<f64>>()
-        .map_err(|_| shape_error(field, "需要原生 float64 NumPy 数组"))?;
+    let array = input(value, field, ID)?;
     match *array.shape() {
         [n, t, c] if n != 0 && t != 0 && c != 0 => Ok((array, [n, t, c])),
         _ => Err(shape_error(field, "需要非空的 [样本, 时间, 通道] 数组")),
@@ -53,12 +51,24 @@ fn invalid_settings() -> PyErr {
     ))
 }
 
+fn parameter(value: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
+    crate::scalar::float64(value, || {
+        error(Error::new(
+            "invalid_config",
+            field,
+            ID,
+            "需要可转换为 float64 的实数，整数必须能精确表示",
+        ))
+    })
+}
+
 impl<'py> Settings<'py> {
     fn read(value: &Bound<'py, PyAny>) -> PyResult<Self> {
         type Item<'a> = Bound<'a, PyAny>;
         let (columns, target_columns, pred_len, alpha, fit_intercept, solver) = value
-            .extract::<(Item<'py>, Item<'py>, usize, f64, bool, Item<'py>)>()
+            .extract::<(Item<'py>, Item<'py>, usize, Item<'py>, bool, Item<'py>)>()
             .map_err(|_| invalid_settings())?;
+        let alpha = parameter(&alpha, "alpha")?;
         for axis in [&columns, &target_columns] {
             if !(axis.is_exact_instance_of::<PyList>() || axis.is_exact_instance_of::<PyTuple>()) {
                 return Err(invalid_settings());
@@ -135,7 +145,7 @@ fn transform_snapshot(
         .ok_or_else(|| shape_error("transform", "标准化快照字节数溢出"))?;
     let permit = token.ctx.reserve(bytes).map_err(error)?;
     let start = Instant::now();
-    let copy = |values: &Bound<'_, PyAny>| -> PyResult<Vec<f64>> {
+    let copy = |values: &Bound<'_, PyAny>, field| -> PyResult<Vec<f64>> {
         let mut result = Vec::with_capacity(width);
         // 仅按已计费的维度读取，不采用外部迭代器声明的容量或额外元素。
         for i in 0..width {
@@ -143,13 +153,13 @@ fn transform_snapshot(
                 token.ctx.check().map_err(error)?;
             }
             let item = values.get_item(i).map_err(|_| invalid())?;
-            result.push(item.extract::<f64>().map_err(|_| invalid())?);
+            result.push(parameter(&item, field)?);
         }
         Ok(result)
     };
     let transform = Standardize {
-        mean: copy(&mean)?,
-        scale: copy(&scale)?,
+        mean: copy(&mean, "mean")?,
+        scale: copy(&scale, "scale")?,
         fit_range,
     };
     token.record_copy("ridge_transform", bytes, start.elapsed());

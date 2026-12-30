@@ -214,6 +214,26 @@ class RidgeTests(unittest.TestCase):
                     self.assertEqual(caught.exception.field, axis.get(field, field))
                     self.assertEqual(token.used_bytes, 0)
 
+    def test_config_integer_precision_before_matrix_or_package(self):
+        x = np.ones((1, 1, 1))
+        spec = dict(columns=["a"], target_columns=["a"], pred_len=1)
+        params = dict(mean=[0], scale=[1], fit_range=(0, 1), standardized=True)
+        for value in (2**53 + 1, 2**100 + 1, np.int64(2**53 + 1), 2**1024):
+            for field in ("mean", "scale", "alpha"):
+                token = its.CancelToken()
+                args = params | {field: value if field == "alpha" else [value]}
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(its.ConfigurationError) as caught:
+                        its.Ridge.fit(x, x, **spec, **args, token=token)
+                    self.assertEqual(caught.exception.field, field)
+                    self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
+                    self.assertEqual(token.used_bytes, 0)
+        with tempfile.TemporaryDirectory() as path, self.assertRaises(its.ConfigurationError) as caught:
+            its.Ridge.load(path, seq_len=1, alpha=2**53 + 1, **spec)
+        self.assertEqual(caught.exception.field, "alpha")
+        model = its.Ridge.fit(x, x, **spec, **(params | {"mean": [2**100], "scale": [2**53 + 2]}))
+        np.testing.assert_array_equal(model.intercept, [1.0])
+
     def test_plan_preflight_rechecks_arrays_after_config_conversion(self):
         class Mean:
             def __init__(self, array):
