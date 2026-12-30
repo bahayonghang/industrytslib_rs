@@ -110,6 +110,15 @@ verify() {
 
     check_workspace workspace Cargo.toml "$artifacts" its-core its-models its-runtime its-cli \
         its-data its-dataset its-preprocess its-opt its-nn its-ml its-train
+    # 未启用 cpu 时 Python 发行成员只剩一个空的动态库，不得向工作区传播链接依赖。
+    "${cargo[@]}" tree --locked -p its-python --target "$target" --no-default-features \
+        -e normal,build --prefix depth > "$out/its-python.disabled.txt"
+    awk 'NR != 1 || $1 != "0its-python" { exit 1 } END { if (!NR) exit 1 }' "$out/its-python.disabled.txt"
+    if [[ -n "$suffix" ]]; then
+        check_linkage "$PWD/$artifacts/$target/release/_native.dll" python-disabled
+    else
+        check_linkage "$PWD/$artifacts/$target/release/lib_native.so" python-disabled
+    fi
     cli="$PWD/$artifacts/$target/release/industryts-rs$suffix"
     check_linkage "$cli" its-cli
     ITS_CLI=$cli
@@ -207,7 +216,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
     "$python" -B -S tools/reference/evidence.py
-    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services)
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
 
     # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
