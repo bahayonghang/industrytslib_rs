@@ -37,17 +37,22 @@ def main():
     binding_ns = call_ns - compute_ns - sum(item['ns'] for item in copies.values())
     record = dict(response=response, extension_sha256=checksum, copies=copies,
                   call_ns=call_ns, compute_ns=compute_ns, binding_ns=binding_ns)
+    data = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    output = sys.stdout.buffer
     if sys.platform == 'win32':
-        # venv 的启动器可能另起解释器；只计实际加载扩展的进程。
+        # venv 的启动器可能另起解释器。完整写出响应再由实际解释器补交一个小型峰值回执。
+        output.write(memoryview(data)[:-1])
+        output.flush()
         import ctypes
         from types import SimpleNamespace
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from measure import _windows_peak
 
-        record['process_peak_bytes'] = _windows_peak(
-            SimpleNamespace(_handle=ctypes.windll.kernel32.GetCurrentProcess()))
-    sys.stdout.buffer.write(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode())
+        peak = _windows_peak(SimpleNamespace(_handle=ctypes.windll.kernel32.GetCurrentProcess()))
+        output.write(b',"process_peak_bytes":%d}' % peak)
+    else:
+        output.write(data)
 
 
 if __name__ == '__main__':
