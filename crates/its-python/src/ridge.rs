@@ -18,14 +18,17 @@ fn shape_error(field: &str, reason: &str) -> PyErr {
     error(Error::new("invalid_shape", field, ID, reason))
 }
 
-fn batch<'a, 'py>(value: &'a Bound<'py, PyAny>, field: &str) -> PyResult<&'a Array<'py>> {
+fn batch<'a, 'py>(
+    value: &'a Bound<'py, PyAny>,
+    field: &str,
+) -> PyResult<(&'a Array<'py>, [usize; 3])> {
     let array = value
         .cast::<PyArrayDyn<f64>>()
         .map_err(|_| shape_error(field, "需要原生 float64 NumPy 数组"))?;
-    if array.shape().len() != 3 || array.shape().contains(&0) {
-        return Err(shape_error(field, "需要非空的 [样本, 时间, 通道] 数组"));
+    match *array.shape() {
+        [n, t, c] if n != 0 && t != 0 && c != 0 => Ok((array, [n, t, c])),
+        _ => Err(shape_error(field, "需要非空的 [样本, 时间, 通道] 数组")),
     }
-    Ok(array)
 }
 
 struct Settings<'py> {
@@ -224,9 +227,8 @@ impl PyRidge {
                 return Err(mismatch());
             }
         }
-        let array = batch(value, field)?;
-        let steps = array.shape()[1];
-        if array.shape()[2] != expected.len()
+        let (array, [_, steps, channels]) = batch(value, field)?;
+        if channels != expected.len()
             || (labels && steps < spec.pred_len)
             || (!labels && steps != spec.seq_len)
         {
@@ -287,24 +289,41 @@ impl PyRidge {
         let token = token.cloned().unwrap_or_default();
         token.ctx.check().map_err(error)?;
         require_copy(copy)?;
-        let x = batch(windows, "windows")?;
-        let y = batch(targets, "targets")?;
+        let (_, x_shape) = batch(windows, "windows")?;
+        let (_, y_shape) = batch(targets, "targets")?;
         let settings = Settings::read(settings)?;
-        if x.shape()[2] != settings.columns.len()? {
+        if x_shape[2] != settings.columns.len()? {
             return Err(shape_error("windows", "输入通道与列名数量不同"));
         }
-        if y.shape()[0] != x.shape()[0]
-            || y.shape()[1] < settings.pred_len
-            || y.shape()[2] != settings.target_columns.len()?
+        if y_shape[0] != x_shape[0]
+            || y_shape[1] < settings.pred_len
+            || y_shape[2] != settings.target_columns.len()?
         {
             return Err(shape_error("targets", "标签批次、预测步或目标列数不匹配"));
         }
-        let transform = transform_snapshot(transform, x.shape()[2], &token)?;
-        let config = settings.snapshot(x.shape()[1], &token)?;
+        let transform = transform_snapshot(transform, x_shape[2], &token)?;
+        let config = settings.snapshot(x_shape[1], &token)?;
+        let py = windows.py();
+        let ctx = &token.ctx;
+        let plan = py
+            .detach(move || {
+                RidgePlan::from_snapshot(config.columns, config.structure, transform, ctx)
+            })
+            .map_err(error)?;
+        py.check_signals()?;
+
+        // 数值提取可能重入 Python，预检期间也已交出解释器。重新核实类型和三轴再取快照。
+        let (x, current_x) = batch(windows, "windows")?;
+        let (y, current_y) = batch(targets, "targets")?;
+        if current_x != x_shape || current_x[2] != plan.columns().len() {
+            return Err(shape_error("windows", "配置预检后输入形状与计划不匹配"));
+        }
+        if current_y != y_shape || current_y[2] != plan.structure().target_columns.len() {
+            return Err(shape_error("targets", "配置预检后标签形状与计划不匹配"));
+        }
         let mut design = snapshot(x, copy, &token)?;
         let mut target = snapshot(y, copy, &token)?;
-        let model = compute(windows.py(), &token, |ctx| {
-            let plan = RidgePlan::from_snapshot(config.columns, config.structure, transform, ctx)?;
+        let model = compute(py, &token, |ctx| {
             // 已标准化且无历史前缀时，fit 会校验矩阵的有限性，无需再扫描一次。
             if !standardized {
                 plan.design_in_place(&mut design.values, Space::Raw, ctx)?;

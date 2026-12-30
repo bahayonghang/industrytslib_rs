@@ -171,6 +171,80 @@ class RidgeTests(unittest.TestCase):
                 self.assertEqual(exc.exception.code, code)
                 self.assertEqual(token.used_bytes, 0)
 
+    def test_plan_preflight_precedes_matrix_quota_and_package_access(self):
+        x = np.ones((1024, 1, 2))
+        spec = dict(columns=["a", "b"], target_columns=["b", "a"], pred_len=1)
+        transform = dict(mean=[0.0, 0.0], scale=[1.0, 1.0], fit_range=(0, 1024))
+        invalid = (
+            ("alpha", -1.0),
+            ("columns", ["a", "a"]),
+            ("target_columns", ["b", " "]),
+            ("target_columns", ["a", "absent"]),
+        )
+        for field, value in (
+            *invalid,
+            ("scale", [1.0, 0.0]),
+            ("mean", [float("inf"), 0.0]),
+            ("fit_range", (2, 2)),
+        ):
+            # 小预算仅够配置；放宽后也不能为已知无效的配置复制矩阵。
+            for limit in (1024, 4 * x.nbytes):
+                token = its.CancelToken(memory_bytes=limit)
+                args = spec | transform | {field: value}
+                with self.subTest(field=field, value=value, limit=limit):
+                    with self.assertRaises(its.IndustryTSError) as caught:
+                        its.Ridge.fit(x, x, **args, token=token)
+                    self.assertEqual(caught.exception.code, "invalid_ridge")
+                    self.assertEqual(caught.exception.field, field)
+                    self.assertEqual(
+                        set(token.copies), {"config_names", "ridge_transform"}
+                    )
+                    self.assertEqual(token.used_bytes, 0)
+
+        with tempfile.TemporaryDirectory() as root:
+            missing = Path(root) / "missing"
+            for field, value in (*invalid, ("seq_len", 0), ("pred_len", 0)):
+                token = its.CancelToken()
+                args = spec | {"seq_len": 1, field: value}
+                with self.subTest(load=field, value=value):
+                    with self.assertRaises(its.ModelError) as caught:
+                        its.Ridge.load(missing, **args, token=token)
+                    self.assertEqual(caught.exception.code, "invalid_ridge")
+                    axis = {"seq_len": "columns", "pred_len": "target_columns"}
+                    self.assertEqual(caught.exception.field, axis.get(field, field))
+                    self.assertEqual(token.used_bytes, 0)
+
+    def test_plan_preflight_rechecks_arrays_after_config_conversion(self):
+        class Mean:
+            def __init__(self, array):
+                self.array = array
+
+            def __float__(self):
+                # Python 数值转换允许重入；同样多的元素不代表通道仍然相同。
+                self.array.resize((2, 1, 2))
+                return 0.0
+
+        for field in ("windows", "targets"):
+            x = np.ones((2, 2, 1))
+            y = np.ones((2, 2, 1))
+            token = its.CancelToken()
+            with self.subTest(field=field):
+                with self.assertRaises(its.ShapeError) as caught:
+                    its.Ridge.fit(
+                        x,
+                        y,
+                        columns=["x"],
+                        target_columns=["x"],
+                        pred_len=1,
+                        mean=[Mean(x if field == "windows" else y)],
+                        scale=[1.0],
+                        fit_range=(0, 2),
+                        token=token,
+                    )
+                self.assertEqual(caught.exception.field, field)
+                self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
+                self.assertEqual(token.used_bytes, 0)
+
     def test_config_quota_follows_owned_names_and_transform(self):
         # 预算容纳各一份输入列名和目标列名，但不能再为它们重复收费。
         name = "温" * 16384

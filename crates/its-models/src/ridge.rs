@@ -172,6 +172,52 @@ impl Standardize {
     }
 }
 
+impl Structure {
+    // 训练和读包都先按调用方声明的列序建立索引。包内列序和结构必须完全相同才能接管它。
+    fn target_index(
+        &self,
+        columns: &[String],
+        ctx: &RunContext,
+    ) -> Result<(Vec<usize>, MemoryPermit), Error> {
+        let sorted = |field: &str, names: &[String], steps: usize| -> Result<Vec<usize>, Error> {
+            ctx.check()?;
+            let mut order: Vec<_> = (0..names.len()).collect();
+            order.sort_unstable_by_key(|&i| &names[i]);
+            if names.is_empty()
+                || names.iter().any(|n| n.trim().is_empty())
+                || order.windows(2).any(|w| names[w[0]] == names[w[1]])
+            {
+                return Err(invalid(field, "列名不能为空或重复"));
+            }
+            if steps == 0
+                || steps
+                    .checked_mul(names.len())
+                    .is_none_or(|n| std::alloc::Layout::array::<f64>(n).is_err())
+            {
+                return Err(invalid(field, "窗口维度为空或溢出"));
+            }
+            Ok(order)
+        };
+        let _scratch = ctx.reserve(columns.len() * size_of::<usize>())?;
+        let order = sorted("columns", columns, self.seq_len)?;
+        let permit = ctx.reserve(self.target_columns.len() * size_of::<usize>())?;
+        let mut targets = sorted("target_columns", &self.target_columns, self.pred_len)?;
+        if !self.alpha.is_finite() || self.alpha < 0. {
+            return Err(invalid("alpha", "正则系数必须是非负有限数"));
+        }
+        // 去重完成后复用目标轴的排序空间，按原声明顺序记录对应的输入列号。
+        for (index, name) in targets.iter_mut().zip(&self.target_columns) {
+            ctx.check()?;
+            let position = order
+                .binary_search_by(|&i| columns[i].cmp(name))
+                .map_err(|_| invalid("target_columns", "目标列缺少对应的训练区变换"))?;
+            *index = order[position];
+        }
+        ctx.check()?;
+        Ok((targets, permit))
+    }
+}
+
 #[derive(Debug)]
 pub struct RidgePlan {
     columns: Vec<String>,
@@ -197,10 +243,18 @@ impl RidgePlan {
         transform: FittedStandardize,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        Self::build(columns, structure, transform, ctx, |names, workspace| {
-            let mut total = ctx.reserve(names.checked_add(workspace).ok_or_else(overflow)?)?;
-            Ok((total.split_off(names)?, total))
-        })
+        let index = structure.target_index(&columns, ctx)?;
+        Self::build(
+            columns,
+            structure,
+            transform,
+            index,
+            ctx,
+            |names, targets| {
+                let mut total = ctx.reserve(names.checked_add(targets).ok_or_else(overflow)?)?;
+                Ok((total.split_off(names)?, total))
+            },
+        )
     }
 
     /// 接管输入列、目标列和标准化快照的许可，按实际容量补足索引与排序工作区。
@@ -211,18 +265,27 @@ impl RidgePlan {
         ctx: &RunContext,
     ) -> Result<Self, Error> {
         let transform = transform.fitted(ctx, |n| ctx.resize(transform_permit, n))?;
-        Self::build(columns, structure, transform, ctx, |names, workspace| {
-            Ok((
-                ctx.resize(column_permit, names)?,
-                ctx.resize(target_permit, workspace)?,
-            ))
-        })
+        let index = structure.target_index(&columns, ctx)?;
+        Self::build(
+            columns,
+            structure,
+            transform,
+            index,
+            ctx,
+            |names, targets| {
+                Ok((
+                    ctx.resize(column_permit, names)?,
+                    ctx.resize(target_permit, targets)?,
+                ))
+            },
+        )
     }
 
     fn build(
         columns: Vec<String>,
         structure: Structure,
         transform: FittedStandardize,
+        (targets, index_permit): (Vec<usize>, MemoryPermit),
         ctx: &RunContext,
         reserve: impl FnOnce(usize, usize) -> Result<(MemoryPermit, MemoryPermit), Error>,
     ) -> Result<Self, Error> {
@@ -239,54 +302,10 @@ impl RidgePlan {
         };
         let column_bytes = allocated(&columns)?;
         let target_bytes = allocated(&structure.target_columns)?;
-        let bytes = structure
-            .target_columns
-            .len()
-            .checked_mul(size_of::<usize>())
-            .and_then(|n| n.checked_add(target_bytes))
-            .ok_or_else(overflow)?;
-        let scratch = columns.len().max(structure.target_columns.len()) * size_of::<&String>();
-        let workspace = bytes.checked_add(scratch).ok_or_else(overflow)?;
-        let (column_permit, mut permit) = reserve(column_bytes, workspace)?;
-        for (field, names, steps) in [
-            ("columns", &columns, structure.seq_len),
-            (
-                "target_columns",
-                &structure.target_columns,
-                structure.pred_len,
-            ),
-        ] {
-            ctx.check()?;
-            let mut sorted: Vec<_> = names.iter().collect();
-            sorted.sort_unstable();
-            if names.is_empty()
-                || names.iter().any(|n| n.trim().is_empty())
-                || sorted.windows(2).any(|w| w[0] == w[1])
-            {
-                return Err(invalid(field, "列名不能为空或重复"));
-            }
-            if steps == 0
-                || steps
-                    .checked_mul(names.len())
-                    .is_none_or(|n| std::alloc::Layout::array::<f64>(n).is_err())
-            {
-                return Err(invalid(field, "窗口维度为空或溢出"));
-            }
-        }
-        if !structure.alpha.is_finite() || structure.alpha < 0. {
-            return Err(invalid("alpha", "正则系数必须是非负有限数"));
-        }
+        let (column_permit, mut permit) = reserve(column_bytes, target_bytes)?;
+        permit.merge(index_permit)?;
         if transform.mean.len() != columns.len() {
             return Err(invalid("mean", "每个输入列需要一个有限均值"));
-        }
-        let mut targets = Vec::with_capacity(structure.target_columns.len());
-        for name in &structure.target_columns {
-            ctx.check()?;
-            let index = columns
-                .iter()
-                .position(|column| column == name)
-                .ok_or_else(|| invalid("target_columns", "目标列缺少对应的训练区变换"))?;
-            targets.push(index);
         }
         ctx.check()?;
         Ok(Self {
@@ -295,7 +314,7 @@ impl RidgePlan {
             transform,
             targets,
             _columns: column_permit,
-            _permit: permit.split_off(bytes)?,
+            _permit: permit,
         })
     }
 
