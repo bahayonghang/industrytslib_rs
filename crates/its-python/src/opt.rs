@@ -9,7 +9,7 @@ mod spec;
 use crate::{CancelToken, buffer::require_copy, context::worker, error};
 use batch::{CandidateBatch, Pending};
 use its_core::Error;
-use its_opt::{AskTell, Nsga2};
+use its_opt::{AskTell, Nsga2, Stop};
 use pyo3::{exceptions::PyKeyboardInterrupt, prelude::*, types::PyTuple};
 use result::{SolveResult, Stats};
 
@@ -17,6 +17,15 @@ type Session = AskTell<Nsga2>;
 
 fn invalid(code: &'static str, field: &str, reason: &str) -> PyErr {
     error(Error::new(code, field, "its-opt", reason))
+}
+
+// 令牌可以在超时后再次取消，不能用后来的标志改写 SDK 已记录的停止原因。
+fn stopped(reason: Option<Stop>) -> Error {
+    match reason {
+        Some(Stop::Timeout) => Error::new("deadline_exceeded", "deadline", "context", "任务已超时"),
+        Some(Stop::Cancelled) => Error::new("cancelled", "run", "context", "任务已取消"),
+        _ => Error::new("closed", "session", "its-opt", "会话已关闭"),
+    }
 }
 
 #[pyclass(name = "_OptSession", module = "industrytslib_rs._native")]
@@ -27,19 +36,15 @@ struct OptSession {
     dictionaries: Option<Py<PyTuple>>,
     pending: Option<Pending>,
     late: Option<late::Ticket>,
+    closed_stop: Option<Stop>,
     closed_stats: its_opt::Stats,
 }
 
 impl OptSession {
     fn current(&self) -> PyResult<&Session> {
-        self.inner.as_ref().ok_or_else(|| {
-            self.token
-                .ctx
-                .check()
-                .err()
-                .map(error)
-                .unwrap_or_else(|| invalid("closed", "session", "会话已关闭"))
-        })
+        self.inner
+            .as_ref()
+            .ok_or_else(|| error(stopped(self.closed_stop)))
     }
 
     fn submit(&mut self, py: Python<'_>, scores: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -53,7 +58,8 @@ impl OptSession {
             if self.closed_stats.actual_rows != before {
                 self.late = None;
             }
-            return result;
+            result?;
+            return Err(error(stopped(self.closed_stop)));
         };
         let pending = self
             .pending
@@ -66,11 +72,11 @@ impl OptSession {
         // 完整快照必须交给 SDK 校验并核账。即使已经收到中断，也要先通知会话
         // 禁止更新种群，等计量完成后再向调用者重抛原信号。
         let signal = py.check_signals().inspect_err(|_| self.token.ctx.cancel());
-        let result = worker(py, &self.token, |ctx| {
+        let result = worker(py, &self.token, |_| {
             if let Err(e) = session.tell(replies) {
                 // 前一次非法回传可能已使 SDK 关闭批次。只有首次合法迟到核账才优先报告停止原因。
                 if e.code == "closed" && session.report().stats.actual_rows != before {
-                    ctx.check()?;
+                    return Err(stopped(session.report().stop));
                 }
                 return Err(e);
             }
@@ -89,7 +95,7 @@ impl OptSession {
         self.pending
             .as_ref()
             .map(|batch| batch.ids[0])
-            .or_else(|| self.late.as_ref().map(|ticket| ticket.id))
+            .or_else(|| self.late.as_ref().and_then(late::Ticket::id))
     }
 
     fn diagnostic(
@@ -162,6 +168,7 @@ impl OptSession {
             dictionaries: Some(dictionaries),
             pending: None,
             late: None,
+            closed_stop: None,
             closed_stats: its_opt::Stats::default(),
         })
     }
@@ -175,7 +182,10 @@ impl OptSession {
     }
 
     fn ask<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, CandidateBatch>>> {
-        self.current()?;
+        let reason = self.current()?.report().stop;
+        if matches!(reason, Some(Stop::Cancelled | Stop::Timeout)) {
+            return Err(self.diagnostic(py, error(stopped(reason)), self.pending_id())?);
+        }
         if let Err(stop) = self.token.ctx.check() {
             return Err(self.diagnostic(py, error(stop), self.pending_id())?);
         }
@@ -202,6 +212,9 @@ impl OptSession {
 
     fn tell(&mut self, py: Python<'_>, scores: &Bound<'_, PyAny>) -> PyResult<()> {
         let event = self.pending_id();
+        if event.is_none() {
+            self.late = None;
+        }
         match self.submit(py, scores) {
             Err(e) => Err(self.diagnostic(py, e, event)?),
             Ok(()) => Ok(()),
@@ -209,7 +222,11 @@ impl OptSession {
     }
 
     fn result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, SolveResult>> {
-        match result::publish(py, &self.token, self.current()?.report()) {
+        let report = self.current()?.report();
+        if matches!(report.stop, Some(Stop::Cancelled | Stop::Timeout)) {
+            return Err(self.diagnostic(py, error(stopped(report.stop)), self.pending_id())?);
+        }
+        match result::publish(py, &self.token, report) {
             Err(e) => Err(self.diagnostic(py, e, self.pending_id())?),
             Ok(result) => Ok(result),
         }
@@ -225,6 +242,7 @@ impl OptSession {
                 // 触发 SDK 的停止检查，结清在途计时，不把未回传行记为已完成。
                 let _ = session.ask();
             }
+            self.closed_stop = session.report().stop;
             self.closed_stats = session.report().stats;
             if let (Some(pending), Some(stopped)) = (self.pending.take(), session.late_since()) {
                 let candidate = &session.report().events.last().unwrap().candidate;

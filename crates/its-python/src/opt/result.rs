@@ -6,7 +6,6 @@ use its_core::MemoryPermit;
 use its_opt::{Gene, Report, Stop};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
-use std::sync::Arc;
 
 #[pyclass(frozen, get_all, module = "industrytslib_rs.opt")]
 pub(super) struct Stats {
@@ -134,7 +133,7 @@ pub(super) fn publish<'py>(
                 EventId {
                     raw: row.candidate.id,
                     _slot: None,
-                    _permit: Arc::new(permit.split_off(size_of::<EventId>()).map_err(error)?),
+                    _permit: permit.split_off(size_of::<EventId>()).map_err(error)?,
                 },
             )?;
             entries.push(Bound::new(

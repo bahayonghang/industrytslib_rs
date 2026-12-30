@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 pub(super) struct EventId {
     pub(super) raw: its_opt::EventId,
     pub(super) _slot: Option<Arc<Slot>>,
-    pub(super) _permit: Arc<MemoryPermit>,
+    pub(super) _permit: MemoryPermit,
 }
 
 impl PartialEq for EventId {
@@ -96,7 +96,7 @@ struct Prepared {
     columns: Vec<(Data, MemoryPermit)>,
     dense: bool,
     dims: usize,
-    id_permit: Arc<MemoryPermit>,
+    id_permit: MemoryPermit,
     slot: Arc<Slot>,
     _temporary: MemoryPermit,
 }
@@ -176,7 +176,7 @@ fn prepare(
         }
     }
     drop(copy);
-    let slot = Arc::new(Slot::new(None));
+    let slot = Arc::new(Slot::new(permit.split_off(size_of::<Slot>())?));
     let pending = Pending {
         ids: rows.iter().map(|c| c.id).collect(),
         slot: Arc::downgrade(&slot),
@@ -186,7 +186,7 @@ fn prepare(
         columns,
         dense,
         dims,
-        id_permit: Arc::new(permit.split_off(count * size_of::<EventId>() + size_of::<Slot>())?),
+        id_permit: permit.split_off(count * size_of::<EventId>())?,
         slot,
         _temporary: permit,
     };
@@ -202,7 +202,7 @@ pub(super) fn ask<'py>(
     pending: &mut Option<Pending>,
 ) -> PyResult<Option<Bound<'py, CandidateBatch>>> {
     let prepared = crate::compute(py, token, |ctx| prepare(session, count, token, ctx))?;
-    let Some((data, issued)) = prepared else {
+    let Some((mut data, issued)) = prepared else {
         return Ok(None);
     };
     let issued = pending.insert(issued);
@@ -211,7 +211,11 @@ pub(super) fn ask<'py>(
         issued.ids.iter().map(|&raw| EventId {
             raw,
             _slot: Some(data.slot.clone()),
-            _permit: data.id_permit.clone(),
+            // ID 是独立 Python 对象。仅核账槽共享，释放一个 ID 就归还它自己的份额。
+            _permit: data
+                .id_permit
+                .split_off(size_of::<EventId>())
+                .expect("已按发出行数预留事件"),
         }),
     )?;
     let x = if data.dense {

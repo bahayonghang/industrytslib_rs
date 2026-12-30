@@ -7,9 +7,21 @@ use pyo3::prelude::*;
 use std::sync::{Mutex, Weak};
 use std::time::Instant;
 
-pub(super) type Slot = Mutex<Option<Receipt>>;
+pub(super) struct Slot {
+    receipt: Mutex<Option<Receipt>>,
+    _permit: its_core::MemoryPermit,
+}
 
-pub(super) struct Receipt {
+impl Slot {
+    pub fn new(permit: its_core::MemoryPermit) -> Self {
+        Self {
+            receipt: Mutex::new(None),
+            _permit: permit,
+        }
+    }
+}
+
+struct Receipt {
     pending: Pending,
     // 一个候选共享冻结的列、约束和本批 F/G/H 许可，不必保留报告或重新申请取消后的额度。
     template: Candidate,
@@ -17,7 +29,6 @@ pub(super) struct Receipt {
 }
 
 pub(super) struct Ticket {
-    pub id: EventId,
     slot: Weak<Slot>,
 }
 
@@ -25,15 +36,23 @@ impl Ticket {
     pub fn issue(pending: Pending, template: &Candidate, stopped: Instant) -> Option<Self> {
         let slot = pending.slot.upgrade()?;
         let ticket = Self {
-            id: pending.ids[0],
             slot: pending.slot.clone(),
         };
-        *slot.lock().unwrap() = Some(Receipt {
+        *slot.receipt.lock().unwrap() = Some(Receipt {
             pending,
             template: template.clone(),
             stopped,
         });
         Some(ticket)
+    }
+
+    pub fn id(&self) -> Option<EventId> {
+        let slot = self.slot.upgrade()?;
+        slot.receipt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.pending.ids[0])
     }
 
     pub fn submit(
@@ -46,11 +65,11 @@ impl Ticket {
         let closed = || invalid("closed", "batch", "没有可提交的批次");
         let slot = self.slot.upgrade().ok_or_else(closed)?;
         // 只在移动核账单时加锁。快照、等待和信号处理期间不能持锁。
-        let receipt = slot.lock().unwrap().take().ok_or_else(closed)?;
+        let receipt = slot.receipt.lock().unwrap().take().ok_or_else(closed)?;
         let before = stats.actual_rows;
         let result = receipt.submit(py, value, token, stats);
         if stats.actual_rows == before {
-            *slot.lock().unwrap() = Some(receipt);
+            *slot.receipt.lock().unwrap() = Some(receipt);
         }
         result
     }
@@ -60,7 +79,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         // 会话先于调用方的 ID 释放时，也不再有可核账的入口。
         if let Some(slot) = self.slot.upgrade() {
-            slot.lock().unwrap().take();
+            slot.receipt.lock().unwrap().take();
         }
     }
 }
@@ -75,7 +94,7 @@ impl Receipt {
     ) -> PyResult<()> {
         let mut replies = reply::snapshot(value, &self.template, &self.pending, token)?;
         let signal = py.check_signals();
-        let result = worker(py, token, |ctx| {
+        let result = worker(py, token, |_| {
             // Python 接收整批。按发出顺序逐个核对完整身份，不按响应位置记账。
             replies.sort_unstable_by_key(|r| r.id.row);
             if replies.windows(2).any(|pair| pair[0].id == pair[1].id) {
@@ -103,7 +122,7 @@ impl Receipt {
             stats.actual_rows += replies.len();
             stats.calls += 1;
             stats.evaluation_time += self.stopped.elapsed();
-            ctx.check()
+            Ok(())
         });
         signal?;
         result

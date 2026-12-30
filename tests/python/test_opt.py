@@ -356,10 +356,55 @@ class BatchOptimization(unittest.TestCase):
         with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
             reply = scores(session.ask())
             threading.Event().wait(.51)
+        session.cancel()
         with self.assertRaises(its.TimeoutError) as late:
             session.tell(reply)
         self.assertEqual((late.exception.code, late.exception.batch_id), ('deadline_exceeded', 0))
         self.assertEqual((session.stats.calls, session.stats.actual_rows, session.stats.committed), (1, 4, 0))
+
+    def test_cancel_cannot_replace_a_timeout_observed_on_an_invalid_reply(self):
+        token = its.CancelToken(timeout_ms=500)
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+            reply = scores(session.ask())
+            threading.Event().wait(.51)
+            with self.assertRaises(its.TimeoutError):
+                session.tell(reply._replace(ids=reply.ids[:1] * 4))
+            session.cancel()
+            with self.assertRaises(its.TimeoutError) as late:
+                session.tell(reply)
+            self.assertEqual((late.exception.batch_id, late.exception.stats.actual_rows), (0, 4))
+            self.assertEqual((session.stats.calls, session.stats.committed), (1, 0))
+
+    def test_expired_late_batch_does_not_label_an_earlier_reply(self):
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
+            old = scores(session.ask())
+            session.tell(old)
+            ids = session.ask().ids
+        del ids
+        with self.assertRaises(its.OptimizationError) as caught:
+            session.tell(old)
+        e = caught.exception
+        self.assertEqual((e.code, e.batch_id, e.stage), ('closed', None, None))
+        self.assertEqual((e.stats.calls, e.stats.actual_rows, e.stats.committed), (1, 4, 4))
+
+    def test_one_retained_event_only_holds_one_identity_and_the_shared_slot(self):
+        def retained(population):
+            token = its.CancelToken()
+            with opt.NSGA2(population).start(problem_spec(), budget=population, seed=1, token=token) as session:
+                reply = scores(session.ask())
+                session.tell(reply)
+                self.assertIsNone(session.ask())
+            whole = token.used_bytes
+            event = reply.ids[0]
+            del reply
+            one = token.used_bytes
+            self.assertGreater(one, 0)
+            self.assertLess(one, whole)
+            del event
+            self.assertEqual(token.used_bytes, 0)
+            return one
+
+        self.assertEqual(retained(4), retained(128))
 
     def test_retained_slice_consumes_next_request_quota_until_released(self):
         spec = problem_spec()
