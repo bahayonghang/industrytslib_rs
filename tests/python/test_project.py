@@ -14,10 +14,14 @@ import industrytslib_rs as its
 
 
 _RIDGE = 'MLTrainer:regressor:Ridge'
-_SEARCH = '''[search]
-feature = "value"
-target = "value"
-window = [[1.0, 2.0]]
+_RESPONSE = '''[response]
+design = [[1.0, 0.0], [0.0, 1.0]]
+labels = [1.0, 2.0]
+'''
+_SEARCH = _RESPONSE + '''[search]
+feature = "action"
+target = "history"
+window = [[2.0, 1.0]]
 step = 0
 lower = -1.0
 upper = 2.0
@@ -78,34 +82,53 @@ input="windows.json"
         self.assertEqual(manifest['project_sha256'], hashlib.sha256(self.file.read_bytes()).hexdigest())
         self.assertAlmostEqual(response['outputs']['holdout_first_channel'][0][0], 20. / 11.)
         report = response['search']
+        self.assertNotEqual(report['package_sha256'], manifest['package_sha256'])
         self.assertEqual((report['issued'], report['committed'], report['prediction_rows'],
                           report['prediction_calls'], report['calls']), (24, 24, 24, 3, 3))
         self.assertEqual(len(report['snapshots']), 3)
         self.assertEqual(len(report['events']), 24)
         for event in report['events']:
             x, y = event['x'], event['y']
-            # 第二列固定为 2，只有第一列参与候选变化。
-            self.assertAlmostEqual(y, (2. * x + 8.) / 11.)
+            # 标定设计为单位阵。历史 2 的系数为 1/2，动作的系数为 1。
+            self.assertEqual(y, 1. + x)
             self.assertEqual(event['f'], [y, (x - 1.) * (x - 1.)])
             self.assertEqual((event['g'], event['h']), ([y - 2.], [y - 1.]))
             self.assertEqual(event['feasible'], y <= 2. and abs(y - 1.) <= .5)
 
-    def reject(self, code, limit=8 << 20):
+    def reject(self, code, limit=8 << 20, *, stage='configuration', run_id='回放', field=None):
         token = its.CancelToken(memory_bytes=limit)
         with self.assertRaises(its.IndustryTSError) as error:
             its.run(str(self.file), token=token)
         self.assertEqual(token.used_bytes, 0)
         self.assertEqual(error.exception.code, code)
+        self.assertEqual((error.exception.run_id, error.exception.stage), (run_id, stage))
+        if field is not None:
+            self.assertEqual(error.exception.field, field)
         for result in self.native(limit, 2):
-            self.assertEqual(result, {k: getattr(error.exception, k) for k in ('code', 'field', 'origin', 'reason')})
+            self.assertEqual(result, {k: v for k in ('code', 'field', 'origin', 'reason', 'stage', 'run_id')
+                                      if (v := getattr(error.exception, k)) is not None})
 
     def test_quota_unsupported_history_and_incomplete_budget_have_identical_errors(self):
-        self.reject('resource_exhausted', 1)
+        self.reject('resource_exhausted', 1, stage='project', run_id=None)
         self.file.write_bytes((self.project + _SEARCH.replace('budget = 24', 'budget = 23')).encode())
         self.reject('budget')
         self.file.write_bytes((self.project.replace(_RIDGE, 'time_series:forecasting:DLinear') + _SEARCH).encode())
         self.reject('unsupported_capability')
         self.data.unlink()
+        for old, new, code in [('budget = 24', 'budget = 23', 'budget'),
+                               ('tolerance = 0.5', 'tolerance = -0.5', 'invalid_search'),
+                               ('population = 8', 'population = 1', 'invalid_search'),
+                               ('feature = "action"', 'feature = "history"', 'invalid_search'),
+                               ('step = 0', 'step = 1', 'invalid_search'),
+                               ('[[2.0, 1.0]]', '[[2.0]]', 'invalid_search'),
+                               ('[1.0, 2.0]', '[1.0]', 'invalid_search'),
+                               (_RESPONSE, '', 'unsupported_capability')]:
+            with self.subTest(option=old):
+                self.file.write_bytes((self.project + _SEARCH.replace(old, new)).encode())
+                self.reject(code)
+        for run in ('一号', '二号'):
+            self.file.write_bytes(self.project.replace('回放', run).encode())
+            self.reject('read_input', stage='input', run_id=run, field='input')
         for task in ('vendor.test:solver:custom', 'direct:preprocess:unregistered'):
             self.file.write_bytes(self.project.replace(_RIDGE, task).encode())
             self.reject('unknown_algorithm')
@@ -125,12 +148,32 @@ input="windows.json"
             self.assertEqual(other, response)
         with (package / 'weights.json').open('ab') as stream:
             stream.write(b' ')
-        self.reject('invalid_package')
+        self.reject('invalid_package', stage='load')
 
     def test_constant_response_is_not_a_candidate_capability(self):
-        self.input['targets'] = [[[0., 0.]]] * 3
-        self.data.write_bytes(json.dumps(self.input).encode())
-        self.reject('candidate_insensitive')
+        # 历史预测仍有变化，而标定标签只与历史有关，动作系数为零。
+        self.file.write_bytes((self.project + _SEARCH.replace('labels = [1.0, 2.0]', 'labels = [1.0, 0.0]')).encode())
+        self.reject('candidate_insensitive', stage='search')
+
+    def test_integer_literals_cannot_round_across_project_boundaries(self):
+        self.data.write_bytes(json.dumps(dict(self.input, mean=2**53 + 1)).encode())
+        self.reject('invalid_data', stage='train', field='mean')
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        items = json.loads((base / 'synthetic.json').read_bytes())['items']
+        dlinear = 'time_series:forecasting:DLinear'
+        data = items[dlinear]['shared_7']['inputs']
+        data['optimizer']['lr'] = 2**24 + 1
+        self.file.write_bytes(self.project.replace(_RIDGE, dlinear).encode())
+        self.data.write_bytes(json.dumps(data).encode())
+        self.reject('invalid_data', stage='train', field='optimizer.lr')
+        fill = 'direct:preprocess:impute_forward_fill'
+        data = items[fill]['limited']['inputs']
+        column = data['parameters']['columns'][0]
+        index = data['missing'][column].index(False)
+        data['values'][column][index] = 2**64 + 1
+        self.file.write_bytes(self.project.replace(_RIDGE, fill).replace('"train"', '"transform"').encode())
+        self.data.write_bytes(json.dumps(data).encode())
+        self.reject('invalid_preprocess', stage='transform', field='value')
 
     def test_interrupted_result_is_not_published_and_permits_are_released(self):
         token = its.CancelToken()

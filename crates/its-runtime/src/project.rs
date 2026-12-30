@@ -46,6 +46,7 @@ struct Project {
     input: PathBuf,
     package: Option<PathBuf>,
     search: Option<Object<Search>>,
+    response: Option<Object<search::Calibration>>,
 }
 
 fn invalid(code: &'static str, field: &str, reason: &str) -> Error {
@@ -53,7 +54,7 @@ fn invalid(code: &'static str, field: &str, reason: &str) -> Error {
 }
 
 impl Project {
-    fn check(&self) -> Result<(), Error> {
+    fn check(&self, ctx: &RunContext) -> Result<(), Error> {
         if self.schema_version != 1 {
             return Err(invalid(
                 "unsupported_version",
@@ -84,12 +85,20 @@ impl Project {
                 "算法不支持此任务",
             ));
         }
-        if self.search.is_some() && self.id != RIDGE {
-            return Err(invalid(
-                "unsupported_capability",
-                "search",
-                "只有已训练的回归特征可以评价候选",
-            ));
+        match (&self.search, &self.response) {
+            (None, None) => {}
+            (Some(search), Some(response))
+                if self.id == RIDGE && self.operation == Operation::Train =>
+            {
+                response.0.check(&search.0, ctx)?;
+            }
+            _ => {
+                return Err(invalid(
+                    "unsupported_capability",
+                    "search",
+                    "只有 Ridge 训练项目可同时指定独立响应标定和候选搜索",
+                ));
+            }
         }
         if self.package.is_some() != (self.operation == Operation::Load) {
             return Err(invalid(
@@ -183,46 +192,78 @@ fn decode<'a, T: Deserialize<'a>>(input: &'a [u8]) -> Result<T, Error> {
 
 /// 在调用者的请求中重放。相对路径始终相对项目文件，训练包只在本次运行内保存与重载。
 pub fn run(path: &Path, ctx: &RunContext) -> Result<RunResult, Error> {
-    let project = Snapshot::read(path, "project", ctx)?;
+    let reading = |mut error: Error| {
+        error.stage = Some("project");
+        error
+    };
+    let mut project = Snapshot::read(path, "project", ctx).map_err(reading)?;
     let text = std::str::from_utf8(&project.bytes)
-        .map_err(|_| invalid("invalid_toml", "project", "配置必须是 UTF-8"))?;
-    let config: Project = crate::config::parse(text, Path::new("project"))?;
-    config.check()?;
+        .map_err(|_| reading(invalid("invalid_toml", "project", "配置必须是 UTF-8")))?;
+    let config: Project = crate::config::parse(text, Path::new("project")).map_err(reading)?;
     let root = path.parent().unwrap_or(Path::new(""));
-    let input = Snapshot::read(&root.join(&config.input), "input", ctx)?;
-    let mut out = Output::new(ctx)?;
-    let id = config.id.as_str();
-    let op = config.operation;
-    let data = &input.bytes;
-    let search = config.search.as_ref().map(|s| &s.0);
-    match op {
-        Operation::Transform => preprocess::run(id, data, ctx, &mut out)?,
-        Operation::FixedPopulation | Operation::Zdt1 => solver::run(op, data, ctx, &mut out)?,
-        Operation::Train => {
-            let temporary = tempfile::tempdir()
-                .map_err(|_| invalid("invalid_package", "directory", "无法建立私有包目录"))?;
-            models::run(
-                id,
-                op,
-                data,
-                &temporary.path().join("model"),
-                search,
-                ctx,
-                &mut out,
-            )?;
-            temporary
-                .close()
-                .map_err(|_| invalid("invalid_package", "directory", "无法移除本次运行的临时包"))?;
+    let mut stage = "configuration";
+    let result = (|| {
+        config.check(ctx)?;
+        stage = "input";
+        let input = Snapshot::read(&root.join(&config.input), "input", ctx)?;
+        let mut out = Output::new(ctx)?;
+        let id = config.id.as_str();
+        let op = config.operation;
+        let data = &input.bytes;
+        match op {
+            Operation::Transform => {
+                stage = "transform";
+                preprocess::run(id, data, ctx, &mut out)?;
+            }
+            Operation::FixedPopulation | Operation::Zdt1 => {
+                stage = "solve";
+                solver::run(op, data, ctx, &mut out)?;
+            }
+            Operation::Train => {
+                stage = "train";
+                let temporary = tempfile::tempdir()
+                    .map_err(|_| invalid("invalid_package", "directory", "无法建立私有包目录"))?;
+                models::run(id, op, data, &temporary.path().join("model"), ctx, &mut out)?;
+                if let (Some(search), Some(response)) = (&config.search, &config.response) {
+                    stage = "search";
+                    response.0.solve(
+                        &search.0,
+                        &temporary.path().join("response"),
+                        ctx,
+                        &mut out,
+                    )?;
+                }
+                stage = "cleanup";
+                temporary.close().map_err(|_| {
+                    invalid("invalid_package", "directory", "无法移除本次运行的临时包")
+                })?;
+            }
+            Operation::Load => {
+                stage = "load";
+                let package = root.join(config.package.as_ref().expect("已预验包路径"));
+                models::run(id, op, data, &package, ctx, &mut out)?;
+            }
         }
-        Operation::Load => {
-            let package = root.join(config.package.as_ref().expect("已预验包路径"));
-            models::run(id, op, data, &package, search, ctx, &mut out)?;
+        stage = "output";
+        ctx.check()?;
+        out.finish(
+            &config,
+            hex(Sha256::digest(&project.bytes).into()),
+            hex(Sha256::digest(data).into()),
+            project._permit.split_off(config.run_id.capacity())?,
+        )
+    })();
+    match result {
+        Ok(mut output) => {
+            output.run_id = config.run_id;
+            Ok(output)
+        }
+        Err(mut error) => {
+            error.stage = Some(stage);
+            if !config.run_id.trim().is_empty() && !config.run_id.chars().any(char::is_control) {
+                error.run_id = Some(config.run_id.into_boxed_str());
+            }
+            Err(error)
         }
     }
-    ctx.check()?;
-    out.finish(
-        &config,
-        hex(Sha256::digest(&project.bytes).into()),
-        hex(Sha256::digest(data).into()),
-    )
 }

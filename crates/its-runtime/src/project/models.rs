@@ -3,7 +3,7 @@ use std::path::Path;
 use its_core::{Error, RunContext};
 use serde::{Serialize, Serializer};
 
-use super::{Operation, Output, decode, search::Search};
+use super::{Operation, Output, decode};
 
 mod dlinear;
 mod ridge;
@@ -13,14 +13,13 @@ pub(super) fn run(
     operation: Operation,
     input: &[u8],
     package: &Path,
-    search: Option<&Search>,
     ctx: &RunContext,
     out: &mut Output,
 ) -> Result<(), Error> {
     ctx.check()?;
     match (id, operation) {
         (its_models::ridge::ID, Operation::Train | Operation::Load) => {
-            ridge::run(operation, input, package, search, ctx, out)
+            ridge::run(operation, input, package, ctx, out)
         }
         (its_models::dlinear::ID, Operation::Train) => dlinear::train(input, package, ctx, out),
         (its_models::dlinear::ID, Operation::Load) => dlinear::load(input, package, ctx, out),

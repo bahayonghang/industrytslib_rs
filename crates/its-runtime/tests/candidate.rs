@@ -12,6 +12,10 @@ fn context() -> RunContext {
 // 标准化空间的设计矩阵为 I，α=1 且无截距，故四列输出的系数各为标签列的一半。
 // 目标列与输入列倒序，其它三个输出都不代表所选步的质量。
 fn fitted(quality: [f64; 4]) -> RidgeModel {
+    fitted_with_role(quality, "candidate:valve")
+}
+
+fn fitted_with_role(quality: [f64; 4], column: &str) -> RidgeModel {
     let ctx = context();
     let standardize = Standardize {
         fit_range: [0, 4],
@@ -21,13 +25,13 @@ fn fitted(quality: [f64; 4]) -> RidgeModel {
     let structure = Structure {
         seq_len: 2,
         pred_len: 2,
-        target_columns: vec!["quality".into(), "valve".into()],
+        target_columns: vec!["quality".into(), column.into()],
         alpha: 1.,
         fit_intercept: false,
         solver: Solver::Svd,
     };
     let plan = RidgePlan::new(
-        vec!["valve".into(), "quality".into()],
+        vec![column.into(), "quality".into()],
         structure,
         standardize.into_fitted(&ctx).unwrap(),
         &ctx,
@@ -122,6 +126,13 @@ fn one_prediction_per_generation_scores_only_the_selected_raw_feature() {
 
 #[test]
 fn unrelated_outputs_or_history_alone_cannot_establish_candidate_response() {
+    // 相同的非零系数不能让历史观测列获得动作角色。
+    let historical = fitted_with_role([2., 4., 6., 8.], "valve");
+    let error = search().run(&historical, &context()).unwrap_err();
+    assert_eq!(
+        (error.code, error.field.as_str()),
+        ("invalid_search", "search.feature")
+    );
     for labels in [[0.; 4], [2., 4., 0., 8.]] {
         let ctx = context();
         let error = search().run(&fitted(labels), &ctx).unwrap_err();

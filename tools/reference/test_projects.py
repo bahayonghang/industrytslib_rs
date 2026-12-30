@@ -96,6 +96,23 @@ class ProjectTests(unittest.TestCase):
                     summarize(actual, source, 5120, 'evaluations')
                 trial[field] = old
 
+    def test_changing_history_cannot_be_hidden_by_consistent_objectives_and_constraints(self):
+        from project_case import check_result
+
+        row = next(r for r in load(ROOT_EVIDENCE / 'issues/16.json')['records']
+                   if r['client'] == 'cli' and r['scenario'] == 'synthetic' and r['branch'] == 'rank_deficient')
+        case = load(ROOT_EVIDENCE / row['reference'])['items'][row['id']][row['branch']]
+        actual = load(ROOT_EVIDENCE / row['result'])['items'][row['id']][row['branch']]
+        response = {k: actual[k] for k in ('manifest', 'outputs', 'search')}
+        check_result(row, case['inputs'], response)
+        event = response['search']['events'][0]
+        event['y'] = event['f'][0] = event['h'][0] = event['y'] + 1.
+        event['g'][0] = event['y'] - .75
+        event['cv'] = max(0., event['g'][0]) + max(0., abs(event['y']) - 1.)
+        event['feasible'] = event['cv'] == 0.
+        with self.assertRaisesRegex(ValueError, '响应'):
+            check_result(row, case['inputs'], response)
+
     def test_rehashing_an_altered_project_manifest_does_not_authorize_it(self):
         from projects import summarize, validate_run
 

@@ -13,6 +13,8 @@ class IndustryTSError(Exception):
     field: str
     origin: str
     reason: str
+    run_id: str | int | None
+    stage: str | None
 
 class ConfigurationError(IndustryTSError): ...
 class DataSourceError(IndustryTSError): ...

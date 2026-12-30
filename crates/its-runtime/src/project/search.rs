@@ -1,7 +1,7 @@
 //! 用一份冻结的原单位窗口评价候选，求解器只接收联合 F/G/H，不持有模型。
 
 use its_core::{Error, MemoryPermit, RunContext};
-use its_models::ridge::{RidgeModel, Values as MatrixValues};
+use its_models::ridge::{RidgeModel, Structure, Values as MatrixValues};
 use its_opt::{
     Candidate, Config, Constraint, Direction, Domain, Gene, Nsga2, Objective, Problem, ProblemSpec,
     Reply, Report, Solver, Stop, Values, Variable,
@@ -9,8 +9,10 @@ use its_opt::{
 use serde::{Deserialize, Serialize};
 
 mod receipt;
+mod response;
+pub(super) use response::Calibration;
 
-/// `window` 按训练列序给出，`step` 是从零开始的预测步。只替换最后一行的 `feature`。
+/// `window` 按训练列序给出，`step` 从零开始。只能改动末行显式声明为 `candidate:<feature>` 的动作列。
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Search {
@@ -93,16 +95,12 @@ impl Batch {
 }
 
 impl Search {
-    pub fn run(&self, model: &RidgeModel, ctx: &RunContext) -> Result<SearchResult, Error> {
-        let _model_memory = model.borrow_model(ctx)?;
-        let plan = model.plan();
-        let structure = plan.structure();
-        let channels = plan.columns().len();
-        let feature = plan
-            .columns()
+    fn indices(&self, columns: &[String], structure: &Structure) -> Result<(usize, usize), Error> {
+        // 角色来自拟合与重载都核对过的列序，不能在求解时把历史列临时指定成动作。
+        let feature = columns
             .iter()
-            .position(|c| c == &self.feature)
-            .ok_or_else(|| invalid("search.feature", "候选列不在模型输入中"))?;
+            .position(|c| c.strip_prefix("candidate:") == Some(self.feature.as_str()))
+            .ok_or_else(|| invalid("search.feature", "模型没有声明该候选动作列"))?;
         let target = structure
             .target_columns
             .iter()
@@ -114,10 +112,17 @@ impl Search {
         if self.window.len() != structure.seq_len {
             return Err(invalid("search.window", "历史步数与模型不符"));
         }
+        if self.window.iter().any(|row| row.len() != columns.len()) {
+            return Err(invalid("search.window", "输入列数与模型不符"));
+        }
+        Ok((feature, target))
+    }
+
+    fn check(&self, ctx: &RunContext) -> Result<(), Error> {
+        if self.feature.trim().is_empty() {
+            return Err(invalid("search.feature", "动作名不能为空"));
+        }
         for row in &self.window {
-            if row.len() != channels {
-                return Err(invalid("search.window", "历史列数与模型不符"));
-            }
             for block in row.chunks(4096) {
                 ctx.check()?;
                 if !block.iter().all(|v| v.is_finite()) {
@@ -141,6 +146,22 @@ impl Search {
             return Err(invalid("search.tolerance", "等式容差须为非负有限数"));
         }
 
+        its_opt::Schedule {
+            initial: self.population,
+            offspring: self.population,
+            population: self.population,
+        }
+        .check_exact(self.budget)
+    }
+
+    pub fn run(&self, model: &RidgeModel, ctx: &RunContext) -> Result<SearchResult, Error> {
+        ctx.check()?;
+        self.check(ctx)?;
+        let plan = model.plan();
+        let structure = plan.structure();
+        let channels = plan.columns().len();
+        let (feature, target) = self.indices(plan.columns(), structure)?;
+        let _model_memory = model.borrow_model(ctx)?;
         // 规格列和单位均为固定短字符串，用户列名只借用作索引；求解器另计冻结副本。
         let spec_memory = ctx.reserve(
             size_of::<Variable>() + 2 * size_of::<Objective>() + 2 * size_of::<Constraint>() + 128,

@@ -20,12 +20,11 @@ def _task(row):
 
 
 def _search(inputs):
-    # 留出段的第一个窗口只取历史，不根据预测或测试标签选择范围。
-    mean, scale = inputs['mean'], inputs['scale']
-    history = [[mean + scale * a, 2 * mean + scale * b] for a, b in inputs['holdout'][0]]
-    return dict(feature='value', window=history, target='value', step=0,
-                lower=mean - scale, upper=mean + scale, limit=mean + scale, aim=mean,
-                tolerance=2 * scale, population=8, budget=24, seed=17)
+    # 只取冻结窗口中的已知历史。动作是独立列，既不是第二个历史通道，也不来自未来监督。
+    history = inputs['holdout'][0][-1][0]
+    return dict(feature='action', window=[[history, 0.]], target='history', step=0,
+                lower=-1., upper=1., limit=.75, aim=0.,
+                tolerance=1., population=8, budget=24, seed=17)
 
 
 def _run_id(row):
@@ -39,7 +38,8 @@ def project(row, inputs):
         config['package'] = 'synthetic-ridge-v1'
     lines = [f'{key} = {encode(value)}' for key, value in config.items()]
     if row['id'] == RIDGE and row['branch'] == 'rank_deficient':
-        lines.append('[search]')
+        # 独立标定：I₂、无截距、α=1，解析权重为 [1/2, 1]。项目摘要同时固定两组数据。
+        lines.extend(('[response]', 'design = [[1.0, 0.0], [0.0, 1.0]]', 'labels = [1.0, 2.0]', '[search]'))
         lines.extend(f'{key} = {encode(value)}' for key, value in _search(inputs).items())
     return ('\n'.join(lines) + '\n').encode()
 
@@ -51,6 +51,7 @@ def _check_search(config, report):
                   prediction_calls=batches, calls=batches, budget=budget, remaining=0, failed=0, uncommitted=0,
                   cache_hits=0, merged=0)
     if (not isinstance(report, dict) or report.get('stop') != 'budget'
+            or not re.fullmatch('[a-f0-9]{64}', report.get('package_sha256', ''))
             or any(type(report.get(k)) is not int or report[k] != v for k, v in counts.items())
             or len(report.get('events', [])) != budget or len(report.get('snapshots', [])) != batches):
         raise ValueError('候选事件、提交预算或实际预测行数不符')
@@ -59,11 +60,13 @@ def _check_search(config, report):
         batch, row = divmod(i, size)
         expected = dict(batch=batch, row=row, stage='offspring' if batch else 'initial')
         x, y = event['x'], event['y']
-        delta = x - config['window'][-1][0]
+        history, current = config['window'][0]
+        delta = x - current
         g, h = y - config['limit'], y - config['aim']
         cv = max(0., g) + max(0., abs(h) - config['tolerance'])
         if (digest(event['id']) != digest(expected) or not config['lower'] <= x <= config['upper']
-                or not math.isfinite(y) or event['f'] != [y, delta * delta] or event['g'] != [g]
+                or not math.isfinite(y) or y != .5 * history + x
+                or event['f'] != [y, delta * delta] or event['g'] != [g]
                 or event['h'] != [h] or event['cv'] != cv or event['feasible'] is not (cv == 0)):
             raise ValueError('候选身份、响应、目标或可行性不符')
         by_id[encode(expected)] = event
@@ -105,5 +108,7 @@ def check_result(row, inputs, response):
         raise ValueError('项目、输入、版本或推理包与实验清单不符')
     if row['id'] == RIDGE and row['branch'] == 'rank_deficient':
         _check_search(_search(inputs), response['search'])
+        if response['search']['package_sha256'] == package:
+            raise ValueError('历史预测包不能代替独立候选响应包')
     elif response['search'] is not None:
         raise ValueError('未请求候选搜索的任务不能登记搜索结果')

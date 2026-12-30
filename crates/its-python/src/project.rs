@@ -20,9 +20,16 @@ pub(crate) fn run<'py>(
     };
     let result = compute(py, token, |ctx| its_runtime::project::run(&project, ctx))?;
     // Rust 结果和解释器接收的字节串会短暂共存。解码后的普通 Python 容器由调用者持有。
-    let _handoff = token.ctx.reserve(result.as_bytes().len()).map_err(error)?;
-    let bytes = token.state_bytes(py, "project_json", result.as_bytes())?;
-    drop(result);
-    let value = py.import("json")?.call_method1("loads", (bytes,))?;
-    token.deliver(value)
+    let deliver = || {
+        let _handoff = token.ctx.reserve(result.as_bytes().len()).map_err(error)?;
+        let bytes = token.state_bytes(py, "project_json", result.as_bytes())?;
+        let value = py.import("json")?.call_method1("loads", (bytes,))?;
+        token.deliver(value)
+    };
+    deliver().or_else(|failure| {
+        let diagnostic = failure.value(py);
+        diagnostic.setattr("run_id", result.run_id())?;
+        diagnostic.setattr("stage", "delivery")?;
+        Err(failure)
+    })
 }

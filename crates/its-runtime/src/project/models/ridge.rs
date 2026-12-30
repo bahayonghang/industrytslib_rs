@@ -5,18 +5,24 @@ use its_models::ridge::{ID, RidgeModel, RidgePlan, Solver, Space, Standardize, S
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Array, Operation, Output, Search, decode};
+use super::{Array, Operation, Output, decode};
+use crate::project::number;
 
 type Batch = Vec<Vec<Vec<f64>>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
+    #[serde(deserialize_with = "number::checked::<_, Batch>")]
     windows: Batch,
+    #[serde(deserialize_with = "number::checked::<_, Batch>")]
     targets: Batch,
+    #[serde(deserialize_with = "number::checked::<_, Batch>")]
     holdout: Batch,
     parameters: Object<Parameters>,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     mean: f64,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     scale: f64,
     fit_range: [usize; 2],
 }
@@ -31,6 +37,7 @@ struct Parameters {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Regression {
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
     alpha: f64,
     fit_intercept: bool,
     #[serde(deserialize_with = "solver")]
@@ -125,7 +132,6 @@ pub(super) fn run(
     operation: Operation,
     input: &[u8],
     package: &Path,
-    search: Option<&Search>,
     ctx: &RunContext,
     out: &mut Output,
 ) -> Result<(), Error> {
@@ -185,11 +191,5 @@ pub(super) fn run(
         intercept: model.intercept(),
         prediction: Array(&prediction, &[rows, width]),
         holdout_first_channel: FirstChannel(&holdout, width),
-    })?;
-    drop((design, labels, prediction, holdout, data));
-    if let Some(search) = search {
-        let result = search.run(&model, ctx)?;
-        out.search(&result)?;
-    }
-    Ok(())
+    })
 }

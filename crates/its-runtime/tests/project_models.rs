@@ -10,6 +10,10 @@ use its_runtime::project;
 use serde_json::{Value, json};
 
 fn execute(dir: &Path, id: &str, operation: &str, input: &Value) -> Result<Value, Error> {
+    execute_raw(dir, id, operation, &serde_json::to_vec(input).unwrap())
+}
+
+fn execute_raw(dir: &Path, id: &str, operation: &str, input: &[u8]) -> Result<Value, Error> {
     let path = dir.join("project.toml");
     let package = if operation == "load" {
         "package = 'model'"
@@ -17,7 +21,7 @@ fn execute(dir: &Path, id: &str, operation: &str, input: &Value) -> Result<Value
         ""
     };
     fs::write(&path, format!("schema_version = 1\nrun_id = 'model-case'\nid = '{id}'\noperation = '{operation}'\ninput = 'input.json'\n{package}\n")).unwrap();
-    fs::write(dir.join("input.json"), serde_json::to_vec(input).unwrap()).unwrap();
+    fs::write(dir.join("input.json"), input).unwrap();
     let ctx = RunContext::new(1 << 20, None);
     let result =
         project::run(&path, &ctx).map(|result| serde_json::from_slice(result.as_bytes()).unwrap());
@@ -67,6 +71,51 @@ fn ridge_replay_uses_the_packaged_regression_and_scale_not_the_supplied_labels()
     input["holdout"] = json!([[[8, 4]]]);
     let error = execute(dir.path(), ridge::ID, "load", &input).unwrap_err();
     assert_eq!(error.field, "holdout");
+}
+
+#[test]
+fn ridge_checks_integer_literals_before_training_and_before_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = r#"{
+        "windows":[[[1,2]]],"targets":[[[0,0]]],"holdout":[[[1,2]]],
+        "parameters":{"pred_len":1,"ml_params":{"alpha":1,"fit_intercept":true,"solver":"svd"}},
+        "mean":-18446744073709551616,"scale":9007199254740994,"fit_range":[0,2]
+    }"#;
+    let receipt = execute_raw(dir.path(), ridge::ID, "train", input.as_bytes()).unwrap();
+    assert_eq!(
+        receipt["outputs"]["holdout_first_channel"],
+        json!([[-18446744073709551616.0]])
+    );
+    for (old, bad, field) in [
+        ("-18446744073709551616", "9007199254740993", "mean"),
+        ("-18446744073709551616", "-9223372036854775809", "mean"),
+        ("9007199254740994", "18446744073709551617", "scale"),
+        (
+            "\"alpha\":1",
+            "\"alpha\":9007199254740993",
+            "parameters.ml_params.alpha",
+        ),
+        (
+            "\"alpha\":1",
+            "\"alpha\":\"1\"",
+            "parameters.ml_params.alpha",
+        ),
+        ("9007199254740994", "1e999", "scale"),
+        (
+            "\"windows\":[[[1,2",
+            "\"windows\":[[[9007199254740993,18014398509481984",
+            "windows[0][0][0]",
+        ),
+    ] {
+        let bad = input.replace(old, bad);
+        for operation in ["train", "load"] {
+            let err = execute_raw(dir.path(), ridge::ID, operation, bad.as_bytes()).unwrap_err();
+            assert_eq!((err.code, err.field.as_str()), ("invalid_data", field));
+        }
+    }
+    let extra = format!("{input} 0");
+    let err = execute_raw(dir.path(), ridge::ID, "train", extra.as_bytes()).unwrap_err();
+    assert_eq!((err.code, err.field.as_str()), ("invalid_data", "input"));
 }
 
 #[test]

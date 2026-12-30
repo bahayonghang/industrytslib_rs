@@ -13,6 +13,10 @@ pub struct Error {
     pub field: String,
     pub origin: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<&'static str>,
 }
 
 impl Error {
@@ -27,6 +31,8 @@ impl Error {
             field: field.into(),
             origin: origin.into(),
             reason: reason.into(),
+            run_id: None,
+            stage: None,
         }
     }
 }

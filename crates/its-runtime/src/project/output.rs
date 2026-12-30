@@ -12,9 +12,14 @@ use super::{Operation, Project, hex, invalid};
 pub struct RunResult {
     data: Vec<u8>,
     permit: MemoryPermit,
+    pub(super) run_id: String,
 }
 
 impl RunResult {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
     }
@@ -93,6 +98,7 @@ impl<'a> Output<'a> {
         let result = RunResult {
             data: Vec::new(),
             permit: ctx.reserve(0)?,
+            run_id: String::new(),
         };
         let mut writer = Writer {
             result,
@@ -130,6 +136,7 @@ impl<'a> Output<'a> {
         config: &Project,
         project_sha256: String,
         input_sha256: String,
+        id_permit: MemoryPermit,
     ) -> Result<RunResult, Error> {
         if config.search.is_none() {
             self.writer.append(b"\"search\":null,")?;
@@ -154,6 +161,7 @@ impl<'a> Output<'a> {
         })?;
         self.writer.append(b"}")?;
         self.writer.ctx.check()?;
+        self.writer.result.permit.merge(id_permit)?;
         Ok(self.writer.result)
     }
 }
