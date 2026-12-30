@@ -277,6 +277,32 @@ class DatasetTest(unittest.TestCase):
             data = its.Dataset.from_numpy(**args, **plan)
             self.assertEqual([len(data.train), len(data.validation), len(data.test)], [2, 2, 2])
 
+    def test_numpy_group_admits_all_arrays_and_rows_before_copying(self):
+        n = 131072
+        time = np.arange(n, dtype=np.int64)
+        values = np.ones((n, 1))
+        args = dict(values=values, valid=np.ones_like(values, dtype=bool), time=time,
+                    columns=["x"], features=["x"], targets=["x"], step_ms=1,
+                    history=1, horizon=1, train_end=2, validation_end=4)
+        for limit, extra in ((2112, {}), (3072, {"available_at": time}), (4096, {})):
+            token = its.CancelToken(memory_bytes=limit << 10)
+            with self.subTest(limit=limit):
+                with self.assertRaises(its.ResourceError):
+                    its.Dataset.from_numpy(**args, **extra, token=token)
+                self.assertFalse(any(k.startswith("numpy_") for k in token.copies))
+                self.assertEqual(token.used_bytes, 0)
+
+    def test_arrow_reserves_the_whole_batch_before_copying_time(self):
+        n = 65536
+        table = pa.table({"time": np.arange(n, dtype=np.int64), "x": np.ones(n)})
+        token = its.CancelToken(memory_bytes=768 << 10)
+        with self.assertRaises(its.ResourceError):
+            its.Dataset.from_arrow(table, time="time", columns=["x"], features=["x"],
+                                   targets=["x"], step_ms=1, history=1, horizon=1,
+                                   train_end=2, validation_end=4, token=token)
+        self.assertFalse(any(k.startswith(("numpy_", "arrow_")) for k in token.copies))
+        self.assertEqual(token.used_bytes, 0)
+
     def test_numpy_preflight_rejects_all_metadata_before_snapshot(self):
         x = np.ones((1024, 3))
         time = np.arange(len(x), dtype=np.int64)

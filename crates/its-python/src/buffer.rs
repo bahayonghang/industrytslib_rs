@@ -11,13 +11,25 @@ use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::{CancelToken, error};
+use crate::{CancelToken, error, text::Text};
 
 pub(crate) struct Snapshot<T> {
     pub(crate) values: Vec<T>,
     pub(crate) shape: Vec<usize>,
     pub(crate) permit: MemoryPermit,
     pub(crate) _shape: MemoryPermit,
+}
+
+fn value_bytes<T>(shape: &[usize]) -> Result<usize, Error> {
+    shape
+        .iter()
+        .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| invalid_array("快照字节数溢出"))
+}
+
+pub(crate) fn snapshot_bytes<T: Element>(array: &Bound<'_, PyArrayDyn<T>>) -> Result<usize, Error> {
+    Ok(value_bytes::<T>(array.shape())? + size_of_val(array.shape()))
 }
 
 impl<T> Snapshot<T> {
@@ -29,11 +41,7 @@ impl<T> Snapshot<T> {
         reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
         copy: impl FnOnce() -> Result<Vec<T>, Error>,
     ) -> Result<Self, Error> {
-        let bytes = shape
-            .iter()
-            .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| invalid_array("快照字节数溢出"))?;
+        let bytes = value_bytes::<T>(shape)?;
         let dims = size_of_val(shape);
         let mut permit = reserve(bytes + dims)?;
         let shape_permit = permit.split_off(dims)?;
@@ -83,11 +91,17 @@ impl NameIndex {
         })
     }
 
-    pub(crate) fn position(&self, columns: &[String], key: &str) -> Option<usize> {
+    pub(crate) fn position(&self, columns: &[String], key: Text<'_>) -> Option<usize> {
         self.order
-            .binary_search_by(|&i| columns[i].as_str().cmp(key))
+            .binary_search_by(|&i| key.compare(&columns[i]).reverse())
             .ok()
             .map(|i| self.order[i])
+    }
+
+    pub(crate) fn contains(&self, columns: &[String], key: &str) -> bool {
+        self.order
+            .binary_search_by(|&i| columns[i].as_str().cmp(key))
+            .is_ok()
     }
 }
 
@@ -129,7 +143,7 @@ pub(crate) fn names_bytes(
     let mut bytes = count.saturating_mul(item_bytes);
     for item in value.try_iter()? {
         let text = item?;
-        bytes = bytes.saturating_add(text.extract::<&str>().map_err(|_| invalid())?.len());
+        bytes = bytes.saturating_add(Text::new(&text).map_err(|_| invalid())?.len());
     }
     Ok(bytes)
 }
@@ -145,7 +159,7 @@ pub(crate) fn names(
     let start = Instant::now();
     let mut result = Vec::with_capacity(value.len()?);
     for item in value.try_iter()? {
-        result.push(item?.extract::<String>()?);
+        result.push(Text::new(&item?)?.owned());
     }
     token.record_copy("config_names", bytes, start.elapsed());
     Ok((result, permit))
@@ -166,7 +180,7 @@ pub(crate) fn check_names(
             ctx.check().map_err(error)?;
         }
         let item = sequence.get_item(i).map_err(|_| mismatch())?;
-        if item.extract::<&str>().map_err(|_| mismatch())? != name {
+        if !Text::new(&item).map_err(|_| mismatch())?.equals(name) {
             return Err(mismatch());
         }
     }
@@ -209,16 +223,7 @@ pub(crate) fn input<'a, 'py, T: Element>(
     Ok(array)
 }
 
-pub(crate) fn snapshot<T: Element + Copy + 'static>(
-    array: &Bound<'_, PyArrayDyn<T>>,
-    copy: bool,
-    token: &CancelToken,
-) -> PyResult<Snapshot<T>> {
-    require_copy(copy)?;
-    snapshot_with(array, token, |bytes| token.ctx.reserve(bytes))
-}
-
-/// 整组输入已取得许可时，从同一份预算切分，不在复制途中重新竞争额度。
+/// 从整组输入的同一份预算切分，不在复制途中重新竞争额度。
 pub(crate) fn snapshot_with<T: Element + Copy + 'static>(
     array: &Bound<'_, PyArrayDyn<T>>,
     token: &CancelToken,

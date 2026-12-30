@@ -128,6 +128,97 @@ class RidgeTests(unittest.TestCase):
             its.Ridge.fit(x, y, token=tiny, **settings)
         self.assertEqual(tiny.used_bytes, 0)
 
+    def test_fit_reserves_solver_and_full_label_snapshots_before_copy(self):
+        x = np.ones((131072, 1, 1))
+        opts = dict(
+            columns=["x"], target_columns=["x"], pred_len=1,
+            mean=[0.0], scale=[1.0], fit_range=(0, 3),
+        )
+        token = its.CancelToken(memory_bytes=3 << 20)
+        with self.assertRaises(its.ResourceError):
+            its.Ridge.fit(x, x, **opts, token=token)
+        self.assertEqual(token.used_bytes, 0)
+        self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
+
+        # 前缀原地压紧后，原始标签的整块分配仍与求解器同时存活。
+        x = x[:64]
+        y = np.full((len(x), 9, 1), 7.0)
+        y[:, -1] = 2.0
+        owner = its.CancelToken()
+        model = its.Ridge.fit(x, y, **opts, standardized=True, token=owner)
+        peak = owner.peak_bytes
+        np.testing.assert_array_equal(model.intercept, [2.0])
+        self.assertEqual(owner.copies["numpy_writable"]["bytes"], x.nbytes + y.nbytes)
+        del model
+        self.assertEqual(owner.used_bytes, 0)
+        short = its.CancelToken(memory_bytes=peak - 1)
+        with self.assertRaises(its.ResourceError):
+            its.Ridge.fit(x, y, **opts, standardized=True, token=short)
+        self.assertEqual(short.used_bytes, 0)
+        self.assertFalse(any(key.startswith("numpy_") for key in short.copies))
+        exact = its.CancelToken(memory_bytes=peak)
+        fitted = its.Ridge.fit(x, y, **opts, standardized=True, token=exact)
+        np.testing.assert_array_equal(fitted.predict(x, columns=["x"]), 2.0)
+        del fitted
+        self.assertEqual(exact.used_bytes, 0)
+
+    def test_predict_reserves_output_before_window_copy_in_each_space(self):
+        x = np.ones((131072, 1, 1))
+        owner = its.CancelToken()
+        model = its.Ridge.fit(
+            x[:3], x[:3], columns=["x"], target_columns=["x"], pred_len=1,
+            mean=[0.0], scale=[1.0], fit_range=(0, 3), token=owner,
+        )
+        resident = owner.used_bytes
+        for standardized in (False, True):
+            for original_units in (False, True):
+                opts = dict(
+                    columns=["x"], standardized=standardized, original_units=original_units
+                )
+                with self.subTest(**opts):
+                    short = its.CancelToken(memory_bytes=(1 << 20) + 65536)
+                    with self.assertRaises(its.ResourceError):
+                        model.predict(x, **opts, token=short)
+                    self.assertEqual(short.used_bytes, 0)
+                    self.assertFalse(any(key.startswith("numpy_") for key in short.copies))
+                    request = its.CancelToken(memory_bytes=resident + 2 * x.nbytes + 64)
+                    result = model.predict(x, **opts, token=request)
+                    np.testing.assert_array_equal(result, x, strict=True)
+                    self.assertEqual(request.copies["numpy_writable"]["bytes"], x.nbytes)
+                    self.assertEqual(request.used_bytes, result.nbytes)
+                    del result
+                    self.assertEqual(request.used_bytes, 0)
+                    self.assertEqual(owner.used_bytes, resident)
+
+        tiny = its.CancelToken(memory_bytes=1)
+        with self.assertRaises(its.ShapeError):
+            model.predict(x[:, :0], columns=["x"], token=tiny)
+        with self.assertRaises(its.ModelError):
+            model.predict(x, columns=["wrong"], token=tiny)
+        self.assertEqual(tiny.used_bytes, 0)
+        self.assertFalse(tiny.copies)
+
+    @unittest.skipUnless(sys.implementation.name == "cpython", "检查 CPython 的 UTF-8 缓存")
+    def test_rejected_solver_and_package_id_do_not_cache_utf8(self):
+        x = np.ones((1, 1, 1))
+        opts = dict(
+            columns=["x"], target_columns=["x"], pred_len=1,
+            mean=[0.0], scale=[1.0], fit_range=(0, 1),
+        )
+        model = its.Ridge.fit(x, x, **opts)
+        text = "温" * (1 << 20)
+        before = sys.getsizeof(text)
+        token = its.CancelToken(memory_bytes=8192)
+        with self.assertRaises(its.ConfigurationError) as caught:
+            its.Ridge.fit(x, x, **opts, solver=text, token=token)
+        self.assertEqual(caught.exception.field, "solver")
+        self.assertEqual(sys.getsizeof(text), before)
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(its.ResourceError):
+            model.save(Path(root) / "model", package_id=text, token=token)
+        self.assertEqual(sys.getsizeof(text), before)
+        self.assertEqual(token.used_bytes, 0)
+        self.assertFalse(token.copies)
+
     def test_config_quota_and_dimensions_precede_value_extraction(self):
         x = np.ones((1, 1, 1))
         settings = dict(

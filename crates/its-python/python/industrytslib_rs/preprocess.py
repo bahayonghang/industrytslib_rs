@@ -67,8 +67,9 @@ class Preprocessor:
 @_checked_keywords
 def preprocess(name, data, *, columns=None, online=True, times=None, token=None, **options):
     """对一个独立工况段执行一次 Preprocessor；省略 columns 时处理全部列。"""
+    config = {"name": name, "online": online, "options": options}
     if columns is None:
-        columns = list(data)
-    return Preprocessor(name, columns=columns, online=online, token=token, **options).transform(
-        data, times=times
-    )
+        config["data"] = data
+    else:
+        config["columns"] = columns
+    return _native.Preprocessor(config, token).transform(data, times)

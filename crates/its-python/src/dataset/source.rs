@@ -13,8 +13,11 @@ pub(super) fn array<T: Element + Copy + 'static>(
     obj: &Bound<'_, PyAny>,
     field: &'static str,
     token: &CancelToken,
+    work: &mut MemoryPermit,
 ) -> PyResult<Array<T>> {
-    buffer::snapshot(buffer::input(obj, field, "dataset")?, true, token)
+    buffer::snapshot_with(buffer::input(obj, field, "dataset")?, token, |bytes| {
+        work.split_off(bytes)
+    })
 }
 
 fn shape(field: &'static str, reason: &'static str) -> PyErr {
@@ -82,13 +85,73 @@ pub(super) struct Chunk {
     pub values: Values,
 }
 
-impl Chunk {
-    pub fn numpy(
+/// 逐块接收不定长来源。已接收的数组与最终行表同时存活，逐批把行表份额移交给冻结阶段。
+pub(super) struct Chunks {
+    pub items: Vec<Chunk>,
+    storage: MemoryPermit,
+    frozen: MemoryPermit,
+    rows: usize,
+    row_bytes: usize,
+    projection: usize,
+}
+
+impl Chunks {
+    pub(super) fn new(columns: &[String], token: &CancelToken) -> PyResult<Self> {
+        let projection = columns
+            .iter()
+            .map(|c| size_of::<Signal>() + c.len() + 1)
+            .sum::<usize>();
+        // Scan 的借用投影与 Snapshot 持有的投影并存；来源、实体和段各保存一份标识。
+        let bytes = projection
+            .saturating_mul(2)
+            .saturating_add(3 * SOURCE.len());
+        let mut frozen = token.ctx.reserve(bytes).map_err(error)?;
+        Ok(Self {
+            items: Vec::new(),
+            storage: frozen.split_off(0).map_err(error)?,
+            frozen,
+            rows: 0,
+            row_bytes: SnapshotBuilder::row_bytes(columns.len()),
+            projection,
+        })
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        rows: usize,
+        arrays: usize,
+        token: &CancelToken,
+    ) -> PyResult<MemoryPermit> {
+        let extra = if self.items.len() == self.items.capacity() {
+            self.items.len().max(1)
+        } else {
+            0
+        };
+        let slots = extra.saturating_mul(size_of::<Chunk>());
+        let bytes = rows.saturating_mul(self.row_bytes);
+        let mut work = token
+            .ctx
+            .reserve(arrays.saturating_add(slots).saturating_add(bytes))
+            .map_err(error)?;
+        self.frozen
+            .merge(work.split_off(bytes).map_err(error)?)
+            .map_err(error)?;
+        self.rows += rows;
+        if extra != 0 {
+            self.storage
+                .merge(work.split_off(slots).map_err(error)?)
+                .map_err(error)?;
+            self.items.reserve_exact(extra);
+        }
+        Ok(work)
+    }
+
+    pub(super) fn numpy(
         values: &Bound<'_, PyAny>,
         valid: &Bound<'_, PyAny>,
         time: &Bound<'_, PyAny>,
         available: Option<&Bound<'_, PyAny>>,
-        width: usize,
+        columns: &[String],
         token: &CancelToken,
     ) -> PyResult<Self> {
         let values = buffer::input::<f64>(values, "values", "dataset")?;
@@ -97,7 +160,7 @@ impl Chunk {
         let available = available
             .map(|v| buffer::input::<i64>(v, "available_at", "dataset"))
             .transpose()?;
-        if values.ndim() != 2 || values.shape()[1] != width {
+        if values.ndim() != 2 || values.shape()[1] != columns.len() {
             return Err(shape("values", "需要 [行, 列] 数组，列数须与声明相同"));
         }
         if valid.shape() != values.shape() {
@@ -108,22 +171,38 @@ impl Chunk {
                 return Err(shape(field, "每行须有一个 UTC 毫秒时间戳"));
             }
         }
-        let times = |axis| -> PyResult<Times> {
+        let bytes = buffer::snapshot_bytes(values)
+            .map_err(error)?
+            .saturating_add(buffer::snapshot_bytes(valid).map_err(error)?)
+            .saturating_add(buffer::snapshot_bytes(time).map_err(error)?)
+            .saturating_add(
+                available
+                    .map(buffer::snapshot_bytes)
+                    .transpose()
+                    .map_err(error)?
+                    .unwrap_or(0),
+            );
+        let mut chunks = Self::new(columns, token)?;
+        let mut work = chunks.admit(values.shape()[0], bytes, token)?;
+        let mut times = |axis| -> PyResult<Times> {
             Ok(Times {
-                values: buffer::snapshot(axis, true, token)?,
+                values: buffer::snapshot_with(axis, token, |n| work.split_off(n))?,
                 unit: Unit::Millis,
             })
         };
-        Ok(Self {
+        chunks.items.push(Chunk {
             time: times(time)?,
             available: available.map(times).transpose()?,
             values: Values::Matrix(
-                buffer::snapshot(values, true, token)?,
-                buffer::snapshot(valid, true, token)?,
+                buffer::snapshot_with(values, token, |n| work.split_off(n))?,
+                buffer::snapshot_with(valid, token, |n| work.split_off(n))?,
             ),
-        })
+        });
+        Ok(chunks)
     }
+}
 
+impl Chunk {
     fn timestamps(&self, row: usize) -> Result<(i64, i64), Error> {
         let sample = self.time.millis(row, "time")?;
         let available = match &self.available {
@@ -136,16 +215,24 @@ impl Chunk {
 
 /// 分块边界不参与摘要，缺失格也不读取其底层无效载荷。不同入口可互读冻结参数。
 pub(super) fn freeze(
-    chunks: &[Chunk],
+    chunks: Chunks,
     columns: &[String],
     step_ms: i64,
     token: &CancelToken,
 ) -> Result<Snapshot, Error> {
+    let Chunks {
+        items,
+        storage: _storage,
+        mut frozen,
+        rows,
+        projection,
+        ..
+    } = chunks;
     let ctx = &token.ctx;
     let mut digest = Sha256::new();
     let mut first = None;
     let mut last = None;
-    for chunk in chunks {
+    for chunk in &items {
         for row in 0..chunk.time.values.values.len() {
             ctx.check()?;
             let (sample, available) = chunk.timestamps(row)?;
@@ -172,12 +259,7 @@ pub(super) fn freeze(
     let end = last
         .and_then(|t| t.checked_add(step_ms))
         .ok_or_else(|| invalid("time", "时间范围溢出"))?;
-    let _projection = ctx.reserve(
-        columns
-            .iter()
-            .map(|c| size_of::<Signal>() + c.len() + 1)
-            .sum(),
-    )?;
+    let _projection = frozen.split_off(projection)?;
     let signals: Vec<_> = columns.iter().map(|name| Signal::new(name, "1")).collect();
     let scan = Scan {
         entity: SOURCE,
@@ -189,12 +271,11 @@ pub(super) fn freeze(
         version: None,
         page_bytes: 0,
     };
-    let mut builder = SnapshotBuilder::new(SOURCE, &scan, digest.finalize().into(), ctx)?;
-    // push 成功后由 Snapshot 持有整行许可；构造下一行前也必须留有一行余量。
+    let mut builder =
+        SnapshotBuilder::new_reserved(SOURCE, &scan, digest.finalize().into(), ctx, rows, frozen)?;
     let bytes = columns.len() * size_of::<Option<f64>>();
-    let _row = ctx.reserve(bytes)?;
     let mut index = 0;
-    for chunk in chunks {
+    for chunk in &items {
         let begin = Instant::now();
         let rows = chunk.time.values.values.len();
         for row in 0..rows {

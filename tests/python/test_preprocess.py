@@ -172,6 +172,9 @@ import industrytslib_rs as its
 
 for params in (
     dict(name="impute_forward_fill", columns=["x" * (1 << 20)]),
+    dict(name="impute_forward_fill", columns=["温" * (1 << 20)]),
+    dict(name="impute_forward_fill", columns=["é" * (1 << 20)]),
+    dict(name="smooth_moving_average", columns=["x"], method="温" * (1 << 20)),
     dict(name="smooth_moving_average", method="weighted", columns=["x"],
          window_size=131072, weights=(1,) * 131072),
 ):
@@ -187,7 +190,35 @@ for params in (
     tracemalloc.stop()
     assert peak < 128 << 10, peak
     assert token.used_bytes == 0
+
+wide = {str(i): [1.] for i in range(131072)}
+for cancelled in (False, True):
+    token = its.CancelToken(memory_bytes=8192)
+    if cancelled:
+        token.cancel()
+    tracemalloc.start()
+    try:
+        its.preprocess("impute_forward_fill", wide, token=token)
+    except its.IndustryTSError as error:
+        assert error.code == ("cancelled" if cancelled else "resource_exhausted")
+    else:
+        raise AssertionError("不应接收宽表")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 128 << 10, peak
+    assert not token.copies and token.used_bytes == 0
 """], check=True)
+
+    def test_default_columns_use_dict_slots_and_preserve_code_points(self):
+        class Frame(dict):
+            def __iter__(self):
+                raise AssertionError("默认列不能经由可重入迭代器生成")
+
+        names = ["café", "温度", "A𠀀", "a\0b"]
+        data = Frame({name: [i, None] for i, name in enumerate(names)})
+        result = its.preprocess("impute_forward_fill", data)
+        self.assertEqual(list(result["values"]), names)
+        self.assertEqual(result["values"], {name: [i, i] for i, name in enumerate(names)})
 
     def test_option_keys_cannot_hide_weights_from_precision_checks(self):
         class Alias(str):
@@ -277,6 +308,7 @@ for params in (
                 missing_threshold=1.0, consider_trend=False, limit_direction="both",
             )
         self.assertEqual(tight.used_bytes, 0)
+        self.assertNotIn("preprocess_columns", tight.copies)
 
     def test_time_interpolation_rejects_an_invalid_axis_before_copying_values(self):
         data = {"x": [0.0, None, 9.0, None] * 256}

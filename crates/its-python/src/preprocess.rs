@@ -6,9 +6,9 @@ mod state;
 
 use crate::{CancelToken, buffer::NameIndex, compute, error};
 use config::{Config, Settings};
-use frame::{Batch, Output};
+use frame::Output;
 use its_core::{Error, MemoryPermit, RunContext};
-use its_preprocess::{CleanPlan, CleanStep, Mode, Point, Transform};
+use its_preprocess::{CleanPlan, CleanStep, Cleaned, ColumnState, Mode, Point, Transform};
 use pyo3::{
     prelude::*,
     types::{PyBytes, PyDict, PyList},
@@ -73,33 +73,72 @@ impl Preprocessor {
         })
     }
 
-    fn run(&self, ctx: &RunContext, mut batch: Batch) -> Result<Computed, Error> {
+    // 时间轴已有独立许可。复制统计只含输入，整批许可还要覆盖结果和执行峰值。
+    fn reserve_batch(
+        &self,
+        rows: usize,
+        diff_suffix: usize,
+    ) -> Result<(MemoryPermit, usize), Error> {
+        let ctx = &self.token.ctx;
         let step = &self.plan.steps()[0];
         let count = self.columns.len();
         let online = self.mode == Mode::Online;
-        let rows = self
-            .progress
-            .rows
-            .checked_add(batch.rows)
-            .ok_or_else(|| invalid("rows", "累计行数溢出"))?;
-        let history = ctx.reserve(if online {
-            self.progress.next_bytes(ctx, step, count, batch.rows)?
-        } else {
-            0
-        })?;
-        let mut work = count.saturating_mul(size_of::<Output>());
-        if let CleanStep::Causal(transform) = step {
-            work = work.saturating_add(
-                count
-                    .saturating_mul(batch.rows)
-                    .saturating_mul(size_of::<Point>()),
-            );
-            if !online {
-                work = work.saturating_add(transform.requirements(rows)?.1);
-            }
+        let headers = count.saturating_mul(size_of::<Vec<Option<f64>>>());
+        let mut input = headers;
+        let mut work = headers.saturating_add(count.saturating_mul(size_of::<Output>()));
+        if online {
+            work = work.saturating_add(self.progress.next_bytes(ctx, step, count, rows)?);
         }
-        let mut permit = ctx.reserve(work)?;
+        if let CleanStep::Causal(transform) = step {
+            let column = rows.saturating_mul(size_of::<Option<f64>>());
+            input = input.saturating_add(column.saturating_mul(count));
+            // 每列生成的 Point 不小于原观测。最后一列计算时仍持有该列输入，
+            // 写差分信息前已释放它；此前各列只保留 Point 和差分名。
+            let points = rows.saturating_mul(size_of::<Point>());
+            work = work.saturating_add(count.saturating_mul(points));
+            if !online {
+                let state = transform.requirements(rows)?.1 - size_of::<ColumnState>();
+                work = work.saturating_add(state);
+            }
+            let mut last = 0;
+            if diff_suffix != 0 {
+                for name in &self.columns {
+                    ctx.check()?;
+                    work = work.saturating_add(last);
+                    // 原名精确复制，生成列名按字符串倍增后的容量预留。
+                    let generated = name.len().saturating_add(diff_suffix).saturating_mul(2);
+                    last = name.len().saturating_add(generated);
+                }
+            }
+            work = work.saturating_add(column.max(last));
+        } else {
+            let mut scratch = 0;
+            for index in 0..count {
+                let len = rows.saturating_add(self.progress.prefix(index).len());
+                let (result, temporary) = self.plan.batch_bytes(ctx, len)?;
+                // 结果直接接管含历史前缀的输入，不再给同一块分配计费。
+                input = input.saturating_add(len.saturating_mul(size_of::<Option<f64>>()));
+                work = work.saturating_add(result);
+                scratch = scratch.max(temporary);
+            }
+            work = work.saturating_add(scratch);
+        }
+        Ok((ctx.reserve(work)?, input))
+    }
+
+    fn run(
+        &self,
+        ctx: &RunContext,
+        inputs: Vec<Vec<Option<f64>>>,
+        rows: usize,
+        mut permit: MemoryPermit,
+        clean: impl Fn(Vec<Option<f64>>, &mut MemoryPermit) -> Result<Cleaned, Error>,
+    ) -> Result<Computed, Error> {
+        let step = &self.plan.steps()[0];
+        let count = self.columns.len();
+        let online = self.mode == Mode::Online;
         let mut outputs = Vec::with_capacity(count);
+        let mut held = outputs.capacity() * size_of::<Output>();
         let mut next = if online {
             Progress {
                 rows,
@@ -108,7 +147,7 @@ impl Preprocessor {
         } else {
             Progress::default()
         };
-        for (index, input) in batch.inputs.into_iter().enumerate() {
+        for (index, input) in inputs.into_iter().enumerate() {
             ctx.check()?;
             let output = if let CleanStep::Causal(transform) = step {
                 let mut state = self.progress.state(index, transform)?;
@@ -119,16 +158,12 @@ impl Preprocessor {
                         points.push(state.update(value)?);
                     }
                 }
+                drop(input);
+                held += points.capacity() * size_of::<Point>();
                 let info = if matches!(transform, Transform::Difference { .. }) {
-                    // SDK 同时持有原名和差分名。先覆盖阶数、季节周期及字符串扩容，
-                    // 生成后只随输出保留两个字符串的实际容量。
                     let name = &self.columns[index];
-                    let suffix = "_diff__seasonal_".len() + 2 * (usize::MAX.ilog10() as usize + 1);
-                    let mut names = ctx.reserve(name.len() + 2 * (name.len() + suffix))?;
                     let info = state.difference_info(name).expect("差分步骤已校验");
-                    let bytes =
-                        info.original_column.capacity() + info.differenced_column.capacity();
-                    permit.merge(names.split_off(bytes)?)?;
+                    held += info.original_column.capacity() + info.differenced_column.capacity();
                     Some(info)
                 } else {
                     None
@@ -142,24 +177,16 @@ impl Preprocessor {
                     next.columns.push(state::prefix(step, &input));
                 }
                 let skip = self.progress.prefix(index).len();
-                let column = batch
-                    .permit
-                    .split_off(input.capacity() * size_of::<Option<f64>>())?;
-                let times = if step.requires_time() {
-                    batch.times.as_deref().map(|axis| (axis, &batch.permit))
-                } else {
-                    None
-                };
-                Output::Clean(self.plan.run_reserved(ctx, times, input, column)?, skip)
+                Output::Clean(clean(input, &mut permit)?, skip)
             };
             outputs.push(output);
         }
-        let history = ctx.resize(history, next.resident_bytes(ctx)?)?;
+        let history = permit.split_off(next.resident_bytes(ctx)?)?;
         Ok(Computed {
             next,
             history,
             outputs,
-            _work: permit,
+            _work: permit.split_off(held)?,
         })
     }
 }
@@ -193,8 +220,7 @@ impl Preprocessor {
         data: &Bound<'py, PyDict>,
         times: Option<&Bound<'py, PyList>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (frame, input) = self.snapshot(py, data, times)?;
-        let computed = compute(py, &self.token, |ctx| self.run(ctx, input))?;
+        let (frame, computed) = self.process(py, data, times)?;
         let result = frame.finish(py, self, &computed.outputs)?;
         // 包括最后一列计算和 Python 对象构造；任何失败都不能消耗本批。
         self.token.ctx.check().map_err(error)?;

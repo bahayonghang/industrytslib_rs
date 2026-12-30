@@ -1,7 +1,7 @@
 //! 只翻译公开参数名。步骤的数值约束和是否允许在线执行由 SDK 判定。
 
 use super::invalid;
-use crate::{CancelToken, buffer, error, scalar};
+use crate::{CancelToken, buffer, error, scalar, text::Text};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
 use pyo3::{
@@ -85,9 +85,40 @@ fn scalar_option(field: &str, value: &Bound<'_, PyAny>) -> PyResult<Value> {
             .extract::<u64>()
             .map(Value::from)
             .map_err(|_| bad_option()),
-        _ if value.is_instance_of::<PyString>() => Ok(Value::String(value.extract()?)),
+        _ if value.is_instance_of::<PyString>() => Ok(Value::String(Text::new(value)?.owned())),
         _ => Err(bad_option()),
     }
+}
+
+// 一次性调用省略 columns 时按字典槽位顺序取名；不构造 Python 列表，也不调用 __iter__。
+fn inferred_columns(
+    data: &Bound<'_, PyDict>,
+    token: &CancelToken,
+) -> PyResult<(Vec<String>, MemoryPermit)> {
+    let ctx = &token.ctx;
+    let mut bytes = data.len().saturating_mul(size_of::<String>());
+    let permit = ctx.reserve(bytes).map_err(error)?;
+    for (key, _) in data.iter() {
+        ctx.check().map_err(error)?;
+        if !key.is_exact_instance_of::<PyString>() {
+            return Err(error(Error::new(
+                "invalid_shape",
+                "data",
+                "its-python.preprocess",
+                "列名须为内建字符串",
+            )));
+        }
+        bytes = bytes.saturating_add(Text::new(&key)?.len());
+    }
+    let permit = ctx.resize(permit, bytes).map_err(error)?;
+    let start = Instant::now();
+    let mut columns = Vec::with_capacity(data.len());
+    for (key, _) in data.iter() {
+        ctx.check().map_err(error)?;
+        columns.push(Text::new(&key)?.owned());
+    }
+    token.record_copy("config_names", bytes, start.elapsed());
+    Ok((columns, permit))
 }
 
 pub(super) struct Config {
@@ -156,17 +187,21 @@ impl Config {
         check_preprocess_keywords(&options)?;
         let online = get("online")?.extract::<bool>().map_err(|_| bad_option())?;
         let name = get("name")?;
-        let name = name.extract::<&str>().map_err(|_| bad_option())?;
-        let (columns, mut permit) = buffer::names(&get("columns")?, "columns", token)?;
+        let name = Text::new(&name).map_err(|_| bad_option())?;
+        let (columns, mut permit) = if let Some(data) = config.get_item("data")? {
+            inferred_columns(data.cast::<PyDict>()?, token)?
+        } else {
+            buffer::names(&get("columns")?, "columns", token)?
+        };
         // 两张小映射（参数和带标签的步骤）按 B 树节点上界计费，字符串另算。
         let node = 11 * size_of::<(String, Value)>() + 14 * size_of::<usize>();
         let mut bytes = (2 + options.len() / 5)
             .saturating_mul(node)
             .saturating_add(name.len());
         for (key, value) in options.iter() {
-            bytes = bytes.saturating_add(key.extract::<&str>()?.len());
+            bytes = bytes.saturating_add(Text::new(&key)?.len());
             if value.is_instance_of::<PyString>() {
-                bytes = bytes.saturating_add(value.extract::<&str>()?.len());
+                bytes = bytes.saturating_add(Text::new(&value)?.len());
             }
         }
         let ctx = &token.ctx;
@@ -174,17 +209,17 @@ impl Config {
             .merge(ctx.reserve(bytes).map_err(error)?)
             .map_err(error)?;
         let start = Instant::now();
-        let name = name.to_owned();
+        let name = name.owned();
         let mut params = Map::new();
         let mut copied = name.len();
         for (key, value) in options.iter() {
-            let field = key.extract::<&str>()?;
+            let field = Text::new(&key)?.owned();
             let item = if field == "weights" && !value.is_none() {
                 let (item, storage) = weights(&value, ctx)?;
                 permit.merge(storage).map_err(error)?;
                 item
             } else {
-                scalar_option(field, &value)?
+                scalar_option(&field, &value)?
             };
             copied += field.len()
                 + match &item {
@@ -192,7 +227,7 @@ impl Config {
                     Value::String(text) => text.len(),
                     _ => size_of::<Value>(),
                 };
-            params.insert(field.to_owned(), item);
+            params.insert(field, item);
         }
         token.record_copy("preprocess_config", copied, start.elapsed());
         Ok(Self {

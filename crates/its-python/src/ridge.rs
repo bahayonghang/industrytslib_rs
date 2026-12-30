@@ -4,14 +4,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use its_core::{Error, MemoryPermit};
-use its_models::ridge::{ID, RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
+use its_models::ridge::{ID, Matrix, RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
 use numpy::{PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PySequence, PyString, PyTuple};
 
 use crate::buffer::{
-    Snapshot, check_names, input, names, require_copy, ridge_view, snapshot, view,
+    Snapshot, check_names, input, names, require_copy, ridge_view, snapshot_bytes, snapshot_with,
+    view,
 };
+use crate::text::Text;
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f64>>;
@@ -29,6 +31,21 @@ fn batch<'a, 'py>(
         [n, t, c] if n != 0 && t != 0 && c != 0 => Ok((array, [n, t, c])),
         _ => Err(shape_error(field, "需要非空的 [样本, 时间, 通道] 数组")),
     }
+}
+
+// 在复制第一份数组前合并所有快照（含原始形状）与 SDK 的同时存活峰值。
+fn reserve_batch(
+    token: &CancelToken,
+    arrays: &[&Array<'_>],
+    workspace: usize,
+) -> PyResult<MemoryPermit> {
+    let mut bytes = workspace;
+    for array in arrays {
+        bytes = bytes
+            .checked_add(snapshot_bytes(array).map_err(error)?)
+            .ok_or_else(|| shape_error("array", "快照和工作区字节数溢出"))?;
+    }
+    token.ctx.reserve(bytes).map_err(error)
 }
 
 struct Settings<'py> {
@@ -76,7 +93,10 @@ impl<'py> Settings<'py> {
                 return Err(invalid_settings());
             }
         }
-        if solver.extract::<&str>().map_err(|_| invalid_settings())? != "svd" {
+        if !Text::new(&solver)
+            .map_err(|_| invalid_settings())?
+            .equals("svd")
+        {
             return Err(error(Error::new(
                 "invalid_config",
                 "solver",
@@ -177,21 +197,22 @@ fn space(standardized: bool) -> Space {
 }
 
 // 当标签带历史前缀时，原地压紧的目标仍使用快照原有许可，不释放再申请。
-fn labels(
+fn labels<'a>(
     plan: &RidgePlan,
-    data: &mut Snapshot<f64>,
+    data: &'a mut Snapshot<f64>,
     space: Space,
     token: &CancelToken,
-) -> Result<(), Error> {
+) -> Result<Matrix<'a>, Error> {
     let start = Instant::now();
-    let len = plan
-        .labels_in_place(&mut data.values, data.shape[1], space, &token.ctx)?
-        .len();
-    if len < data.values.len() {
-        token.record_copy("ridge_label_tail", len * size_of::<f64>(), start.elapsed());
-        data.values.truncate(len);
+    let matrix = plan.label_matrix(&mut data.values, data.shape[1], space, &token.ctx)?;
+    if data.shape[1] != plan.structure().pred_len {
+        token.record_copy(
+            "ridge_label_tail",
+            size_of_val(matrix.as_slice()),
+            start.elapsed(),
+        );
     }
-    Ok(())
+    Ok(matrix)
 }
 
 #[pyclass(name = "Ridge", module = "industrytslib_rs._native", frozen)]
@@ -201,14 +222,15 @@ struct PyRidge {
 }
 
 impl PyRidge {
-    fn read(
+    fn checked_array<'a, 'py>(
         &self,
-        value: &Bound<'_, PyAny>,
+        value: &'a Bound<'py, PyAny>,
         columns: &Bound<'_, PyAny>,
         labels: bool,
         copy: bool,
         token: &CancelToken,
-    ) -> PyResult<Snapshot<f64>> {
+    ) -> PyResult<&'a Array<'py>> {
+        token.ctx.check().map_err(error)?;
         let plan = self.model.plan();
         let spec = plan.structure();
         let (field, axis, expected) = if labels {
@@ -236,7 +258,8 @@ impl PyRidge {
         {
             return Err(shape_error(field, "时间步或通道数与模型结构不匹配"));
         }
-        snapshot(array, copy, token)
+        require_copy(copy)?;
+        Ok(array)
     }
 
     fn weights<'py>(&self, py: Python<'py>, coefficients: bool) -> PyResult<Array<'py>> {
@@ -323,17 +346,15 @@ impl PyRidge {
         if current_y != y_shape || current_y[2] != plan.structure().target_columns.len() {
             return Err(shape_error("targets", "配置预检后标签形状与计划不匹配"));
         }
-        let mut design = snapshot(x, copy, &token)?;
-        let mut target = snapshot(y, copy, &token)?;
+        let workspace = plan.fit_bytes(current_x[0]).map_err(error)?;
+        let mut permit = reserve_batch(&token, &[x, y], workspace)?;
+        let mut design = snapshot_with(x, &token, |n| permit.split_off(n))?;
+        let mut target = snapshot_with(y, &token, |n| permit.split_off(n))?;
         let model = compute(py, &token, |ctx| {
-            // 已标准化且无历史前缀时，fit 会校验矩阵的有限性，无需再扫描一次。
-            if !standardized {
-                plan.design_in_place(&mut design.values, Space::Raw, ctx)?;
-            }
-            if !standardized || target.shape[1] != plan.structure().pred_len {
-                labels(&plan, &mut target, space(standardized), &token)?;
-            }
-            plan.fit(&design.values, &target.values, ctx)
+            let space = space(standardized);
+            let design = plan.design_matrix(&mut design.values, space, ctx)?;
+            let labels = labels(&plan, &mut target, space, &token)?;
+            plan.fit_reserved(design, labels, ctx, Some(permit))
         })?;
         Ok(Self { model, token })
     }
@@ -370,11 +391,12 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
+        token.ctx.check().map_err(error)?;
+        let package_id = Text::new(package_id)?;
         let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
-        let package_id = package_id.extract::<&str>()?;
         let _id = token.ctx.reserve(package_id.len()).map_err(error)?;
         let start = Instant::now();
-        let package_id = package_id.to_owned();
+        let package_id = package_id.owned();
         token.record_copy("ridge_package_id", package_id.len(), start.elapsed());
         let path = path.extract::<PathBuf>()?;
         crate::package::publish(py, token, &path, ID, move |ctx, staged| {
@@ -392,24 +414,22 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<Array<'py>> {
         let token = token.unwrap_or(&self.token);
-        let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
-        let mut data = self.read(windows, columns, false, copy, token)?;
+        let array = self.checked_array(windows, columns, false, copy, token)?;
+        let rows = array.shape()[0];
+        let workspace = self
+            .model
+            .prediction_bytes(rows, &token.ctx)
+            .map_err(error)?;
+        let mut permit = reserve_batch(token, &[array], workspace)?;
+        let mut data = snapshot_with(array, token, |n| permit.split_off(n))?;
         let plan = self.model.plan();
         let spec = plan.structure();
-        let shape = [data.shape[0], spec.pred_len, spec.target_columns.len()];
+        let shape = [rows, spec.pred_len, spec.target_columns.len()];
         let py = windows.py();
         let output = compute(py, token, |ctx| {
-            if !standardized && original_units {
-                return self.model.predict_flat(plan.columns(), &data.values, ctx);
-            }
-            if !standardized {
-                plan.design_in_place(&mut data.values, Space::Raw, ctx)?;
-            }
-            if original_units {
-                self.model.predict_original_units(&data.values, ctx)
-            } else {
-                self.model.predict_standardized(&data.values, ctx)
-            }
+            let design = plan.design_matrix(&mut data.values, space(standardized), ctx)?;
+            self.model
+                .predict_reserved(design, original_units, ctx, permit)
         })?;
         ridge_view(py, output, &shape)
     }
@@ -424,13 +444,18 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<Array<'py>> {
         let token = token.unwrap_or(&self.token);
-        let _model = self.model.borrow_model(&token.ctx).map_err(error)?;
-        let mut data = self.read(array, columns, target, copy, token)?;
+        let array = self.checked_array(array, columns, target, copy, token)?;
+        let model = self.model.borrowed_bytes(&token.ctx).map_err(error)?;
+        let mut permit = reserve_batch(token, &[array], model)?;
+        let mut data = snapshot_with(array, token, |n| permit.split_off(n))?;
         let plan = self.model.plan();
         let py = array.py();
         compute(py, token, |ctx| {
             if target {
-                labels(plan, &mut data, space(standardized), token)
+                let matrix = labels(plan, &mut data, space(standardized), token)?;
+                let len = matrix.as_slice().len();
+                data.values.truncate(len);
+                Ok(())
             } else {
                 plan.design_in_place(&mut data.values, space(standardized), ctx)
             }

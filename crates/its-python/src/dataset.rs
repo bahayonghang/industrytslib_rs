@@ -3,8 +3,7 @@ mod arrow;
 mod batch;
 mod source;
 
-use crate::{CancelToken, buffer, compute, error};
-use arrow::Chunks;
+use crate::{CancelToken, buffer, compute, error, text::Text};
 use batch::{DatasetBatch, DatasetPartition};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_data::Snapshot;
@@ -14,6 +13,7 @@ use pyo3::{
     types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use self_cell::self_cell;
+use source::Chunks;
 use std::{sync::Arc, time::Instant};
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -102,7 +102,10 @@ fn plan_bytes<T>(names: &Bound<'_, PyAny>, field: &'static str) -> PyResult<usiz
 fn plan_columns<T>(names: &Bound<'_, PyAny>, make: impl Fn(Column) -> T) -> PyResult<Vec<T>> {
     let mut columns = Vec::with_capacity(names.len()?);
     for name in names.try_iter()? {
-        columns.push(make(Column::new(SOURCE, name?.extract::<&str>()?)));
+        columns.push(make(Column {
+            source: SOURCE.into(),
+            signal: Text::new(&name?)?.owned(),
+        }));
     }
     Ok(columns)
 }
@@ -141,7 +144,7 @@ impl Action {
         index(ctx, &plan.targets, "targets", |c| &c.signal)?;
         for column in plan.features.iter().map(|f| &f.column).chain(&plan.targets) {
             ctx.check()?;
-            if column.source != SOURCE || projection.position(columns, &column.signal).is_none() {
+            if column.source != SOURCE || !projection.contains(columns, &column.signal) {
                 return Err(Error::new(
                     "invalid_dataset",
                     "signal",
@@ -206,20 +209,26 @@ impl<'py> Source<'py> {
     }
 
     fn arrow(self) -> PyResult<PyDataset> {
-        let time = self.time.extract::<&str>()?;
-        let available = self
-            .available
-            .as_ref()
-            .map(|v| v.extract::<&str>())
-            .transpose()?;
+        let time = Text::new(&self.time)?;
+        let available = self.available.as_ref().map(Text::new).transpose()?;
         let request = Request::parse(&self.plan)?;
-        let chunks = arrow::read(
-            &self.data,
-            &request.columns,
-            time,
-            available,
-            &request.token,
-        )?;
+        let chunks = {
+            let bytes = time.len().saturating_add(available.map_or(0, Text::len));
+            let _fields = request.token.ctx.reserve(bytes).map_err(error)?;
+            let start = Instant::now();
+            let time = time.owned();
+            let available = available.map(Text::owned);
+            request
+                .token
+                .record_copy("config_names", bytes, start.elapsed());
+            arrow::read(
+                &self.data,
+                &request.columns,
+                &time,
+                available.as_deref(),
+                &request.token,
+            )?
+        };
         request.build(self.data.py(), chunks)
     }
 }
@@ -333,8 +342,7 @@ impl Request {
             _names,
         } = self;
         let (index, permit) = compute(py, &token, |ctx| {
-            let snapshot = source::freeze(&chunks.items, &columns, step_ms, &token)?;
-            drop(chunks);
+            let snapshot = source::freeze(chunks, &columns, step_ms, &token)?;
             drop(columns);
             drop(_names);
             // 两个独立的借用层使 SDK 可以复用窗口索引，不在每批重复拟合或反序列化。
@@ -380,16 +388,14 @@ impl PyDataset {
         let valid =
             take(&source.plan, "valid")?.ok_or_else(|| error(invalid("valid", "缺少有效掩码")))?;
         let request = Request::parse(&source.plan)?;
-        let chunk = source::Chunk::numpy(
+        let chunks = Chunks::numpy(
             &source.data,
             &valid,
             &source.time,
             source.available.as_ref(),
-            request.columns.len(),
+            &request.columns,
             &request.token,
         )?;
-        let mut chunks = Chunks::default();
-        chunks.push(chunk, &request.token)?;
         request.build(source.data.py(), chunks)
     }
 

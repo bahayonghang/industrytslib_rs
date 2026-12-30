@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::buffer::{Snapshot, check_names, input, names, require_copy, snapshot_with, view};
-use crate::{CancelToken, compute, error};
+use crate::{CancelToken, compute, error, text::Text};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
 type Batch<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>);
@@ -302,7 +302,7 @@ impl PyDLinear {
             if !key.is_exact_instance_of::<PyString>() {
                 return Err(incompatible());
             }
-            keys = keys.saturating_add(key.extract::<&str>().map_err(|_| incompatible())?.len());
+            keys = keys.saturating_add(Text::new(&key).map_err(|_| incompatible())?.len());
         }
         let (metadata, scratch) =
             workspace::construction(plan.config(), weights.len(), keys).map_err(error)?;
@@ -331,7 +331,7 @@ impl PyDLinear {
             // 张量的形状已计入参数表，归还快照阶段借用的临时额度。
             prepaid.merge(data._shape).map_err(error)?;
             let start = Instant::now();
-            let name = key.extract::<String>().map_err(|_| incompatible())?;
+            let name = Text::new(&key).map_err(|_| incompatible())?.owned();
             token.record_copy("parameter_names", name.len(), start.elapsed());
             parameters.insert(name, value);
         }

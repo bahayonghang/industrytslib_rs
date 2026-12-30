@@ -1,21 +1,14 @@
 //! 选列顺序决定差分列次序；检测结果则按输入列次序追加。未选列保留原位。
 
-use super::{Preprocessor, invalid};
-use crate::error;
-use its_core::{Error, MemoryPermit};
+use super::{Computed, Preprocessor, invalid};
+use crate::{compute, error, text::Text};
+use its_core::Error;
 use its_preprocess::{CleanStep, Cleaned, DifferenceInfo, Point, Transform};
 use pyo3::{
     prelude::*,
     types::{PyDict, PyFloat, PyInt, PyList, PyString},
 };
 use std::time::Instant;
-
-pub(super) struct Batch {
-    pub inputs: Vec<Vec<Option<f64>>>,
-    pub times: Option<Vec<i64>>,
-    pub rows: usize,
-    pub permit: MemoryPermit,
-}
 
 pub(super) enum Output {
     Causal(Vec<Point>, Option<DifferenceInfo>),
@@ -66,8 +59,8 @@ const SCORE: &str = "_outlier_score";
 
 impl Preprocessor {
     /// 只读列元数据。按输入列反查生成列的来源，避免为每列拼接或复制长名称。
-    fn check_columns(&self, data: &Bound<'_, PyDict>) -> PyResult<usize> {
-        let difference;
+    fn check_columns(&self, data: &Bound<'_, PyDict>) -> PyResult<(usize, usize)> {
+        let mut difference = String::new();
         let suffixes: &[&str] = match &self.plan.steps()[0] {
             CleanStep::Causal(Transform::Difference {
                 order,
@@ -79,7 +72,7 @@ impl Preprocessor {
             CleanStep::Iqr { .. } | CleanStep::ZScore { .. } => &[FLAG, SCORE],
             _ => &[],
         };
-        let selected = |name: &str| self.index.position(&self.columns, name).is_some();
+        let selected = |name: Text<'_>| self.index.position(&self.columns, name).is_some();
         let mut found = 0;
         let mut rows = None;
         for (key, column) in data.iter() {
@@ -88,7 +81,7 @@ impl Preprocessor {
             if !key.is_exact_instance_of::<PyString>() {
                 return Err(shape());
             }
-            let name = key.extract::<&str>().map_err(|_| shape())?;
+            let name = Text::new(&key).map_err(|_| shape())?;
             let len = column.cast::<PyList>().map_err(|_| shape())?.len();
             if name.is_empty() || len == 0 || *rows.get_or_insert(len) != len {
                 return Err(shape());
@@ -96,7 +89,7 @@ impl Preprocessor {
             found += usize::from(selected(name));
             if suffixes
                 .iter()
-                .any(|suffix| name.strip_suffix(*suffix).is_some_and(selected))
+                .any(|suffix| name.strip_suffix(suffix).is_some_and(selected))
             {
                 return Err(error(invalid("columns", "结果列与已有列重名")));
             }
@@ -104,19 +97,19 @@ impl Preprocessor {
         if found != self.columns.len() {
             return Err(shape());
         }
-        rows.ok_or_else(shape)
+        Ok((rows.ok_or_else(shape)?, difference.len()))
     }
 
-    pub(super) fn snapshot<'py>(
+    pub(super) fn process<'py>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyDict>,
         times: Option<&Bound<'py, PyList>>,
-    ) -> PyResult<(Frame<'py>, Batch)> {
+    ) -> PyResult<(Frame<'py>, Computed)> {
         let start = Instant::now();
         let ctx = &self.token.ctx;
         ctx.check().map_err(error)?;
-        let rows = self.check_columns(data)?;
+        let (rows, diff_suffix) = self.check_columns(data)?;
         if times.is_some_and(|axis| axis.len() != rows) {
             return Err(shape());
         }
@@ -136,40 +129,32 @@ impl Preprocessor {
                 recheck |= !tick.is_exact_instance_of::<PyInt>();
                 ticks.push(tick.extract::<i64>().map_err(|_| shape())?);
             }
-            if recheck && (axis.len() != rows || self.check_columns(data)? != rows) {
+            if recheck && (axis.len() != rows || self.check_columns(data)?.0 != rows) {
                 return Err(shape());
             }
             Some(ticks)
         } else {
             None
         };
-        self.plan
-            .interpolation_axis(times.as_deref())
-            .map_err(error)?;
-        let count = self.columns.len();
-        let mut slots = count.saturating_mul(rows);
-        for i in 0..count {
-            if i.is_multiple_of(1024) {
-                ctx.check().map_err(error)?;
-            }
-            slots = slots.saturating_add(self.progress.prefix(i).len());
-        }
-        let bytes = slots
-            .saturating_mul(size_of::<Option<f64>>())
-            .saturating_add(count.saturating_mul(size_of::<Vec<Option<f64>>>()))
-            .saturating_add(axis_bytes);
-        let permit = ctx.resize(axis_permit, bytes).map_err(error)?;
+        let axis = times
+            .as_deref()
+            .filter(|_| self.plan.steps()[0].requires_time())
+            .map(|axis| (axis, &axis_permit));
+        let clean = self.plan.prepare_columns(ctx, axis).map_err(error)?;
+        let total = self
+            .progress
+            .rows
+            .checked_add(rows)
+            .ok_or_else(|| error(invalid("rows", "累计行数溢出")))?;
+        let (permit, bytes) = self.reserve_batch(rows, diff_suffix).map_err(error)?;
         let frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
         };
-        let difference = matches!(
-            self.plan.steps()[0],
-            CleanStep::Causal(Transform::Difference { .. })
-        );
+        let difference = diff_suffix != 0;
         for (key, column) in data.iter() {
             ctx.check().map_err(error)?;
-            let name = key.extract::<&str>().map_err(|_| shape())?;
+            let name = Text::new(&key).map_err(|_| shape())?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
             let selected = self.index.position(&self.columns, name).is_some();
             if !selected {
@@ -194,7 +179,7 @@ impl Preprocessor {
                 frame.missing.set_item(key, py.None())?;
             }
         }
-        let mut inputs = Vec::with_capacity(count);
+        let mut inputs = Vec::with_capacity(self.columns.len());
         for (i, name) in self.columns.iter().enumerate() {
             ctx.check().map_err(error)?;
             let column = frame.values.get_item(name)?.ok_or_else(shape)?;
@@ -214,16 +199,11 @@ impl Preprocessor {
             inputs.push(input);
         }
         self.token
-            .record_copy("preprocess_columns", bytes, start.elapsed());
-        Ok((
-            frame,
-            Batch {
-                inputs,
-                times,
-                rows,
-                permit,
-            },
-        ))
+            .record_copy("preprocess_columns", bytes + axis_bytes, start.elapsed());
+        let computed = compute(py, &self.token, |ctx| {
+            self.run(ctx, inputs, total, permit, clean)
+        })?;
+        Ok((frame, computed))
     }
 }
 
@@ -297,7 +277,7 @@ impl<'py> Frame<'py> {
             Output::Clean(clean, _) if !clean.detections().is_empty() => {
                 for key in self.values.keys().iter() {
                     ctx.check().map_err(error)?;
-                    let name = key.extract::<&str>()?;
+                    let name = Text::new(&key).map_err(|_| shape())?;
                     let Some(i) = processor.index.position(columns, name) else {
                         continue;
                     };
@@ -306,9 +286,8 @@ impl<'py> Frame<'py> {
                     };
                     let detection = &clean.detections()[0];
                     // 直接构造 Python 结果键，values 和 missing 复用同一个对象。
-                    let base = PyString::new(py, name);
-                    let flag = base.add(FLAG)?;
-                    let score = base.add(SCORE)?;
+                    let flag = key.add(FLAG)?;
+                    let score = key.add(SCORE)?;
                     self.values
                         .set_item(&flag, PyList::new(py, detection.flags.iter().copied())?)?;
                     self.values
