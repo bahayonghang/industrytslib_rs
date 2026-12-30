@@ -73,25 +73,19 @@ impl Preprocessor {
         })
     }
 
-    // 时间轴已有独立许可。复制统计只含输入，整批许可还要覆盖结果和执行峰值。
-    fn reserve_batch(
-        &self,
-        rows: usize,
-        diff_suffix: usize,
-    ) -> Result<(MemoryPermit, usize), Error> {
+    // 时间轴已有独立许可。整批许可还要覆盖结果和执行峰值。
+    fn reserve_batch(&self, rows: usize, diff_suffix: usize) -> Result<MemoryPermit, Error> {
         let ctx = &self.token.ctx;
         let step = &self.plan.steps()[0];
         let count = self.columns.len();
         let online = self.mode == Mode::Online;
         let headers = count.saturating_mul(size_of::<Vec<Option<f64>>>());
-        let mut input = headers;
         let mut work = headers.saturating_add(count.saturating_mul(size_of::<Output>()));
         if online {
             work = work.saturating_add(self.progress.next_bytes(ctx, step, count, rows)?);
         }
         if let CleanStep::Causal(transform) = step {
             let column = rows.saturating_mul(size_of::<Option<f64>>());
-            input = input.saturating_add(column.saturating_mul(count));
             // 每列生成的 Point 不小于原观测。最后一列计算时仍持有该列输入，
             // 写差分信息前已释放它；此前各列只保留 Point 和差分名。
             let points = rows.saturating_mul(size_of::<Point>());
@@ -117,13 +111,12 @@ impl Preprocessor {
                 let len = rows.saturating_add(self.progress.prefix(index).len());
                 let (result, temporary) = self.plan.batch_bytes(ctx, len)?;
                 // 结果直接接管含历史前缀的输入，不再给同一块分配计费。
-                input = input.saturating_add(len.saturating_mul(size_of::<Option<f64>>()));
                 work = work.saturating_add(result);
                 scratch = scratch.max(temporary);
             }
             work = work.saturating_add(scratch);
         }
-        Ok((ctx.reserve(work)?, input))
+        ctx.reserve(work)
     }
 
     fn run(

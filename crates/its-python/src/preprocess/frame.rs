@@ -8,7 +8,6 @@ use pyo3::{
     prelude::*,
     types::{PyDict, PyFloat, PyInt, PyList, PyString},
 };
-use std::time::Instant;
 
 pub(super) enum Output {
     Causal(Vec<Point>, Option<DifferenceInfo>),
@@ -121,7 +120,7 @@ impl Preprocessor {
         let times = if let Some(axis) = times {
             // __index__ 可重入并改变列表或输入表。始终只读已准入的行数，
             // 非内建整数转换后重新核对模式；普通整数轴无需再次扫描列头。
-            let start = Instant::now();
+            let mut copy = self.token.copying("preprocess_times");
             let mut ticks = Vec::with_capacity(rows);
             let mut recheck = false;
             for row in 0..rows {
@@ -130,11 +129,9 @@ impl Preprocessor {
                 }
                 let tick = axis.get_item(row).map_err(|_| shape())?;
                 recheck |= !tick.is_exact_instance_of::<PyInt>();
-                ticks.push(tick.extract::<i64>().map_err(|_| shape())?);
+                copy.push(&mut ticks, tick.extract::<i64>().map_err(|_| shape())?);
             }
-            // 即使随后的轴校验或观测准入失败，已取得的快照也应可见。
-            self.token
-                .record_copy("preprocess_times", axis_bytes, start.elapsed());
+            drop(copy);
             if recheck && (axis.len() != rows || self.check_columns(data)?.0 != rows) {
                 return Err(shape());
             }
@@ -152,7 +149,7 @@ impl Preprocessor {
             .rows
             .checked_add(rows)
             .ok_or_else(|| error(invalid("rows", "累计行数溢出")))?;
-        let (permit, bytes) = self.reserve_batch(rows, diff_suffix).map_err(error)?;
+        let permit = self.reserve_batch(rows, diff_suffix).map_err(error)?;
         let detect = matches!(
             self.plan.steps()[0],
             CleanStep::Iqr { .. } | CleanStep::ZScore { .. }
@@ -161,7 +158,6 @@ impl Preprocessor {
         let order = ctx
             .reserve(count.saturating_mul(size_of::<(Bound<'_, PyAny>, usize)>()))
             .map_err(error)?;
-        let start = Instant::now();
         let mut frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
@@ -198,6 +194,7 @@ impl Preprocessor {
                 frame.missing.set_item(key, mask)?;
             }
         }
+        let mut copy = self.token.copying("preprocess_columns");
         let mut inputs = Vec::with_capacity(self.columns.len());
         for (i, name) in self.columns.iter().enumerate() {
             ctx.check().map_err(error)?;
@@ -209,16 +206,16 @@ impl Preprocessor {
             let prefix = self.progress.prefix(i);
             let mut input = Vec::with_capacity(prefix.len() + rows);
             input.extend(prefix.iter().map(|x| x.map(f64::from_bits)));
+            copy.add(size_of_val(input.as_slice()));
             for (row, value) in list.iter().enumerate() {
                 if row.is_multiple_of(1024) {
                     ctx.check().map_err(error)?;
                 }
-                input.push(number(&value)?);
+                copy.push(&mut input, number(&value)?);
             }
-            inputs.push(input);
+            copy.push(&mut inputs, input);
         }
-        self.token
-            .record_copy("preprocess_columns", bytes, start.elapsed());
+        drop(copy);
         let computed = compute(py, &self.token, |ctx| {
             self.run(ctx, inputs, total, permit, clean)
         })?;

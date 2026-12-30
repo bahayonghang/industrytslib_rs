@@ -1,11 +1,11 @@
 //! 分区仅保存索引范围，取下一批时才请 SDK 还原可见版本及其监督标签。
 use super::{Store, invalid};
-use crate::{buffer::view, compute, error};
+use crate::{buffer::view, compute, context::CopyProgress, error};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_dataset::{Cell, Partition};
 use numpy::PyArrayDyn;
 use pyo3::prelude::*;
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc};
 
 #[pyclass(frozen, module = "industrytslib_rs.dataset")]
 pub(super) struct DatasetPartition {
@@ -84,6 +84,7 @@ impl Dense {
         shape: [usize; 3],
         ctx: &RunContext,
         output: &mut MemoryPermit,
+        copy: &mut CopyProgress<'_>,
     ) -> Result<Self, Error> {
         let data_permit = output.split_off(cells.len() * size_of::<f64>())?;
         let valid_permit = output.split_off(cells.len() * size_of::<bool>())?;
@@ -95,6 +96,7 @@ impl Dense {
                 values.push(cell.value.unwrap_or_default());
                 valid.push(cell.valid());
             }
+            copy.add(chunk.len() * Self::CELL_BYTES);
         }
         Ok(Self {
             values,
@@ -124,21 +126,22 @@ impl DatasetBatches {
             let cfg = data.config();
             let (batch, mut output) =
                 data.batch_for_export(self.range.start..end, Dense::CELL_BYTES)?;
-            let bytes = output.bytes();
-            let start = Instant::now();
+            let mut copy = token.copying("dataset_batch_to_numpy");
             let inputs = Dense::extract(
                 batch.history(),
                 [count, cfg.history, cfg.features.len()],
                 ctx,
                 &mut output,
+                &mut copy,
             )?;
             let labels = Dense::extract(
                 batch.labels(),
                 [count, cfg.horizon, cfg.targets.len()],
                 ctx,
                 &mut output,
+                &mut copy,
             )?;
-            token.record_copy("dataset_batch_to_numpy", bytes, start.elapsed());
+            drop(copy);
             let (anchors, permit) = batch.into_anchors()?;
             Ok((anchors, permit, inputs, labels))
         })?;

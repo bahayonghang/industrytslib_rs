@@ -7,7 +7,6 @@ use its_data::{Observation, Scan, Signal, Snapshot, SnapshotBuilder};
 use numpy::{Element, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use sha2::{Digest, Sha256};
-use std::time::Instant;
 
 pub(super) fn array<T: Element + Copy + 'static>(
     obj: &Bound<'_, PyAny>,
@@ -276,13 +275,18 @@ pub(super) fn freeze(
     let bytes = columns.len() * size_of::<Option<f64>>();
     let mut index = 0;
     for chunk in &items {
-        let begin = Instant::now();
+        let reason = match chunk.values {
+            Values::Matrix(..) => "dataset_matrix_to_rows",
+            Values::Columns(..) => "arrow_columns_to_rows",
+        };
+        let mut copy = token.copying(reason);
         let rows = chunk.time.values.values.len();
         for row in 0..rows {
             let (sample_at, available_at) = chunk.timestamps(row)?;
             let values = (0..columns.len())
                 .map(|col| chunk.values.get(row, col))
                 .collect();
+            copy.add(bytes);
             builder.push(Observation {
                 sample_id: index,
                 revision_id: 0,
@@ -295,11 +299,6 @@ pub(super) fn freeze(
             })?;
             index += 1;
         }
-        let reason = match chunk.values {
-            Values::Matrix(..) => "dataset_matrix_to_rows",
-            Values::Columns(..) => "arrow_columns_to_rows",
-        };
-        token.record_copy(reason, rows * bytes, begin.elapsed());
     }
     builder.finish()
 }

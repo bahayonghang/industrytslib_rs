@@ -17,6 +17,34 @@ struct CopyCost {
     elapsed: Duration,
 }
 
+/// 可中断的转换只记实际写入量。出错或取消也结算已写前缀，不把预留量当成复制量。
+pub(crate) struct CopyProgress<'a> {
+    token: &'a CancelToken,
+    reason: &'static str,
+    start: Instant,
+    bytes: usize,
+}
+
+impl CopyProgress<'_> {
+    pub(crate) fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+
+    pub(crate) fn push<T>(&mut self, output: &mut Vec<T>, value: T) {
+        output.push(value);
+        self.add(size_of::<T>());
+    }
+}
+
+impl Drop for CopyProgress<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.token
+                .record_copy(self.reason, self.bytes, self.start.elapsed());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counters {
     copies: BTreeMap<&'static str, CopyCost>,
@@ -67,6 +95,15 @@ impl CancelToken {
         let state = PyBytes::new(py, bytes);
         self.record_copy(reason, bytes.len(), start.elapsed());
         self.deliver(state)
+    }
+
+    pub(crate) fn copying(&self, reason: &'static str) -> CopyProgress<'_> {
+        CopyProgress {
+            token: self,
+            reason,
+            start: Instant::now(),
+            bytes: 0,
+        }
     }
 
     pub(crate) fn record_copy(&self, reason: &'static str, bytes: usize, elapsed: Duration) {

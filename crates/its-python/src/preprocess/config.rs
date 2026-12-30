@@ -1,7 +1,7 @@
 //! 只翻译公开参数名。步骤的数值约束和是否允许在线执行由 SDK 判定。
 
 use super::invalid;
-use crate::{CancelToken, buffer, error, scalar, text::Text};
+use crate::{CancelToken, buffer, context::CopyProgress, error, scalar, text::Text};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
 use pyo3::{
@@ -10,7 +10,6 @@ use pyo3::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::time::Instant;
 
 #[pyfunction]
 pub(super) fn check_preprocess_keywords(options: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -43,7 +42,11 @@ fn number(item: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
 }
 
 // 按内建布局冻结引用，不调用列表或元组子类的迭代器。数值只转换一次。
-fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Vec<f64>, MemoryPermit)> {
+fn weights(
+    value: &Bound<'_, PyAny>,
+    ctx: &RunContext,
+    copy: &mut CopyProgress<'_>,
+) -> PyResult<(Vec<f64>, MemoryPermit)> {
     let list = value.cast::<PyList>().ok();
     let len = match list {
         Some(list) => list.len(),
@@ -62,6 +65,7 @@ fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Vec<f64>, Me
     let frozen;
     let items = if let Some(list) = list {
         frozen = list.to_tuple();
+        copy.add(refs);
         &frozen
     } else {
         value.cast::<PyTuple>()?
@@ -71,7 +75,7 @@ fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Vec<f64>, Me
         if i.is_multiple_of(4096) {
             ctx.check().map_err(error)?;
         }
-        values.push(number(&item, "weights")?);
+        copy.push(&mut values, number(&item, "weights")?);
     }
     Ok((values, storage))
 }
@@ -114,13 +118,14 @@ fn inferred_columns(
         bytes = bytes.saturating_add(Text::new(&key)?.len());
     }
     let permit = ctx.resize(permit, bytes).map_err(error)?;
-    let start = Instant::now();
+    let mut copy = token.copying("config_names");
     let mut columns = Vec::with_capacity(data.len());
     for (key, _) in data.iter() {
         ctx.check().map_err(error)?;
-        columns.push(Text::new(&key)?.owned());
+        let name = Text::new(&key)?.owned();
+        copy.add(name.len());
+        copy.push(&mut columns, name);
     }
-    token.record_copy("config_names", bytes, start.elapsed());
     Ok((columns, permit))
 }
 
@@ -204,23 +209,23 @@ impl Config {
         permit
             .merge(ctx.reserve(bytes).map_err(error)?)
             .map_err(error)?;
-        let start = Instant::now();
+        let mut copy = token.copying("preprocess_config");
         let name = name.owned();
         let mut params = Map::new();
         let mut supplied = None;
-        let mut copied = name.len();
+        copy.add(name.len());
         for (key, value) in options.iter() {
             let field = Text::new(&key)?.owned();
-            copied += field.len();
+            copy.add(field.len());
             if field == "weights" {
                 supplied = Some(value);
                 continue;
             }
             let item = scalar_option(&field, &value)?;
-            copied += match &item {
+            copy.add(match &item {
                 Value::String(text) => text.len(),
                 _ => size_of::<Value>(),
-            };
+            });
             params.insert(field, item);
         }
         // 即使显式传 None，也只能由加权移动平均接收此字段。
@@ -231,14 +236,12 @@ impl Config {
             return Err(bad_option());
         }
         let weights = if let Some(value) = supplied.filter(|value| !value.is_none()) {
-            let (values, storage) = weights(&value, ctx)?;
-            copied += storage.bytes();
+            let (values, storage) = weights(&value, ctx, &mut copy)?;
             permit.merge(storage).map_err(error)?;
             Some(values)
         } else {
             None
         };
-        token.record_copy("preprocess_config", copied, start.elapsed());
         Ok(Self {
             columns,
             online,

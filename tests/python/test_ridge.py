@@ -377,6 +377,18 @@ class RidgeTests(unittest.TestCase):
                 self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
                 self.assertEqual(token.used_bytes, 0)
 
+    def test_invalid_scale_charges_only_converted_standardization_entries(self):
+        token = its.CancelToken()
+        x = np.ones((1, 1, 2))
+        with self.assertRaises(its.ConfigurationError):
+            its.Ridge.fit(
+                x, x[:, :, :1], columns=["a", "b"], target_columns=["z"], pred_len=1,
+                mean=[1., 2.], scale=[1., None], fit_range=(0, 1), token=token,
+            )
+        self.assertEqual(token.copies["ridge_transform"]["bytes"], 3 * 8)
+        self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
+        self.assertEqual(token.used_bytes, 0)
+
     def test_config_quota_follows_owned_names_and_transform(self):
         # 预算容纳各一份输入列名和目标列名，但不能再为它们重复收费。
         name = "温" * 16384

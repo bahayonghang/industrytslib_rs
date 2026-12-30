@@ -719,6 +719,40 @@ for name, params in (("outlier_iqr", {"iqr_factor": 1.5}), ("outlier_zscore", {"
             self.assertEqual(stream.dumps(), saved)
         self.assertNotIn("preprocess_columns", token.copies)
 
+    def test_interrupted_copies_account_only_for_written_values(self):
+        def failed_column(row):
+            token = its.CancelToken()
+            plan = its.Preprocessor("impute_forward_fill", columns=["a", "b"], token=token)
+            saved = plan.dumps()
+            second = [2.] * 100_000
+            second[row] = 2**53 + 1
+            with self.assertRaises(its.DataQualityError):
+                plan.transform({"a": [1.] * len(second), "b": second})
+            self.assertEqual(plan.dumps(), saved)
+            cost = token.copies["preprocess_columns"]
+            self.assertEqual(cost["count"], 1)
+            return cost["bytes"]
+
+        first = failed_column(0)
+        self.assertGreaterEqual(first, 100_000 * 16)
+        self.assertEqual(failed_column(1234) - first, 1234 * 16)
+        token = its.CancelToken()
+        plan = its.Preprocessor("impute_forward_fill", columns=["a"], token=token)
+        with self.assertRaises(its.ShapeError):
+            plan.transform({"a": [1.] * 4}, times=[0, 1, None, 3])
+        self.assertEqual(token.copies["preprocess_times"]["bytes"], 16)
+        self.assertNotIn("preprocess_columns", token.copies)
+
+    def test_invalid_weight_keeps_account_of_the_converted_prefix(self):
+        token = its.CancelToken()
+        with self.assertRaises(its.ConfigurationError):
+            its.Preprocessor(
+                "smooth_moving_average", columns=["a"], method="weighted", window_size=100_001,
+                weights=(1.,) * 100_000 + (2**53 + 1,), token=token,
+            )
+        self.assertGreaterEqual(token.copies["preprocess_config"]["bytes"], 800_000)
+        self.assertEqual(token.used_bytes, 0)
+
     def test_bad_batches_do_not_advance_earlier_columns(self):
         stream = its.Preprocessor("impute_forward_fill", columns=["a", "b"])
         stream.transform({"a": [1.0], "b": [2.0]})

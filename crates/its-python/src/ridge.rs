@@ -166,8 +166,8 @@ fn transform_snapshot(
         .checked_mul(2 * size_of::<f64>())
         .ok_or_else(|| shape_error("transform", "标准化快照字节数溢出"))?;
     let permit = token.ctx.reserve(bytes).map_err(error)?;
-    let start = Instant::now();
-    let copy = |values: &Bound<'_, PyAny>, field| -> PyResult<Vec<f64>> {
+    let mut progress = token.copying("ridge_transform");
+    let mut copy = |values: &Bound<'_, PyAny>, field| -> PyResult<Vec<f64>> {
         let mut result = Vec::with_capacity(width);
         // 仅按已计费的维度读取，不采用外部迭代器声明的容量或额外元素。
         for i in 0..width {
@@ -175,7 +175,7 @@ fn transform_snapshot(
                 token.ctx.check().map_err(error)?;
             }
             let item = values.get_item(i).map_err(|_| invalid())?;
-            result.push(parameter(&item, field)?);
+            progress.push(&mut result, parameter(&item, field)?);
         }
         Ok(result)
     };
@@ -184,7 +184,6 @@ fn transform_snapshot(
         scale: copy(&scale, "scale")?,
         fit_range,
     };
-    token.record_copy("ridge_transform", bytes, start.elapsed());
     Ok((transform, permit))
 }
 
@@ -276,18 +275,19 @@ impl PyRidge {
             };
             let bytes = len * size_of::<f64>();
             let permit = ctx.reserve(bytes)?;
-            let start = Instant::now();
+            let mut copy = token.copying("ridge_parameters");
             // SDK 权重按输出分行保存；公开连续快照不得暴露可变模型存储。
             let mut data = Vec::with_capacity(len);
             if coefficients {
                 for row in model.coefficients() {
                     ctx.check()?;
                     data.extend_from_slice(row);
+                    copy.add(size_of_val(&row[..]));
                 }
             } else {
                 data.extend_from_slice(model.intercept());
+                copy.add(bytes);
             }
-            token.record_copy("ridge_parameters", bytes, start.elapsed());
             Ok((data, permit))
         })?;
         token.deliver(view(
