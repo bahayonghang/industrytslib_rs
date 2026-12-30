@@ -155,6 +155,15 @@ impl<'a> Dataset<'a> {
 
     /// 仅保存拟合结果和重建索引所需的配置，不把重叠窗口写入模型包。
     pub fn save(&self) -> Result<SavedDataset, Error> {
+        self.encode(false)
+    }
+
+    /// 跨运行时交付需要同时持有编码与同长度的副本。副本许可随编码一起归还。
+    pub fn save_for_copy(&self) -> Result<SavedDataset, Error> {
+        self.encode(true)
+    }
+
+    fn encode(&self, copy: bool) -> Result<SavedDataset, Error> {
         self.context.check()?;
         let state = Saved {
             version: 1,
@@ -166,7 +175,9 @@ impl<'a> Dataset<'a> {
         let mut len = 0usize;
         serde_json::to_writer(Sink(|chunk: &[u8]| len += chunk.len()), &state)
             .map_err(|_| invalid("fit", "参数编码失败"))?;
-        let permit = self.context.reserve(len)?;
+        let permit = self
+            .context
+            .reserve(if copy { len.saturating_mul(2) } else { len })?;
         let mut bytes = allocated(len)?;
         serde_json::to_writer(&mut bytes, &state).map_err(|_| invalid("fit", "参数编码失败"))?;
         self.context.check()?;

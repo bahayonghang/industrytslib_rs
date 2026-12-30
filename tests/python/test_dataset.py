@@ -113,6 +113,55 @@ class DatasetTest(unittest.TestCase):
         gc.collect()
         self.assertEqual(token.used_bytes, 0)
 
+    def test_batch_admits_delivery_before_reconstructing_windows(self):
+        def make(token):
+            return its.Dataset.from_numpy(
+                np.arange(768, dtype=float).reshape(-1, 1), valid=np.ones((768, 1), dtype=bool),
+                time=np.arange(768, dtype=np.int64), columns=["x"], features=["x"], targets=["x"],
+                step_ms=1, history=128, horizon=128, train_end=512, validation_end=640, token=token,
+            )
+
+        token = its.CancelToken()
+        data = make(token)
+        batch = next(data.train.batches(257))
+        self.assertEqual(batch.labels.shape, (257, 128, 1))
+        np.testing.assert_array_equal(batch.labels[-1, :, 0], np.arange(384, 512))
+        anchors = batch.anchors[::2]
+        del data, batch
+        gc.collect()
+        np.testing.assert_array_equal(anchors, np.arange(127, 384, 2))
+        self.assertEqual(token.used_bytes, 257 * 8)
+
+        tight = its.CancelToken(memory_bytes=token.peak_bytes - 1)
+        data = make(tight)
+        before = tight.used_bytes, tight.peak_bytes
+        with self.assertRaises(its.ResourceError):
+            next(data.train.batches(257))
+        self.assertEqual((tight.used_bytes, tight.peak_bytes), before)
+        self.assertNotIn("dataset_batch_to_numpy", tight.copies)
+        self.assertEqual(next(data.train.batches(1)).anchors.tolist(), [127])
+
+    def test_save_reserves_both_escaped_state_buffers_before_encoding(self):
+        name = '"' * 65536
+        args = dict(values=np.arange(6, dtype=float).reshape(-1, 1),
+                    valid=np.ones((6, 1), dtype=bool), time=np.arange(6, dtype=np.int64),
+                    columns=[name], features=[name], targets=[name], step_ms=1, history=1,
+                    horizon=1, train_end=3, validation_end=5)
+        tight = its.CancelToken(memory_bytes=512 << 10)
+        data = its.Dataset.from_numpy(**args, token=tight)
+        before = tight.used_bytes, tight.peak_bytes
+        with self.assertRaises(its.ResourceError):
+            data.save()
+        self.assertEqual((tight.used_bytes, tight.peak_bytes), before)
+        self.assertNotIn("dataset_state_output", tight.copies)
+        self.assertEqual(next(data.train.batches(1)).anchors.tolist(), [0])
+        state = its.Dataset.from_numpy(**args).save()
+        restored = its.Dataset.from_numpy(
+            args["values"], valid=args["valid"], time=args["time"], columns=[name], step_ms=1, state=state
+        )
+        self.assertEqual(restored.features, [name])
+        self.assertEqual(restored.save(), state)
+
     def test_as_of_history_train_only_fit_and_sdk_reload(self):
         args = sample()
         args["available_at"] = args["time"].copy()

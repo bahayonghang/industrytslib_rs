@@ -464,8 +464,8 @@ impl PyDataset {
     /// 保存 SDK 状态。重载时在原入口传 columns、step_ms、state，SDK 核验冻结来源。
     fn save<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let token = &self.store.token;
-        let state = compute(py, token, |_| self.store.data().save())?;
-        let _scratch = token.ctx.reserve(state.len()).map_err(error)?;
+        let state = compute(py, token, |_| self.store.data().save_for_copy())?;
+        token.ctx.check().map_err(error)?;
         let start = Instant::now();
         let bytes = PyBytes::new(py, &state);
         token.record_copy("dataset_state_output", state.len(), start.elapsed());

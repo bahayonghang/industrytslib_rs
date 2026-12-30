@@ -77,9 +77,16 @@ struct Dense {
 }
 
 impl Dense {
-    fn extract(cells: &[Cell], shape: [usize; 3], ctx: &RunContext) -> Result<Self, Error> {
-        let data_permit = ctx.reserve(cells.len() * size_of::<f64>())?;
-        let valid_permit = ctx.reserve(cells.len() * size_of::<bool>())?;
+    const CELL_BYTES: usize = size_of::<f64>() + size_of::<bool>();
+
+    fn extract(
+        cells: &[Cell],
+        shape: [usize; 3],
+        ctx: &RunContext,
+        output: &mut MemoryPermit,
+    ) -> Result<Self, Error> {
+        let data_permit = output.split_off(cells.len() * size_of::<f64>())?;
+        let valid_permit = output.split_off(cells.len() * size_of::<bool>())?;
         let mut values = Vec::with_capacity(cells.len());
         let mut valid = Vec::with_capacity(cells.len());
         for chunk in cells.chunks(1024) {
@@ -115,25 +122,24 @@ impl DatasetBatches {
         let (anchors, permit, x, y) = compute(py, token, |ctx| {
             let data = self.store.data();
             let cfg = data.config();
-            let batch = {
-                let _scratch = ctx.reserve(count * size_of::<usize>())?;
-                let indices: Vec<_> = (self.range.start..end).collect();
-                data.batch(&indices)?
-            };
+            let (batch, mut output) =
+                data.batch_for_export(self.range.start..end, Dense::CELL_BYTES)?;
+            let bytes = output.bytes();
             let start = Instant::now();
-            let permit = ctx.reserve(count * size_of::<i64>())?;
-            let anchors = batch.anchors().to_vec();
             let inputs = Dense::extract(
                 batch.history(),
                 [count, cfg.history, cfg.features.len()],
                 ctx,
+                &mut output,
             )?;
-            let labels =
-                Dense::extract(batch.labels(), [count, cfg.horizon, cfg.targets.len()], ctx)?;
-            let bytes = count * size_of::<i64>()
-                + (batch.history().len() + batch.labels().len())
-                    * (size_of::<f64>() + size_of::<bool>());
+            let labels = Dense::extract(
+                batch.labels(),
+                [count, cfg.horizon, cfg.targets.len()],
+                ctx,
+                &mut output,
+            )?;
             token.record_copy("dataset_batch_to_numpy", bytes, start.elapsed());
+            let (anchors, permit) = batch.into_anchors()?;
             Ok((anchors, permit, inputs, labels))
         })?;
         // 许可逐数组移交，切片不会钉住同批的其余数组、窗口索引或数据源。
