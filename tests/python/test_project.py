@@ -191,6 +191,40 @@ input="windows.json"
                     self.data.write_bytes(json.dumps(data).encode())
                     self.reject('invalid_size', stage='solve', field=field)
 
+    def test_population_fits_the_distinct_floats_before_training_or_solving(self):
+        self.data.unlink()
+        for low, high, count, budget in [
+            (1., 1.0000000000000002, 8, 24),
+            (-1.0000000000000002, -1., 8, 24),
+            (-5e-324, 5e-324, 4, 4),  # 两个非零数和一个零
+            (1., 1.0000000000000002, 2, 4),  # 初代恰好放满，子代不能与父代重复
+        ]:
+            with self.subTest(low=low, high=high, count=count):
+                search = _SEARCH.replace('lower = -1.0', f'lower = {low}').replace('upper = 2.0', f'upper = {high}')
+                search = search.replace('population = 8', f'population = {count}').replace('budget = 24', f'budget = {budget}')
+                self.file.write_bytes((self.project + search).encode())
+                self.reject('invalid_search', field='search.population')
+
+        solver = 'optimization:solver:NSGA2'
+        project = self.project.replace(_RIDGE, solver).replace('"train"', '"zdt1"')
+        self.file.write_bytes(project.encode())
+        path = Path(__file__).resolve().parents[2] / 'evidence/references/zdt1.json'
+        data = json.loads(path.read_bytes())['items'][solver]['synthetic_zdt1_2d']['inputs']
+        data['bounds'] = [[.5, .5000000000000001]] * 2
+        for count, budget in [(8, 24), (4, 8)]:
+            data.update(population=count, evaluations_per_seed=budget)
+            self.data.write_bytes(json.dumps(data).encode())
+            self.reject('invalid_config', stage='solve', field='population')
+
+        # 两列各两个取值，单代允许恰好四个候选。
+        data.update(population=4, evaluations_per_seed=4)
+        self.data.write_bytes(json.dumps(data).encode())
+        limit = 8 << 20
+        response = its.run(self.file, token=its.CancelToken(memory_bytes=limit))
+        self.assertEqual([r['evaluations'] for r in response['outputs']['runs']], [4] * 5)
+        for other in self.native(limit, 0):
+            self.assertEqual(response, other)
+
     def test_solver_errors_locate_the_actual_missing_or_invalid_field(self):
         base = Path(__file__).resolve().parents[2] / 'evidence/references'
         solver = 'optimization:solver:NSGA2'

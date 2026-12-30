@@ -154,6 +154,8 @@ impl Search {
             self.population,
             self.budget,
             ["search.population", "search.budget"],
+            &[[self.lower, self.upper]],
+            invalid,
         )
     }
 
@@ -198,7 +200,9 @@ impl Search {
         };
         let mut config = Config::new(self.budget, self.seed);
         config.exact = true;
-        let report = Nsga2::new(self.population).solve(&mut problem, config, ctx.clone())?;
+        let report = Nsga2::new(self.population)
+            .solve(&mut problem, config, ctx.clone())
+            .map_err(|e| super::solver::proposal_error(e, "search.population"))?;
         ctx.check()?;
         if report.stop != Some(Stop::Budget) || report.stats.committed != self.budget {
             return Err(Error::new(

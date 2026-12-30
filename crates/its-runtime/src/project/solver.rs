@@ -74,11 +74,22 @@ fn coordinates(candidate: &Candidate) -> [f64; 2] {
     [*x, *y]
 }
 
-/// 项目中的两种固定日程都按整代发出，错误须指向各自的配置键。
+// 已校验的有限闭区间。默认去重比较 Gene 的数值，正负零算同一个点。
+fn real_count([lo, hi]: [f64; 2]) -> u128 {
+    let rank = |x: f64| {
+        let magnitude = x.abs().to_bits() as i64;
+        if x < 0. { -magnitude } else { magnitude }
+    };
+    u128::from(rank(hi).abs_diff(rank(lo))) + 1
+}
+
+/// 两种随机初始化项目都按整代发出，固定输入初代则按实际去重结果检查。
 pub(super) fn check_schedule(
     population: usize,
     budget: usize,
     fields: [&str; 2],
+    bounds: &[[f64; 2]],
+    error: fn(&str, &str) -> Error,
 ) -> Result<(), Error> {
     its_opt::Schedule {
         initial: population,
@@ -94,7 +105,29 @@ pub(super) fn check_schedule(
         }
         .into();
         e
-    })
+    })?;
+    // 子代既不能彼此重复，也不能与当前父代重复。无需排除更早的历史事件。
+    let available = bounds
+        .iter()
+        .copied()
+        .map(real_count)
+        .fold(1_u128, u128::saturating_mul);
+    let required = population as u128 * if budget > population { 2 } else { 1 };
+    if available < required {
+        return Err(error(
+            fields[0],
+            "边界内可表示的不同候选不足以按去重规则组成完整种群",
+        ));
+    }
+    Ok(())
+}
+
+// 域容量是必要条件，不保证随机提议一定成功。保留运行期错误码，定位到项目种群参数。
+pub(super) fn proposal_error(mut error: Error, population: &str) -> Error {
+    if error.code == "insufficient_distinct" {
+        error.field = population.into();
+    }
+    error
 }
 
 fn budget(count: usize, seed: u64) -> Config {
