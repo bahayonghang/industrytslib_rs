@@ -48,6 +48,16 @@ pub(super) fn run(id: &str, input: &[u8], ctx: &RunContext, out: &mut Output) ->
     out.write(&frame)
 }
 
+fn observation_error(mut e: Error, name: &str, row: Option<usize>) -> Error {
+    if e.code == "invalid_preprocess" && e.field != "memory_bytes" {
+        e.field = match row {
+            Some(i) => format!("values.{name}[{i}]"),
+            None => format!("values.{name}"),
+        };
+    }
+    e
+}
+
 fn transform_columns(
     frame: &mut Frame<'_>,
     selected: &Selection,
@@ -67,9 +77,12 @@ fn transform_columns(
                 if row.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                let next = state.update(value.as_f64())?.value;
+                let next = state
+                    .update(value.as_f64())
+                    .map_err(|e| observation_error(e, name, Some(row)))?
+                    .value;
                 mask.push(next.is_none());
-                values.push(finite(next)?);
+                values.push(finite(next).map_err(|e| observation_error(e, name, Some(row)))?);
             }
             let info = state.difference_info(name).expect("差分状态具有逐列统计");
             let column = info.differenced_column.clone();
@@ -82,9 +95,12 @@ fn transform_columns(
                 if row.is_multiple_of(1024) {
                     ctx.check()?;
                 }
-                let next = state.update(value.as_f64())?.value;
+                let next = state
+                    .update(value.as_f64())
+                    .map_err(|e| observation_error(e, name, Some(row)))?
+                    .value;
                 mask[row] = next.is_none();
-                *value = finite(next)?;
+                *value = finite(next).map_err(|e| observation_error(e, name, Some(row)))?;
             }
         }
     }
@@ -124,7 +140,14 @@ fn clean_columns(
         .times
         .as_ref()
         .map(|(ticks, permit)| (ticks.as_slice(), permit));
-    let run = plan.prepare_columns(ctx, times)?;
+    let time = &frame.constructor.0.time_column;
+    let run = plan.prepare_columns(ctx, times).map_err(|e| {
+        if e.field == "times" {
+            observation_error(e, time, None)
+        } else {
+            e
+        }
+    })?;
     let (result, scratch) = plan.batch_bytes(ctx, selected.rows)?;
     for &i in &selected.indices {
         // 每次只复制待清洗的一列；SDK 接管结果许可，输出写回快照后释放它。
@@ -140,7 +163,14 @@ fn clean_columns(
                 values[row] = Some(f64::NAN);
             }
         }
-        let output = run(values, &mut permit)?;
+        let output = run(values, &mut permit).map_err(|e| {
+            let column = if e.field == "times" {
+                &frame.constructor.0.time_column
+            } else {
+                name
+            };
+            observation_error(e, column, None)
+        })?;
         if let Some(detection) = output.detections().first() {
             let flag = format!("{name}_outlier_flag");
             let score = format!("{name}_outlier_score");

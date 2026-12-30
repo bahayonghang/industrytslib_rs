@@ -327,6 +327,18 @@ input="windows.json"
             self.reject('invalid_domain', stage='solve', field='X')
             left[column], right[column] = original
 
+    def test_inexact_interpolation_distance_names_the_source_time_column(self):
+        name = 'direct:preprocess:impute_linear'
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        data = json.loads((base / 'synthetic.json').read_bytes())['items'][name]['time']['inputs']
+        data.update(constructor=dict(time_column='ts', missing_threshold=1.), columns=['ts', 'x'],
+                    dtypes=['Int64', 'Float64'], values=dict(ts=[0, 1, 2**53 + 1], x=[1, None, 2]),
+                    missing=dict(ts=[False] * 3, x=[False, True, False]), nan_indices={})
+        data['parameters'].update(columns=['x'], consider_trend=True)
+        self.file.write_bytes(self.project.replace(_RIDGE, name).replace('"train"', '"transform"').encode())
+        self.data.write_bytes(json.dumps(data).encode())
+        self.reject('invalid_preprocess', stage='transform', field='values.ts')
+
     def test_interrupted_result_is_not_published_and_permits_are_released(self):
         token = its.CancelToken()
         path = self.file
