@@ -14,6 +14,7 @@ use pyo3::{
     types::{PyBytes, PyDict, PyList},
 };
 use state::{History, Progress, history_bytes};
+use std::time::Instant;
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Preprocessor>()
@@ -159,10 +160,14 @@ impl Preprocessor {
     #[pyo3(signature = (config, token=None))]
     fn new(py: Python<'_>, config: &str, token: Option<&CancelToken>) -> PyResult<Self> {
         let token = token.cloned().unwrap_or_default();
+        let _input = token.ctx.reserve(config.len()).map_err(error)?;
+        let start = Instant::now();
+        let config = config.to_owned();
+        token.record_copy("preprocess_config", config.len(), start.elapsed());
         compute(py, &token, |ctx| {
             Self::build(
                 token.clone(),
-                Config::parse(ctx, config)?,
+                Config::parse(ctx, &config)?,
                 Progress::default(),
             )
         })
@@ -187,7 +192,11 @@ impl Preprocessor {
 
     fn dumps<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let (bytes, _permit) = compute(py, &self.token, |ctx| self.save(ctx))?;
-        Ok(PyBytes::new(py, &bytes))
+        let start = Instant::now();
+        let state = PyBytes::new(py, &bytes);
+        self.token
+            .record_copy("preprocess_state_output", bytes.len(), start.elapsed());
+        Ok(state)
     }
 
     #[staticmethod]
@@ -199,8 +208,12 @@ impl Preprocessor {
     ) -> PyResult<Self> {
         let token = token.cloned().unwrap_or_default();
         let bytes = state.as_bytes();
+        let _input = token.ctx.reserve(bytes.len()).map_err(error)?;
+        let start = Instant::now();
+        let saved = bytes.to_vec();
+        token.record_copy("preprocess_state_input", bytes.len(), start.elapsed());
         compute(py, &token, |ctx| {
-            let (settings, progress) = Self::restore(ctx, bytes)?;
+            let (settings, progress) = Self::restore(ctx, &saved)?;
             Self::build(token.clone(), settings, progress)
         })
     }

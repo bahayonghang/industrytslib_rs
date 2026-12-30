@@ -55,9 +55,7 @@ pub(crate) fn error(e: Error) -> PyErr {
         value.setattr("code", e.code)?;
         value.setattr("field", e.field)?;
         value.setattr("origin", &e.origin)?;
-        value.setattr("reason", e.reason)?;
-        value.setattr("stage", &e.origin)?;
-        value.setattr("task_id", e.origin)
+        value.setattr("reason", e.reason)
     });
     match attach {
         Ok(()) => exception,

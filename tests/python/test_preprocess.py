@@ -309,6 +309,21 @@ class PreprocessTests(unittest.TestCase):
         with self.assertRaises(its.IndustryTSError):
             its.Preprocessor("impute_forward_fill", columns=["x", "x"])
 
+    def test_checkpoint_transfer_is_charged_and_limited_before_decode(self):
+        token = its.CancelToken()
+        stream = its.Preprocessor("impute_forward_fill", columns=["x"], token=token)
+        stream.transform({"x": [3.5]})
+        state = stream.dumps()
+        self.assertEqual(token.copies["preprocess_state_output"]["bytes"], len(state))
+        tiny = its.CancelToken(memory_bytes=len(state) - 1)
+        with self.assertRaises(its.ResourceError):
+            its.Preprocessor.loads(state, token=tiny)
+        self.assertEqual(tiny.used_bytes, 0)
+        self.assertEqual(tiny.copies, {})
+        resumed = its.Preprocessor.loads(state, token=token)
+        self.assertEqual(token.copies["preprocess_state_input"]["bytes"], len(state))
+        self.assertEqual(resumed.transform({"x": [None]})["values"]["x"], [3.5])
+
     def test_rejects_oversized_weights_before_allocation_and_honors_stop(self):
         with self.assertRaises(its.IndustryTSError) as err:
             its.Preprocessor(

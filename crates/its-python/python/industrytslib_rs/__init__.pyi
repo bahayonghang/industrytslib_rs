@@ -10,8 +10,6 @@ class IndustryTSError(Exception):
     field: str
     origin: str
     reason: str
-    stage: str
-    task_id: str
 
 class ConfigurationError(IndustryTSError): ...
 class DataSourceError(IndustryTSError): ...
