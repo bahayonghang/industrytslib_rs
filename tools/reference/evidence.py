@@ -395,9 +395,7 @@ def issue_paths(root):
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *TICKETS, *ISSUES, ISSUE}
-    if (root / f'runs/{BINDING_ISSUE}.json').is_file():
-        required.add(BINDING_ISSUE)
+    required = {2, 3, *TICKETS, *ISSUES, ISSUE, BINDING_ISSUE}
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')

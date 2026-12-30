@@ -5,10 +5,73 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from evidence import ROOT, inventory, load, save, verify
+from evidence import ROOT, inventory, issue_paths, load, save, verify
 
 
 class BindingTests(unittest.TestCase):
+    def test_deleting_both_binding_files_is_not_a_successful_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for source in (ROOT / 'evidence/issues').glob('*.json'):
+                if source.name != '15.json':
+                    save(root / 'issues' / source.name, {})
+            with self.assertRaisesRegex(ValueError, r'缺少分票记录：\[15\]'):
+                issue_paths(root)
+
+    def test_archived_bindings_reject_mislabelled_sources_and_unbalanced_costs(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        index = load(root / 'issues/15.json')
+        row = next(r for r in index['records'] if r['scenario'] == 'yangquan')
+        native = row['performance']['native']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'issues/15.json'
+            for target, field, substitute, message in (
+                (row, 'client', 'sdk', '来源'),
+                (row, 'branch', 'auto', '分支'),
+                (index['records'][0]['performance']['build'], 'lock_sha256', row['input_sha256'], '源码或锁文件'),
+                (native, 'result_sha256', row['input_sha256'], '原生摘要'),
+                (native, 'reference_output_sha256', row['input_sha256'], '原生摘要'),
+                (row['error'], 'exception_code', 'cancelled', '异常'),
+                (row['performance']['binding_ns'], 1, row['performance']['wall_ns'][1], '调用耗时'),
+            ):
+                with self.subTest(field=field):
+                    original = target[field]
+                    target[field] = substitute
+                    save(path, index)
+                    target[field] = original
+                    with self.assertRaisesRegex(ValueError, message):
+                        verify(path, ids, frozen=root)
+            rows = index['records']
+            for records, message in ((rows[:-1], '分支'), (rows[:-1] + rows[:1], '重复记录')):
+                save(path, dict(index, records=records))
+                with self.assertRaisesRegex(ValueError, message):
+                    verify(path, ids, frozen=root)
+
+    def test_archived_receipts_reject_substituted_extension_exception_or_output(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        index = load(root / 'issues/15.json')
+        measured = load(root / 'runs/15.json')
+        row = next(r for r in index['records'] if r['scenario'] == 'synthetic')
+        case = measured['items'][row['id']][row['branch']]
+        trial = case['trials'][1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'issues/15.json'
+            save(path, index)
+            for target, field, substitute, message in (
+                (trial, 'extension_sha256', row['input_sha256'], '加载的扩展不同'),
+                (trial, 'exception_code', 'cancelled', '各次实测'),
+                (case, 'outputs', {'values': [0]}, '实际结果摘要'),
+            ):
+                with self.subTest(field=field):
+                    original = target[field]
+                    target[field] = substitute
+                    save(Path(directory) / 'runs/15.json', measured)
+                    target[field] = original
+                    with self.assertRaisesRegex(ValueError, message):
+                        verify(path, ids, frozen=root)
+
     def test_sources_pair_fixed_and_seasonal_branches_without_counting_auto(self):
         from bindings import sources
 
