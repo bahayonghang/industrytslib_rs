@@ -231,11 +231,8 @@ impl Preprocessor {
 
     fn dumps<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let (bytes, _permit) = compute(py, &self.token, |ctx| self.save(ctx))?;
-        let start = Instant::now();
-        let state = PyBytes::new(py, &bytes);
         self.token
-            .record_copy("preprocess_state_output", bytes.len(), start.elapsed());
-        Ok(state)
+            .state_bytes(py, "preprocess_state_output", &bytes)
     }
 
     #[staticmethod]

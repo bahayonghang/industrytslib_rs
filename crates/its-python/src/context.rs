@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use its_core::{Error, RunContext};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict};
 
 use crate::error;
 
@@ -49,6 +49,24 @@ impl CancelToken {
             counters: Arc::default(),
             active: Arc::default(),
         }
+    }
+
+    /// 原生计算结束后构造 Python 结果仍会消耗时间，交付前再检查本次请求。
+    pub(crate) fn deliver<T>(&self, value: T) -> PyResult<T> {
+        self.ctx.check().map_err(error)?;
+        Ok(value)
+    }
+
+    pub(crate) fn state_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        reason: &'static str,
+        bytes: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let start = Instant::now();
+        let state = PyBytes::new(py, bytes);
+        self.record_copy(reason, bytes.len(), start.elapsed());
+        self.deliver(state)
     }
 
     pub(crate) fn record_copy(&self, reason: &'static str, bytes: usize, elapsed: Duration) {
@@ -177,8 +195,6 @@ pub(crate) fn compute<T: Send>(
         if let Some(signal) = signal {
             return Err(signal);
         }
-        let value = result.map_err(error)?;
-        token.ctx.check().map_err(error)?;
-        Ok(value)
+        token.deliver(result.map_err(error)?)
     })
 }

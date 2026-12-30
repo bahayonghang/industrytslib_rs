@@ -465,11 +465,7 @@ impl PyDataset {
     fn save<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let token = &self.store.token;
         let state = compute(py, token, |_| self.store.data().save_for_copy())?;
-        token.ctx.check().map_err(error)?;
-        let start = Instant::now();
-        let bytes = PyBytes::new(py, &state);
-        token.record_copy("dataset_state_output", state.len(), start.elapsed());
-        Ok(bytes)
+        token.state_bytes(py, "dataset_state_output", &state)
     }
 
     #[getter]

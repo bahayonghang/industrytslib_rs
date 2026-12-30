@@ -220,12 +220,17 @@ fn freeze(py: Python<'_>, data: Snapshot<f32>) -> PyResult<Array<'_>> {
     view(py, data.values, &data.shape, data.permit)
 }
 
-fn dictionary<'py>(py: Python<'py>, values: Outputs<'_>) -> PyResult<Bound<'py, PyDict>> {
+fn dictionary<'py>(
+    py: Python<'py>,
+    values: Outputs<'_>,
+    token: &CancelToken,
+) -> PyResult<Bound<'py, PyDict>> {
     let result = PyDict::new(py);
     for (name, value) in values.items {
+        token.ctx.check().map_err(error)?;
         result.set_item(name, freeze(py, value)?)?;
     }
-    Ok(result)
+    token.deliver(result)
 }
 
 #[pyclass(name = "DLinear", module = "industrytslib_rs._native")]
@@ -400,7 +405,7 @@ impl PyDLinear {
             let mut work = Workspace::reserve(ctx, capacity)?;
             named(params, token, &mut work)
         })?;
-        dictionary(py, data)
+        dictionary(py, data, token)
     }
 
     fn predict<'py>(
@@ -429,7 +434,7 @@ impl PyDLinear {
             work.reclaim(input)?;
             export(result.values(), token, &mut work)
         })?;
-        freeze(py, data)
+        token.deliver(freeze(py, data)?)
     }
 
     fn step<'py>(
@@ -511,8 +516,8 @@ impl PyDLinear {
             let gradients = named(gradients, token, &mut work)?;
             Ok((step.loss(), arrays, gradients, staged))
         })?;
-        let result = dictionary(py, arrays)?;
-        result.set_item("gradients", dictionary(py, gradients)?)?;
+        let result = dictionary(py, arrays, token)?;
+        result.set_item("gradients", dictionary(py, gradients, token)?)?;
         result.set_item("loss", loss)?;
         token.ctx.check().map_err(error)?;
         self.model = staged.0;

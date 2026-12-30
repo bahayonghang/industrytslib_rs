@@ -290,12 +290,12 @@ impl PyRidge {
             token.record_copy("ridge_parameters", bytes, start.elapsed());
             Ok((data, permit))
         })?;
-        view(
+        token.deliver(view(
             py,
             data,
             if coefficients { &shape } else { &shape[..1] },
             permit,
-        )
+        )?)
     }
 }
 
@@ -431,7 +431,7 @@ impl PyRidge {
             self.model
                 .predict_reserved(design, original_units, ctx, permit)
         })?;
-        ridge_view(py, output, &shape)
+        token.deliver(ridge_view(py, output, &shape)?)
     }
 
     fn matrix<'py>(
@@ -461,7 +461,7 @@ impl PyRidge {
             }
         })?;
         let shape = [data.shape[0], data.values.len() / data.shape[0]];
-        view(py, data.values, &shape, data.permit)
+        token.deliver(view(py, data.values, &shape, data.permit)?)
     }
 
     #[getter]
