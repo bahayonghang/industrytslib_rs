@@ -107,7 +107,7 @@ pub struct Values {
     pub f: Vec<f64>,
     pub g: Vec<f64>,
     pub h: Vec<f64>,
-    pub(crate) permit: Option<crate::protocol::PayloadPermit>,
+    pub(crate) permit: Option<crate::protocol::ValuePermit>,
 }
 impl Clone for Values {
     fn clone(&self) -> Self {

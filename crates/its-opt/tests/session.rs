@@ -79,6 +79,52 @@ fn zdt1_reply_table_follows_the_evaluated_batch_until_handoff() -> Result<()> {
 }
 
 #[test]
+fn unsubmitted_and_committed_values_keep_only_their_own_allocation() -> Result<()> {
+    use std::sync::Arc;
+    let mut task = Zdt1::new([[0., 1.]; 2])?;
+    for commit in [false, true] {
+        let ctx = ctx();
+        let mut session =
+            Nsga2::new(16).start(task.spec().clone(), Config::new(16, 1), ctx.clone())?;
+        let batch = session.ask()?.unwrap();
+        let first = task.evaluate_batch(&batch, session.spec(), &ctx)?;
+        let second = task.evaluate_batch(&batch, session.spec(), &ctx)?;
+        let Outcome::Valid(a) = first[0].outcome.clone() else {
+            panic!()
+        };
+        let Outcome::Valid(b) = second[0].outcome.clone() else {
+            panic!()
+        };
+        assert!(!Arc::ptr_eq(&a, &b));
+        if commit {
+            assert!(session.tell_batch(first)?);
+            let evaluation = session.report().events[0].evaluation.as_ref().unwrap();
+            let Outcome::Valid(values) = &evaluation.outcome else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(values, &a));
+        } else {
+            drop(first);
+        }
+        drop((batch, session));
+        assert!(ctx.used_bytes() >= 16 * size_of::<Reply>());
+        drop(second);
+        let one = size_of::<Values>() + 2 * size_of::<f64>();
+        assert_eq!(ctx.used_bytes(), 2 * one);
+        assert_eq!(a.f, b.f);
+        drop(b);
+        assert_eq!(ctx.used_bytes(), one);
+        assert_eq!(
+            ctx.reserve(ctx.memory_limit()).unwrap_err().code,
+            "resource_exhausted"
+        );
+        drop(a);
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let tiny = RunContext::new(1, None);
     assert!(matches!(
@@ -149,6 +195,7 @@ fn isolated_content_and_reply_keep_their_own_spec_allocations() -> Result<()> {
     drop(session);
     assert!((24000..48000).contains(&context.used_bytes()));
     let columns = reply.columns;
+    drop(reply.outcome);
     assert_eq!(columns.f[0].len(), 24000);
     let copy = columns.as_ref().clone();
     drop(columns);

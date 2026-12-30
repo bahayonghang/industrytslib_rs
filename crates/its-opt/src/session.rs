@@ -328,13 +328,16 @@ impl<S: Solver> AskTell<S> {
                 + 2 * size_of::<Gene>() * spec.variables.len()
                 + width * size_of::<f64>()
                 + size_of::<ContentId>() * 2;
-            let permit = Arc::new(
+            let permit = protocol::BatchPermit::new(
                 self.context.reserve(
                     count
                         .checked_mul(bytes)
+                        .and_then(|n| n.checked_add(size_of::<protocol::BatchPermit>()))
                         .ok_or_else(|| error("resource_exhausted", "batch", "批次字节数溢出"))?,
                 )?,
-            );
+                count,
+                width,
+            )?;
             let workspace = Update::reserve(self, count, population)?;
             let marks = ShardMarks::new(count, &self.context)?;
             let proposals = solver.propose(

@@ -5,7 +5,7 @@ use its_core::MemoryPermit;
 use std::{
     borrow::Cow,
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -90,7 +90,7 @@ impl FrozenSpec {
 pub struct ContentId {
     frozen: Arc<FrozenSpec>,
     x: Arc<[Gene]>,
-    permit: Arc<its_core::MemoryPermit>,
+    permit: Arc<BatchPermit>,
 }
 impl PartialEq for ContentId {
     fn eq(&self, other: &Self) -> bool {
@@ -202,7 +202,7 @@ impl Candidate {
         proposal: Proposal,
         frozen: Arc<FrozenSpec>,
         columns: Arc<Columns>,
-        permit: Arc<its_core::MemoryPermit>,
+        permit: Arc<BatchPermit>,
     ) -> Self {
         Self {
             id,
@@ -226,7 +226,10 @@ impl Candidate {
     pub fn original(&self) -> &[Gene] {
         self.original.as_deref().unwrap_or(self.x())
     }
-    pub fn reply(&self, values: Values) -> Reply {
+    pub fn reply(&self, mut values: Values) -> Reply {
+        if values.permit.is_none() {
+            values.permit = self.content.permit.take_row();
+        }
         self.response(Outcome::Valid(Arc::new(values)))
     }
     pub fn invalid(&self, reason: impl Into<String>) -> Reply {
@@ -262,29 +265,54 @@ pub struct ReplyBatch {
     pub(crate) permit: MemoryPermit,
 }
 
+/// 批量预测开始前取得输出额度。填表失败或放弃计算会归还许可。
+pub struct ReplyBuffer<'a> {
+    ctx: &'a RunContext,
+    permit: MemoryPermit,
+    count: usize,
+}
+
 impl ReplyBatch {
-    /// 在执行逐行计算前预留整张表。数值列由候选发出时的许可覆盖。
     pub fn try_collect(
         ctx: &RunContext,
         replies: impl ExactSizeIterator<Item = Result<Reply>>,
     ) -> Result<Self> {
-        let count = replies.len();
+        Self::reserve(ctx, replies.len())?.fill(replies)
+    }
+
+    pub fn reserve(ctx: &RunContext, count: usize) -> Result<ReplyBuffer<'_>> {
         let bytes = count
             .checked_mul(size_of::<Reply>())
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| crate::error("resource_exhausted", "batch", "回复表字节数溢出"))?;
-        let permit = ctx.reserve(bytes)?;
-        let mut rows = Vec::with_capacity(count);
+        Ok(ReplyBuffer {
+            ctx,
+            permit: ctx.reserve(bytes)?,
+            count,
+        })
+    }
+}
+
+impl ReplyBuffer<'_> {
+    pub fn fill(self, replies: impl Iterator<Item = Result<Reply>>) -> Result<ReplyBatch> {
+        let mut rows = Vec::with_capacity(self.count);
         for reply in replies {
-            if rows.len() == count {
+            if rows.len() == self.count {
                 return Err(crate::error("shape", "batch", "回复行数超过声明容量"));
             }
-            rows.push(reply?);
+            let mut reply = reply?;
+            if let Outcome::Valid(values) = &mut reply.outcome {
+                ValuePermit::retain(values, self.ctx)?;
+            }
+            rows.push(reply);
         }
-        if rows.len() != count {
+        if rows.len() != self.count {
             return Err(crate::error("shape", "batch", "回复行数少于声明容量"));
         }
-        Ok(Self { rows, permit })
+        Ok(ReplyBatch {
+            rows,
+            permit: self.permit,
+        })
     }
 }
 
@@ -313,10 +341,95 @@ pub enum Work {
     Cached(EventId),
 }
 
-/// 固定列宽在发出时预留；可变长文本及数值缓冲区的富余容量在接管前另行申请。
+/// 固定宽度的数值额度能单独移交；保留一行不应锁住整批事件和其余行。
 #[derive(Debug)]
-pub(crate) struct PayloadPermit {
-    _batch: Arc<its_core::MemoryPermit>,
+pub(crate) struct BatchPermit {
+    _events: MemoryPermit,
+    available: Mutex<MemoryPermit>,
+    row_bytes: usize,
+}
+
+impl BatchPermit {
+    pub(crate) fn new(mut batch: MemoryPermit, count: usize, width: usize) -> Result<Arc<Self>> {
+        let row_bytes = size_of::<Values>() + width * size_of::<f64>();
+        let available = Mutex::new(batch.split_off(count * row_bytes)?);
+        Ok(Arc::new(Self {
+            _events: batch,
+            available,
+            row_bytes,
+        }))
+    }
+
+    fn take_row(self: &Arc<Self>) -> Option<ValuePermit> {
+        let mut available = self.available.lock().unwrap();
+        if available.bytes() < self.row_bytes {
+            // 同一批再次求值时，额外的分配由接收它的回复表或会话另行准入。
+            return None;
+        }
+        Some(ValuePermit {
+            pool: Arc::downgrade(self),
+            allocation: available.split_off(self.row_bytes).unwrap(),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ValuePermit {
+    pool: Weak<BatchPermit>,
+    allocation: MemoryPermit,
+}
+
+impl ValuePermit {
+    fn retain(values: &mut Arc<Values>, ctx: &RunContext) -> Result<()> {
+        let columns = [&values.f, &values.g, &values.h];
+        let bytes = |n| size_of::<Values>() + n * size_of::<f64>();
+        let needed = bytes(columns.iter().map(|v| v.capacity()).sum::<usize>());
+        let credit = values
+            .permit
+            .as_ref()
+            .map_or(0, |p| p.allocation.bytes_in(ctx));
+        if credit >= needed {
+            return Ok(());
+        }
+        if let Some(row) = Arc::get_mut(values) {
+            let extra = ctx.reserve(needed - credit)?;
+            if credit == 0 {
+                row.permit = Some(Self::owned(extra));
+            } else {
+                row.permit.as_mut().unwrap().allocation.merge(extra)?;
+            }
+        } else {
+            // 调用方仍持有未计费或跨请求的原件时，先为将复制的有效长度申请许可。
+            let actual = bytes(values.f.len() + values.g.len() + values.h.len());
+            let permit = ctx.reserve(actual)?;
+            let mut row = values.as_ref().clone();
+            row.permit = Some(Self::owned(permit));
+            *values = Arc::new(row);
+        }
+        Ok(())
+    }
+
+    fn owned(permit: MemoryPermit) -> Self {
+        Self {
+            pool: Weak::new(),
+            allocation: permit,
+        }
+    }
+}
+
+impl Drop for ValuePermit {
+    fn drop(&mut self) {
+        // 仍有候选时，未提交或无效回复放弃的定长份额可重用。富余容量不回池。
+        if let Some(pool) = self.pool.upgrade() {
+            let fixed = self.allocation.split_off(pool.row_bytes).unwrap();
+            pool.available.lock().unwrap().merge(fixed).unwrap();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PayloadPermit {
+    _batch: Arc<BatchPermit>,
     _extra: Option<its_core::MemoryPermit>,
 }
 
@@ -347,13 +460,7 @@ impl Evaluation {
         let mut text = reply.evidence.as_ref().map_or(0, String::capacity);
         match &mut reply.outcome {
             Outcome::Invalid(reason) => text = text.saturating_add(reason.capacity()),
-            Outcome::Valid(v) => {
-                let spare = [&v.f, &v.g, &v.h].into_iter().fold(0usize, |bytes, col| {
-                    bytes.saturating_add((col.capacity() - col.len()) * size_of::<f64>())
-                });
-                let permit = charge(spare)?;
-                Arc::make_mut(v).permit = Some(permit);
-            }
+            Outcome::Valid(v) => ValuePermit::retain(v, ctx)?,
         }
         Ok(Self {
             outcome: reply.outcome,
