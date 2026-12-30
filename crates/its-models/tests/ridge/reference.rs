@@ -20,7 +20,7 @@ fn execute(request: &Value, package: Option<&Path>) -> Value {
     let mut output = Vec::new();
     super::run(
         serde_json::to_vec(request).unwrap().as_slice(),
-        package,
+        package.map_or(super::Mode::Train, super::Mode::Load),
         &mut output,
     )
     .unwrap();
@@ -59,6 +59,40 @@ fn retrains_from_inputs_and_matches_frozen_mltrainer_outputs() {
     assert_ne!(changed[key], actual[key]);
     assert_eq!(changed["coefficients"], actual["coefficients"]);
     assert_eq!(changed["intercept"], actual["intercept"]);
+}
+
+#[test]
+fn exported_model_predicts_from_structure_and_windows_alone() {
+    let (request, expected) = case();
+    let dir = std::env::temp_dir().join(format!("its-ridge-export-{}", std::process::id()));
+    super::run(
+        serde_json::to_vec(&request).unwrap().as_slice(),
+        super::Mode::Export(&dir),
+        std::io::sink(),
+    )
+    .unwrap();
+    let mut inference = json!({
+        "columns": ["value", "double_value"],
+        "structure": {
+            "seq_len": 3, "pred_len": 2, "target_columns": ["value", "double_value"],
+            "alpha": 1.0, "fit_intercept": true, "solver": "svd"
+        },
+        "standardized_windows": request["inputs"]["windows"],
+    });
+    let predict = |input: &Value| -> super::Result<Value> {
+        let mut output = Vec::new();
+        super::predict(
+            serde_json::to_vec(input).unwrap().as_slice(),
+            &dir,
+            &mut output,
+        )?;
+        Ok(serde_json::from_slice(&output)?)
+    };
+    let prediction = predict(&inference).unwrap();
+    compare(&prediction, &expected["prediction"], 1e-10, 1e-8);
+    inference["targets"] = request["inputs"]["targets"].clone();
+    assert!(predict(&inference).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

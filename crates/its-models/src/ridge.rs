@@ -183,6 +183,10 @@ pub struct RidgePlan {
 }
 
 impl RidgePlan {
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
     pub fn structure(&self) -> &Structure {
         &self.structure
     }
@@ -311,6 +315,61 @@ impl RidgePlan {
         Ok(values)
     }
 
+    /// 将调用方独占的行连续窗口原地转换成设计矩阵，不分配嵌套窗口或第二份矩阵。
+    pub fn design_in_place(
+        &self,
+        windows: &mut [f64],
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        self.prepare_flat(windows, self.structure.seq_len, space, false, ctx)?;
+        Ok(())
+    }
+
+    /// 每个标签样本可带历史前缀；只把末尾预测步压到缓冲区前部，返回有效矩阵。
+    pub fn labels_in_place<'a>(
+        &self,
+        targets: &'a mut [f64],
+        sample_steps: usize,
+        space: Space,
+        ctx: &RunContext,
+    ) -> Result<&'a mut [f64], Error> {
+        self.prepare_flat(targets, sample_steps, space, true, ctx)
+    }
+
+    fn prepare_flat<'a>(
+        &self,
+        values: &'a mut [f64],
+        sample_steps: usize,
+        space: Space,
+        labels: bool,
+        ctx: &RunContext,
+    ) -> Result<&'a mut [f64], Error> {
+        ctx.check()?;
+        let (field, steps, channels) = self.shape(labels);
+        let stride = sample_steps.checked_mul(channels).ok_or_else(overflow)?;
+        if sample_steps < steps || values.is_empty() || !values.len().is_multiple_of(stride) {
+            return Err(invalid(field, "样本为空或时间步、通道与窗口定义不匹配"));
+        }
+        let width = steps * channels;
+        let mut write = 0usize;
+        for end in (stride..=values.len()).step_by(stride) {
+            for read in end - width..end {
+                if write.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                // 写指针不超过读指针，历史前缀与标准化在同一遍完成。
+                let value = self.convert(values[read], write % channels, space, labels, field)?;
+                if write != read || space == Space::Raw {
+                    values[write] = value;
+                }
+                write += 1;
+            }
+        }
+        ctx.check()?;
+        Ok(&mut values[..write])
+    }
+
     fn shape(&self, labels: bool) -> (&'static str, usize, usize) {
         if labels {
             ("targets", self.structure.pred_len, self.targets.len())
@@ -365,22 +424,37 @@ impl RidgePlan {
                     if index.is_multiple_of(4096) {
                         ctx.check()?;
                     }
-                    let value = match space {
-                        Space::Standardized => value,
-                        Space::Raw => {
-                            let j = if labels { self.targets[i] } else { i };
-                            self.standardize(value, j)
-                        }
-                    };
-                    if !value.is_finite() {
-                        return Err(invalid(field, "样本存在非有限值"));
-                    }
-                    flat[index] = value;
+                    flat[index] = self.convert(value, i, space, labels, field)?;
                     index += 1;
                 }
             }
         }
         ctx.check()
+    }
+
+    fn convert(
+        &self,
+        value: f64,
+        channel: usize,
+        space: Space,
+        labels: bool,
+        field: &str,
+    ) -> Result<f64, Error> {
+        let value = match space {
+            Space::Standardized => value,
+            Space::Raw => {
+                let column = if labels {
+                    self.targets[channel]
+                } else {
+                    channel
+                };
+                self.standardize(value, column)
+            }
+        };
+        if !value.is_finite() {
+            return Err(invalid(field, "样本存在非有限值"));
+        }
+        Ok(value)
     }
 
     fn standardize(&self, value: f64, column: usize) -> f64 {

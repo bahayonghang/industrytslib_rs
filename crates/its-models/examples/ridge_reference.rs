@@ -1,4 +1,4 @@
-//! 只接收冻结的输入；不提供模型包时重训，提供包时只加载。
+//! 冻结输入可重训、导出或加载回放；独立推理只接收结构、列序和特征。
 
 use std::env;
 use std::error::Error;
@@ -56,7 +56,35 @@ struct Outputs<'a> {
     holdout_first_channel: Vec<Vec<f64>>,
 }
 
-fn run(input: impl Read, package: Option<&Path>, output: impl Write) -> Result<()> {
+enum Mode<'a> {
+    Train,
+    Export(&'a Path),
+    Load(&'a Path),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inference {
+    columns: Vec<String>,
+    structure: Structure,
+    standardized_windows: Vec<Vec<Vec<f64>>>,
+}
+
+// 独立进程不读取训练输入；返回与原回放的 prediction 相同的标准化矩阵。
+fn predict(input: impl Read, package: &Path, output: impl Write) -> Result<()> {
+    let request: Inference = serde_json::from_reader(input)?;
+    let ctx = RunContext::new(1 << 20, None);
+    let model = RidgeModel::load(package, request.columns, &request.structure, &ctx)?;
+    let design = model
+        .plan()
+        .design(&request.standardized_windows, Space::Standardized, &ctx)?;
+    let values = model.predict_standardized(&design, &ctx)?;
+    let rows: Vec<_> = values.chunks_exact(model.intercept().len()).collect();
+    serde_json::to_writer(output, &rows)?;
+    Ok(())
+}
+
+fn run(input: impl Read, mode: Mode<'_>, output: impl Write) -> Result<()> {
     let request: Request = serde_json::from_reader(input)?;
     if request.id != ID || request.branch != "rank_deficient" {
         return Err("Ridge 规范 ID 或对照分支不匹配".into());
@@ -83,7 +111,7 @@ fn run(input: impl Read, package: Option<&Path>, output: impl Write) -> Result<(
             plan.labels(&data.targets, Space::Standardized, &ctx)?,
         ))
     };
-    let (model, design, labels) = if let Some(path) = package {
+    let (model, design, labels) = if let Mode::Load(path) = mode {
         let model = RidgeModel::load(path, columns, &structure, &ctx)?;
         let (x, y) = matrices(model.plan())?;
         (model, x, y)
@@ -115,18 +143,27 @@ fn run(input: impl Read, package: Option<&Path>, output: impl Write) -> Result<(
             .map(|row| row.iter().step_by(2).copied().collect())
             .collect(),
     };
+    if let Mode::Export(directory) = mode {
+        model.save(directory, "ridge-reference")?;
+    }
     serde_json::to_writer(output, &result)?;
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let package = match args.as_slice() {
-        [] => None,
-        [flag, directory] if flag == "--package" => Some(Path::new(directory)),
-        _ => return Err("用法：ridge_reference [--package <目录>]".into()),
+    let input = io::stdin().lock();
+    let output = io::stdout().lock();
+    let mode = match args.as_slice() {
+        [] => Mode::Train,
+        [flag, directory] if flag == "--package" => Mode::Load(Path::new(directory)),
+        [flag, directory] if flag == "--export" => Mode::Export(Path::new(directory)),
+        [flag, directory] if flag == "--predict" => {
+            return predict(input, Path::new(directory), output);
+        }
+        _ => return Err("用法：ridge_reference [--package | --export | --predict <目录>]".into()),
     };
-    run(io::stdin().lock(), package, io::stdout().lock())
+    run(input, mode, output)
 }
 
 #[cfg(test)]
