@@ -255,6 +255,47 @@ pub struct Reply {
     pub evidence: Option<String>,
 }
 
+/// 一次评价的连续回复表。许可跟随表而不是单行，直到求解器接管或整表丢弃。
+#[derive(Debug)]
+pub struct ReplyBatch {
+    pub(crate) rows: Vec<Reply>,
+    pub(crate) permit: MemoryPermit,
+}
+
+impl ReplyBatch {
+    /// 在执行逐行计算前预留整张表。数值列由候选发出时的许可覆盖。
+    pub fn try_collect(
+        ctx: &RunContext,
+        replies: impl ExactSizeIterator<Item = Result<Reply>>,
+    ) -> Result<Self> {
+        let count = replies.len();
+        let bytes = count
+            .checked_mul(size_of::<Reply>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| crate::error("resource_exhausted", "batch", "回复表字节数溢出"))?;
+        let permit = ctx.reserve(bytes)?;
+        let mut rows = Vec::with_capacity(count);
+        for reply in replies {
+            if rows.len() == count {
+                return Err(crate::error("shape", "batch", "回复行数超过声明容量"));
+            }
+            rows.push(reply?);
+        }
+        if rows.len() != count {
+            return Err(crate::error("shape", "batch", "回复行数少于声明容量"));
+        }
+        Ok(Self { rows, permit })
+    }
+}
+
+impl std::ops::Deref for ReplyBatch {
+    type Target = [Reply];
+
+    fn deref(&self) -> &[Reply] {
+        &self.rows
+    }
+}
+
 pub trait Problem {
     fn spec(&self) -> &ProblemSpec;
     fn evaluate_batch(
@@ -262,7 +303,7 @@ pub trait Problem {
         candidates: &[Candidate],
         frozen: &ProblemSpec,
         ctx: &RunContext,
-    ) -> Result<Vec<Reply>>;
+    ) -> Result<ReplyBatch>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

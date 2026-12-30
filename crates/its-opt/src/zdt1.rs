@@ -1,6 +1,6 @@
 use crate::{
-    Candidate, Direction, Domain, Gene, Objective, Problem, ProblemSpec, Reply, Result, RunContext,
-    Values, Variable, error,
+    Candidate, Direction, Domain, Gene, Objective, Problem, ProblemSpec, ReplyBatch, Result,
+    RunContext, Values, Variable, error,
 };
 
 /// 两个连续变量、两个最小化目标的 ZDT1 问题。可将搜索范围限制在单位方形内。
@@ -43,18 +43,19 @@ impl Problem for Zdt1 {
         batch: &[Candidate],
         _: &ProblemSpec,
         ctx: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        let mut replies = Vec::with_capacity(batch.len());
-        for (i, candidate) in batch.iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                ctx.check()?;
-            }
-            let [Gene::Real(x), Gene::Real(y)] = candidate.x() else {
-                return Err(error("shape", "X", "二维 ZDT1 需要两个实数变量"));
-            };
-            let g = 1. + 9. * *y;
-            replies.push(candidate.reply(Values::objectives(vec![*x, g * (1. - (*x / g).sqrt())])));
-        }
-        Ok(replies)
+    ) -> Result<ReplyBatch> {
+        ReplyBatch::try_collect(
+            ctx,
+            batch.iter().enumerate().map(|(i, candidate)| {
+                if i.is_multiple_of(4096) {
+                    ctx.check()?;
+                }
+                let [Gene::Real(x), Gene::Real(y)] = candidate.x() else {
+                    return Err(error("shape", "X", "二维 ZDT1 需要两个实数变量"));
+                };
+                let g = 1. + 9. * *y;
+                Ok(candidate.reply(Values::objectives(vec![*x, g * (1. - (*x / g).sqrt())])))
+            }),
+        )
     }
 }

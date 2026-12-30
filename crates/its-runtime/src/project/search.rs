@@ -5,7 +5,7 @@ use its_core::{Error, MemoryPermit, RunContext};
 use its_models::ridge::{RidgeModel, Structure, Values as MatrixValues};
 use its_opt::{
     Candidate, Config, Constraint, Direction, Domain, Gene, Nsga2, Objective, Problem, ProblemSpec,
-    Reply, Report, Solver, Stop, Values, Variable,
+    ReplyBatch, Report, Solver, Stop, Values, Variable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,7 @@ struct RidgeProblem<'a> {
     prediction_rows: usize,
 }
 
-// 固定代大小、无缓存和微批。窗口跨代复用，回复向量被求解器接管后仍持有相应临时额度。
+// 固定代大小、无缓存和微批。窗口跨代复用，各批回复表单独计费。
 struct Batch {
     windows: Vec<f64>,
     _permit: MemoryPermit,
@@ -72,19 +72,7 @@ struct Batch {
 impl Batch {
     fn new(search: &Search, width: usize, ctx: &RunContext) -> Result<Self, Error> {
         let bytes = MatrixValues::bytes(search.population, width)?;
-        let total = search
-            .population
-            .checked_mul(size_of::<Reply>())
-            .and_then(|n| bytes.checked_add(n))
-            .ok_or_else(|| {
-                Error::new(
-                    "resource_exhausted",
-                    "search.population",
-                    "project",
-                    "候选工作区字节数溢出",
-                )
-            })?;
-        let permit = ctx.reserve(total)?;
+        let permit = ctx.reserve(bytes)?;
         let mut windows = Vec::with_capacity(bytes / size_of::<f64>());
         for row in &search.window {
             ctx.check()?;
@@ -247,7 +235,7 @@ impl Problem for RidgeProblem<'_> {
         candidates: &[Candidate],
         _frozen: &ProblemSpec,
         ctx: &RunContext,
-    ) -> Result<Vec<Reply>, Error> {
+    ) -> Result<ReplyBatch, Error> {
         let columns = self.model.plan().columns();
         let width = self.search.window.len() * columns.len();
         // 通过整数代预算和求解器工作区准入后才展开窗口，各代只改动候选格。
@@ -275,17 +263,18 @@ impl Problem for RidgeProblem<'_> {
                 "不同候选未改变所选目标响应",
             ));
         }
-        let mut replies = Vec::with_capacity(candidates.len());
-        for (candidate, row) in candidates.iter().zip(rows) {
-            ctx.check()?;
-            let y = row[self.output_index];
-            let delta = x(candidate) - self.current;
-            replies.push(candidate.reply(Values::new(
-                vec![y, delta * delta],
-                vec![y - self.search.limit],
-                vec![y - self.search.aim],
-            )));
-        }
-        Ok(replies)
+        ReplyBatch::try_collect(
+            ctx,
+            candidates.iter().zip(rows).map(|(candidate, row)| {
+                ctx.check()?;
+                let y = row[self.output_index];
+                let delta = x(candidate) - self.current;
+                Ok(candidate.reply(Values::new(
+                    vec![y, delta * delta],
+                    vec![y - self.search.limit],
+                    vec![y - self.search.aim],
+                )))
+            }),
+        )
     }
 }

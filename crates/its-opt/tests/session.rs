@@ -50,6 +50,35 @@ fn reserved_spec_is_not_charged_twice_or_transferred_between_requests() -> Resul
 }
 
 #[test]
+fn zdt1_reply_table_follows_the_evaluated_batch_until_handoff() -> Result<()> {
+    let mut problem = Zdt1::new([[0., 1.]; 2])?;
+    let ctx = ctx();
+    let mut session =
+        Nsga2::new(16).start(problem.spec().clone(), Config::new(16, 7), ctx.clone())?;
+    let batch = session.ask()?.unwrap();
+    let bytes = batch.len() * size_of::<Reply>();
+    let before = ctx.used_bytes();
+    let other = ctx.reserve(ctx.memory_limit() - before - bytes + 1)?;
+    let err = problem
+        .evaluate_batch(&batch, session.spec(), &ctx)
+        .unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    assert_eq!(session.report().stats.actual_rows, 0);
+    let other = ctx.resize(other, ctx.memory_limit() - before - bytes)?;
+    let replies = problem.evaluate_batch(&batch, session.spec(), &ctx)?;
+    assert_eq!(ctx.used_bytes(), ctx.memory_limit());
+    drop(replies);
+    assert_eq!(ctx.used_bytes(), ctx.memory_limit() - bytes);
+    drop(other);
+    let replies = problem.evaluate_batch(&batch, session.spec(), &ctx)?;
+    assert!(session.tell_batch(replies)?);
+    assert_eq!(session.report().stats.committed, 16);
+    drop((session, batch));
+    assert_eq!(ctx.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let tiny = RunContext::new(1, None);
     assert!(matches!(
@@ -739,13 +768,19 @@ fn cancelled_driver_counts_malformed_micro_batch_as_failed_work() -> Result<()> 
             batch: &[Candidate],
             _: &ProblemSpec,
             context: &RunContext,
-        ) -> Result<Vec<Reply>> {
-            context.cancel();
-            let mut rows = vec![score(&batch[0])];
-            if self.1 {
-                rows.push(batch[1].reply(Values::objectives(vec![f64::NAN])));
-            }
-            Ok(rows)
+        ) -> Result<ReplyBatch> {
+            let count = if self.1 { 2 } else { 1 };
+            ReplyBatch::try_collect(
+                context,
+                (0..count).map(|i| {
+                    context.cancel();
+                    Ok(if i == 0 {
+                        score(&batch[0])
+                    } else {
+                        batch[1].reply(Values::objectives(vec![f64::NAN]))
+                    })
+                }),
+            )
         }
     }
     for nonfinite in [false, true] {
@@ -806,10 +841,10 @@ fn failed_micro_batch_does_not_publish_earlier_valid_rows() -> Result<()> {
             &mut self,
             batch: &[Candidate],
             _: &ProblemSpec,
-            _: &RunContext,
-        ) -> Result<Vec<Reply>> {
+            ctx: &RunContext,
+        ) -> Result<ReplyBatch> {
             if batch[0].id.row == 0 {
-                Ok(batch.iter().map(score).collect())
+                ReplyBatch::try_collect(ctx, batch.iter().map(|c| Ok(score(c))))
             } else {
                 Err(Error::new("broken", "F", "external", "评价计算失败"))
             }
@@ -854,9 +889,8 @@ impl Problem for Square {
         batch: &[Candidate],
         _: &ProblemSpec,
         ctx: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        ctx.check()?;
-        Ok(batch.iter().rev().map(score).collect())
+    ) -> Result<ReplyBatch> {
+        ReplyBatch::try_collect(ctx, batch.iter().rev().map(|c| Ok(score(c))))
     }
 }
 

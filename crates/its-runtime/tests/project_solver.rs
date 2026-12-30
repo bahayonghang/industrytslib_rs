@@ -3,7 +3,7 @@
 use its_core::{Error, RunContext};
 use its_opt::{
     Candidate, Config, Constraint, Direction, Domain, Gene, Nsga2, Objective, Problem, ProblemSpec,
-    Reply, Schedule, Solver, Stop, Values, Variable,
+    ReplyBatch, Schedule, Solver, Stop, Values, Variable,
 };
 use its_runtime::project;
 use serde_json::{Value, json};
@@ -65,12 +65,12 @@ impl Problem for Table {
         &mut self,
         batch: &[Candidate],
         _: &ProblemSpec,
-        _: &RunContext,
-    ) -> Result<Vec<Reply>, Error> {
+        ctx: &RunContext,
+    ) -> Result<ReplyBatch, Error> {
         // 直接入口按坐标查表，不依赖项目的原行映射或回传顺序。
-        Ok(batch
-            .iter()
-            .map(|c| {
+        ReplyBatch::try_collect(
+            ctx,
+            batch.iter().map(|c| {
                 let [Gene::Real(x), Gene::Real(y)] = c.x() else {
                     panic!("需要二维实数候选")
                 };
@@ -82,9 +82,9 @@ impl Problem for Table {
                     3. => ([3., 2.], 0., -0.125),
                     _ => panic!("未经登记的坐标"),
                 };
-                c.reply(Values::new(f.into(), vec![g], vec![h]))
-            })
-            .collect())
+                Ok(c.reply(Values::new(f.into(), vec![g], vec![h])))
+            }),
+        )
     }
 }
 
@@ -305,7 +305,15 @@ fn experiment() -> Value {
 #[test]
 fn direct_zdt1_matches_reversed_ask_tell_for_every_seed_at_equal_cost() {
     let input = experiment();
-    let output = replay("zdt1", &input, 8 << 20).unwrap();
+    let ctx = RunContext::new(8 << 20, None);
+    let output = run("zdt1", &input, &ctx).unwrap();
+    assert_eq!(replay("zdt1", &input, ctx.peak_bytes()).unwrap(), output);
+    assert_eq!(
+        replay("zdt1", &input, ctx.peak_bytes() - 1)
+            .unwrap_err()
+            .code,
+        "resource_exhausted"
+    );
     let runs = output["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 5);
     for (run, seed) in runs.iter().zip(input["seeds"].as_array().unwrap()) {

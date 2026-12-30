@@ -497,9 +497,20 @@ impl<S: Solver> AskTell<S> {
     }
     /// 先验证整个分片，再写入结果。返回 true 才表示新一代已经可见。
     pub fn tell(&mut self, replies: Vec<Reply>) -> Result<bool> {
-        self.accept(replies, None)
+        self.accept(None, replies, None)
     }
-    fn accept(&mut self, replies: Vec<Reply>, expected: Option<&[Candidate]>) -> Result<bool> {
+
+    /// 接管由 Problem 直接返回的回复表，不重复申请外部求值期间已持有的许可。
+    pub fn tell_batch(&mut self, batch: ReplyBatch) -> Result<bool> {
+        self.accept(Some(batch.permit), batch.rows, None)
+    }
+
+    fn accept(
+        &mut self,
+        permit: Option<MemoryPermit>,
+        replies: Vec<Reply>,
+        expected: Option<&[Candidate]>,
+    ) -> Result<bool> {
         let validation = self.validate(&replies, expected);
         if self.pending.is_none() {
             validation?;
@@ -524,6 +535,7 @@ impl<S: Solver> AskTell<S> {
             let evaluation = Evaluation::retain(reply, content, &self.context)?;
             staged.push((row, Arc::new(evaluation)));
         }
+        drop(permit);
         self.report.stats.calls += 1;
         self.report.stats.actual_rows += staged.len();
         p.remaining -= staged.len();
@@ -617,7 +629,7 @@ impl<S: Solver> AskTell<S> {
             for chunk in batch.chunks(self.config.micro_batch) {
                 self.check()?;
                 let replies = problem.evaluate_batch(chunk, self.spec(), &self.context);
-                let result = replies.and_then(|rows| {
+                let result = replies.and_then(|batch| {
                     if problem.spec() != self.spec() {
                         return Err(error(
                             "context_changed",
@@ -625,7 +637,7 @@ impl<S: Solver> AskTell<S> {
                             "评价期间上下文发生变化",
                         ));
                     }
-                    self.accept(rows, Some(chunk))
+                    self.accept(Some(batch.permit), batch.rows, Some(chunk))
                 });
                 if let Err(e) = result {
                     if self.report.stop.is_none() {

@@ -1,7 +1,7 @@
 use super::{Output, budget, check_budget, coordinates, invalid, reserve_rows};
 use crate::project::number;
 use its_core::{Error, MemoryPermit, RunContext};
-use its_opt::{Event, Nsga2, Reply, Report, Solver, Zdt1};
+use its_opt::{Event, Nsga2, Report, Solver, Zdt1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -107,15 +107,11 @@ impl Experiment {
         let _runs = reserve_rows(ctx, self.seeds.len(), size_of::<Run<'_>>())?;
         let mut runs = Vec::with_capacity(self.seeds.len());
         for seed in self.seeds {
-            let report = {
-                // SDK 在发出时已计入目标数值，评价方只持有额外的批量响应表。
-                let _replies = reserve_rows(ctx, self.population, size_of::<Reply>())?;
-                Nsga2::new(self.population).solve(
-                    &mut task,
-                    budget(self.evaluations_per_seed, seed),
-                    ctx.clone(),
-                )?
-            };
+            let report = Nsga2::new(self.population).solve(
+                &mut task,
+                budget(self.evaluations_per_seed, seed),
+                ctx.clone(),
+            )?;
             check_budget(&report, self.evaluations_per_seed, "evaluations_per_seed")?;
             runs.push(self.front(seed, &report, ctx)?);
         }

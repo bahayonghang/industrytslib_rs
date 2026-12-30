@@ -45,11 +45,10 @@ impl Problem for Dispatch {
         batch: &[Candidate],
         spec: &ProblemSpec,
         context: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        context.check()?;
-        batch
-            .iter()
-            .map(|candidate| {
+    ) -> Result<ReplyBatch> {
+        ReplyBatch::try_collect(
+            context,
+            batch.iter().map(|candidate| {
                 let [
                     Gene::Real(ratio),
                     Gene::Integer(id),
@@ -69,8 +68,8 @@ impl Problem for Dispatch {
                     row.h.push(if *kind == 1 { -1.25 } else { -0.25 });
                 }
                 Ok(candidate.reply(row))
-            })
-            .collect()
+            }),
+        )
     }
 }
 
@@ -237,7 +236,7 @@ fn main() -> Result<()> {
         let mut session = external.start(problem.spec().clone(), cfg, ctx.clone())?;
         while let Some(batch) = session.ask()? {
             for part in batch.rchunks(3) {
-                session.tell(problem.evaluate_batch(part, session.spec(), &ctx)?)?;
+                session.tell_batch(problem.evaluate_batch(part, session.spec(), &ctx)?)?;
             }
         }
         verify(session.report(), constrained);
