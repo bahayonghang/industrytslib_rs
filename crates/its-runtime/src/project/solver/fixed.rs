@@ -82,13 +82,16 @@ impl Fixed {
         spec.g.push(Constraint::new("G", "", self.tol_g, 1.));
         spec.h.push(Constraint::new("H", "", self.tol_h, 1.));
         spec.validate().map_err(|mut e| {
-            // 约束名称标记的是评价列，容差来自单独的输入字段。
-            if e.code == "invalid_constraint" {
-                match e.field.as_str() {
-                    "G" => e.field = "tol_g".into(),
-                    "H" => e.field = "tol_h".into(),
-                    _ => {}
+            // 域由 X 的列极值推导；约束标记的是评价列，容差来自单独的输入字段。
+            match (e.code, e.field.as_str()) {
+                ("invalid_domain", name) => {
+                    let column = spec.variables.iter().position(|v| v.name == name).unwrap();
+                    e.reason = format!("X 第 {column} 列的跨度必须有限，列号从零开始");
+                    e.field = "X".into();
                 }
+                ("invalid_constraint", "G") => e.field = "tol_g".into(),
+                ("invalid_constraint", "H") => e.field = "tol_h".into(),
+                _ => {}
             }
             e
         })?;

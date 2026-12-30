@@ -77,7 +77,7 @@ fn microsecond_axis_accepts_trailing_zeros_but_never_rounds_coordinates() {
         let err = run("impute_forward_fill", &input, &ctx).unwrap_err();
         assert_eq!(
             (err.code, err.field.as_str()),
-            ("invalid_preprocess", "times")
+            ("invalid_preprocess", "values.ts[0]")
         );
     }
     assert_eq!(ctx.used_bytes(), 0);
@@ -103,7 +103,7 @@ fn interpolation_uses_elapsed_time_and_refuses_future_values_online() {
     input["values"]["ts"][2] = json!("2025-01-01T01:01:00+01:00");
     assert_eq!(
         run("impute_linear", &input, &ctx).unwrap_err().field,
-        "times"
+        "values.ts[2]"
     );
     assert_eq!(ctx.used_bytes(), 0);
 }
@@ -186,10 +186,12 @@ fn detectors_follow_source_order_and_record_nan_scores_without_replacing_observa
 fn reject_inconsistent_masks_and_inexact_observations_before_filling() {
     let ctx = RunContext::new(4 << 20, None);
     for (path, bad, field) in [
-        ("/missing/other/0", json!(true), "missing"),
+        ("/missing/other/0", json!(true), "missing.other[0]"),
+        ("/values/other/2", json!(false), "values.other[2]"),
+        ("/dtypes/1", json!("Float64"), "dtypes[1]"),
         ("/nan_indices/other", json!([1, 1]), "nan_indices"),
         ("/nan_indices", json!({"x":[2]}), "nan_indices"),
-        ("/values/x/0", json!(9007199254740993_u64), "value"),
+        ("/values/x/0", json!(9007199254740993_u64), "values.x[0]"),
         (
             "/parameters/columns",
             json!(["x", "x"]),
@@ -259,7 +261,7 @@ fn selected_integers_must_be_exact_but_unselected_literals_survive() {
         let err = fill(literal).unwrap_err();
         assert_eq!(
             (err.code, err.field.as_str()),
-            ("invalid_preprocess", "value"),
+            ("invalid_preprocess", "values.x[0]"),
             "{literal}"
         );
     }
@@ -297,7 +299,7 @@ fn floating_parameters_keep_integer_precision_through_window_and_detector_dispat
     let err = run_raw("smooth_moving_average", bad.as_bytes(), &ctx).unwrap_err();
     assert_eq!(
         (err.code, err.field.as_str()),
-        ("invalid_preprocess", "parameters.weights")
+        ("invalid_preprocess", "parameters.weights[0]")
     );
     input["mode"] = json!("offline");
     input["entrypoint"] =

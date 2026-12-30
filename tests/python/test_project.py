@@ -302,7 +302,30 @@ input="windows.json"
         data['values'][column][index] = 2**64 + 1
         self.file.write_bytes(self.project.replace(_RIDGE, fill).replace('"train"', '"transform"').encode())
         self.data.write_bytes(json.dumps(data).encode())
-        self.reject('invalid_preprocess', stage='transform', field='value')
+        self.reject('invalid_preprocess', stage='transform', field=f'values.{column}[{index}]')
+
+    def test_derived_time_and_domain_errors_point_to_the_original_input(self):
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        items = json.loads((base / 'synthetic.json').read_bytes())['items']
+        fill = 'direct:preprocess:impute_forward_fill'
+        self.file.write_bytes(self.project.replace(_RIDGE, fill).replace('"train"', '"transform"').encode())
+        data = items[fill]['limited']['inputs']
+        time = data['constructor']['time_column']
+        for bad in (data['values'][time][0], '2025-01-01T00:00:00.0000000001Z'):
+            data['values'][time][1] = bad
+            self.data.write_bytes(json.dumps(data).encode())
+            self.reject('invalid_preprocess', stage='transform', field=f'values.{time}[1]')
+
+        solver = 'optimization:solver:NSGA2'
+        self.file.write_bytes(self.project.replace(_RIDGE, solver).replace('"train"', '"fixed_population"').encode())
+        data = items[solver]['fixed_population']['inputs']
+        for column in (0, 1):
+            left, right = data['X'][:2]
+            original = left[column], right[column]
+            left[column], right[column] = -1e308, 1e308
+            self.data.write_bytes(json.dumps(data).encode())
+            self.reject('invalid_domain', stage='solve', field='X')
+            left[column], right[column] = original
 
     def test_interrupted_result_is_not_published_and_permits_are_released(self):
         token = its.CancelToken()

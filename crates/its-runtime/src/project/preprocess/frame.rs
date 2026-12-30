@@ -120,8 +120,8 @@ const DATETIME: &str = "Datetime(time_unit='us', time_zone='UTC')";
 #[derive(Deserialize)]
 struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
-fn timestamp(dtype: &str, value: &str) -> Result<i64, Error> {
-    let bad = || invalid("times", "时间须为微秒整数或带时区的微秒时间戳");
+fn timestamp(dtype: &str, value: &str, field: impl Fn() -> String) -> Result<i64, Error> {
+    let bad = || invalid(field(), "时间须为微秒整数或带时区的微秒时间戳");
     match dtype {
         "Int64" => serde_json::from_str(value).map_err(|_| bad()),
         DATETIME => {
@@ -250,8 +250,9 @@ impl<'a> Frame<'a> {
             if !matches!(
                 dtype,
                 "Float64" | "Int64" | "UInt64" | "Boolean" | "String" | DATETIME
-            ) {
-                return Err(invalid("dtypes", "不支持的快照列类型"));
+            ) || (name == time && !matches!(dtype, "Int64" | DATETIME))
+            {
+                return Err(invalid(format!("dtypes[{i}]"), "不支持的快照列类型"));
             }
             if let Some(nan) = self.nan_indices.get(name)
                 && !nan.is_empty()
@@ -271,13 +272,17 @@ impl<'a> Frame<'a> {
                     unreachable!("只校验输入快照")
                 };
                 let value = raw.get();
+                let field = || format!("values.{name}[{row}]");
                 if (value == "null") != mask[row] {
-                    return Err(invalid("missing", "空值与缺失掩码错位"));
+                    return Err(invalid(
+                        format!("missing.{name}[{row}]"),
+                        "空值与缺失掩码错位",
+                    ));
                 }
                 if name == time {
-                    let tick = timestamp(dtype, value)?;
+                    let tick = timestamp(dtype, value, field)?;
                     if previous.is_some_and(|last| last >= tick) {
-                        return Err(invalid("times", "时间轴必须严格递增"));
+                        return Err(invalid(field(), "时间轴必须严格递增"));
                     }
                     previous = Some(tick);
                     if let Some((ticks, _)) = &mut times {
@@ -285,18 +290,16 @@ impl<'a> Frame<'a> {
                     }
                 } else if value != "null" {
                     match dtype {
-                        "Float64" if selected[i] => {
-                            *observation = Some(exact_number("value", raw)?)
-                        }
+                        "Float64" if selected[i] => *observation = Some(exact_number(field, raw)?),
                         "Float64" if value.parse::<f64>().is_ok_and(f64::is_finite) => {}
                         "Boolean" if matches!(value, "true" | "false") => {}
                         "String" if serde_json::from_str::<Text<'_>>(value).is_ok() => {}
                         "Int64" if serde_json::from_str::<i64>(value).is_ok() => {}
                         "UInt64" if serde_json::from_str::<u64>(value).is_ok() => {}
                         DATETIME => {
-                            timestamp(dtype, value)?;
+                            timestamp(dtype, value, field)?;
                         }
-                        _ => return Err(invalid("dtypes", "观测值与声明类型不匹配")),
+                        _ => return Err(invalid(field(), "观测值与声明类型不匹配")),
                     }
                 }
             }

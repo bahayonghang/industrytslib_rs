@@ -14,7 +14,7 @@ pub(super) fn supports(id: &str) -> bool {
     config::entry(id).is_some()
 }
 
-fn invalid(field: &str, reason: &'static str) -> Error {
+fn invalid(field: impl Into<String>, reason: &'static str) -> Error {
     Error::new(
         "invalid_preprocess",
         field,
@@ -23,8 +23,9 @@ fn invalid(field: &str, reason: &'static str) -> Error {
     )
 }
 
-fn exact_number(field: &str, raw: &RawValue) -> Result<f64, Error> {
-    number::float64(raw).ok_or_else(|| invalid(field, "需要有限的 Float64 数值，整数须能精确表示"))
+fn exact_number(field: impl FnOnce() -> String, raw: &RawValue) -> Result<f64, Error> {
+    number::float64(raw)
+        .ok_or_else(|| invalid(field(), "需要有限的 Float64 数值，整数须能精确表示"))
 }
 
 pub(super) fn run(id: &str, input: &[u8], ctx: &RunContext, out: &mut Output) -> Result<(), Error> {

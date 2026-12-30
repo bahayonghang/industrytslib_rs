@@ -48,7 +48,7 @@ fn parameters<T: DeserializeOwned>(
         };
         let key = crate::config::field_path(field.into(), &e.inner().to_string());
         invalid(
-            &format!("parameters.{key}"),
+            format!("parameters.{key}"),
             "参数缺失、类型错误或含有未知参数",
         )
     })
@@ -117,7 +117,10 @@ fn moving_average(
                 for chunk in values.chunks(1024) {
                     ctx.check()?;
                     for value in chunk {
-                        weights.push(exact_number("parameters.weights", value)?);
+                        weights.push(exact_number(
+                            || format!("parameters.weights[{}]", weights.len()),
+                            value,
+                        )?);
                     }
                 }
                 Some(weights)
@@ -187,7 +190,7 @@ pub(super) fn parse(
         .constructor
         .0
         .missing_threshold
-        .map(|value| exact_number("constructor.missing_threshold", value))
+        .map(|value| exact_number(|| "constructor.missing_threshold".into(), value))
         .transpose()?;
     if raw.contains_key("missing_threshold") {
         return Err(invalid(
@@ -213,10 +216,10 @@ pub(super) fn parse(
             "smoothing_factor" if value.get() == "null" => Value::Null,
             "alpha" | "smoothing_factor" | "threshold" | "iqr_factor" | "frac" | "delta"
             | "quantile" | "bandwidth" => {
-                Value::from(exact_number(&name, value).map_err(parameter_path)?)
+                Value::from(exact_number(|| name.clone(), value).map_err(parameter_path)?)
             }
             _ if value.get().starts_with(['{', '[']) => {
-                return Err(invalid(&format!("parameters.{name}"), "需要标量参数"));
+                return Err(invalid(format!("parameters.{name}"), "需要标量参数"));
             }
             _ => from_raw(&name, value).map_err(parameter_path)?,
         };
