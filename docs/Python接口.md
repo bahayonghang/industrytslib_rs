@@ -164,7 +164,7 @@ with solver.start(spec, budget=320, seed=7) as session:
 | 达到正常终止条件或用完候选预算 | `SolveResult` 给出终止原因、档案、可行性和统计。不可行候选仅供分析 |
 | 决策层完成复核 | `DecisionResult` 区分建议调整、主动保持、无可执行解，附约束判定和原因。无解没有可执行建议，不能沿用旧建议 |
 | 配置、数据、模型或执行错误 | 统一基类 `IndustryTSError`，按 Rust 类别映射到 `ConfigurationError`、`DataSourceError`、`DataQualityError`、`ShapeError`、`ModelError`、`DeviceError`、`NumericalError`、`OptimizationError`、`ResourceError`。保留错误码、阶段、任务标识和脱敏上下文 |
-| Python 回调抛错 | 停止派发，携带批次标识，在调用线程以原异常及回溯作为 `__cause__` 抛出对应阶段异常，不记为无解 |
+| Python 回调抛错 | 停止派发。在调用线程抛出异常，保留原异常和回溯为 `__cause__`，不记为无解。回调和 `tell` 的批次错误都带 `run_id`、`batch_id` 和 `stage`（初代 `initial`，后代 `offspring`）。两批之间的错误不归到上一批 |
 | 请求取消或超过时限 | 分别抛 `its.CancelledError`、`its.TimeoutError`，保留诊断信息，不发布半包或返回成功建议。用户中断清理后重抛 `KeyboardInterrupt` |
 
 同步 `run`、分层训练、预测和求解都可传入 `CancelToken`，从另一线程调用 `token.cancel()`。交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已经启动的 Python 回调须等它安全退出，迟到的合法回传只计工作量，不更新种群。同步等待期间定期检查 Python 信号。
