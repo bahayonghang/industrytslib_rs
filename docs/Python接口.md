@@ -41,9 +41,11 @@ assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
 
 `Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
 
-参加预处理的整数必须能精确表示为 `float64`。例如，`2**53 + 1` 会触发 `DataQualityError`，同一批的其他列也不会推进历史。未选列保留原值。在线移动平均遇到 `None` 会清空窗口，下一批按各列还保留的历史和本批长度申请空间。
+参加预处理的观测值、移动平均权重等浮点参数，以及 Ridge 的均值、缩放值和正则系数，传入整数时都须能精确表示为 `float64`。例如，选中列的 `2**53 + 1` 会触发 `DataQualityError`，同一批的其他列也不会推进历史。未选列保留原值。窗口长度、阶数等整数参数不转浮点。在线移动平均遇到 `None` 会清空窗口，下一批按各列还保留的历史和本批长度申请空间。
 
-`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、输入输出列和时间列是否冲突。验证区必须放得下预测窗口，严格隔离时还要放得下历史窗口。重载时先检查保存状态的格式和时间步长，读取快照后再核对实际时间范围和来源摘要。一次性数据流在取批期间取消时，不再使用返回的批次，也不再取下一批。
+Ridge 训练和加载的列名、DLinear 的通道名使用普通列表或元组。Ridge 的预测和矩阵转换也接受其他有序序列。DLinear 的学习率按 `float32` 计算，必须是有限正数，传入整数时不得丢失精度。训练在复制历史和监督前核对优化器、两组窗口和掩码的类型及形状。
+
+`Dataset.from_numpy` 在复制前核对数值、掩码和两个时间轴的类型、对齐和形状。`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、时间范围是否可表示，以及输入输出列和时间列是否冲突。训练区必须放得下历史和预测窗口。验证区和测试区须各自放得下预测窗口，严格隔离时还要放得下历史窗口。重载时先检查保存状态的格式和时间步长，读取快照后再核对实际时间范围和来源摘要。一次性数据流在取批期间取消时，不再使用返回的批次，也不再取下一批。
 
 `CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。同一请求将数组交给 SDK 不重复收费。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。
 
@@ -156,6 +158,8 @@ with solver.start(spec, budget=320, seed=7) as session:
 `copy=False` 表示禁止复制，条件不满足直接报错。默认安全模式允许必要的快照和布局转换，不允许静默改变精度或设备。布尔位打包、分块合并、列转连续矩阵、主机与设备间传输分别记录复制量和耗时。长期保留视图占用内存预算，超限时报资源错误，不能覆盖旧视图。
 
 ## 打包和分阶段验收
+
+正式绑定对照要求 `tools/reference` 下的测量脚本及本地依赖与构建提交一致。采集开始和归档前各检查一次，回执的 `measurement_sha256` 记录该提交下测量目录的 Git 树清单摘要，与原生源码和锁文件摘要分开复核。
 
 发行名 `industrytslib-rs`，导入名 `industrytslib_rs`，不占用[原包](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L3-L7)或[原命令](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L124)。CLI 为 `industryts-rs`。采用 [maturin 混合项目布局](https://github.com/PyO3/maturin/blob/6ed9b9cbd62452aea4f773beb81baa45bc01dbfc/guide/src/project_layout.md#L187-L253)，PyO3 扩展放在 `industrytslib_rs._native`，随包分发公开接口的 `.pyi` 和 `py.typed`。面向常规 CPython 3.12 及以上版本，按已验证的解释器、系统和架构构建 wheel，不以普通 [abi3](https://github.com/PyO3/pyo3/blob/2e717de77d14bb82238c2eeabfa656221d3f5531/guide/src/building-and-distribution.md#L253-L265) 推断自由线程支持。依赖兼容线见[技术选型](技术选型.md)。
 
