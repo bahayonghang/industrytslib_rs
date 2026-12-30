@@ -49,7 +49,11 @@ pub(super) enum Cell<'a> {
 
 impl<'de: 'a, 'a> Deserialize<'de> for Cell<'a> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        Ok(Self::Source(<&RawValue>::deserialize(input)?, None))
+        let raw = <&RawValue>::deserialize(input)?;
+        if raw.get().starts_with(['[', '{']) {
+            return Err(serde::de::Error::custom("单元格必须是标量或空值"));
+        }
+        Ok(Self::Source(raw, None))
     }
 }
 

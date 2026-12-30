@@ -236,10 +236,12 @@ fn selected_integers_must_be_exact_but_unselected_literals_survive() {
             "{literal}"
         );
     }
-    // 伪造内部数字标记的对象在解码时就应被拒绝，不能进入数值转换。
-    let malformed = fill(r#"{"$serde_json::private::RawValue":"2"}"#).unwrap_err();
-    assert_eq!(malformed.code, "invalid_data");
-    assert!(malformed.field.starts_with("values.x[0]"));
+    // 数组和对象不是标量，即使键名与解码器内部标记相同也不能进入数值转换。
+    for literal in ["[2]", "{}", r#"{"$serde_json::private::RawValue":"2"}"#] {
+        let malformed = fill(literal).unwrap_err();
+        assert_eq!(malformed.code, "invalid_data");
+        assert!(malformed.field.starts_with("values.x[0]"));
+    }
     assert_eq!(ctx.used_bytes(), 0);
 }
 
