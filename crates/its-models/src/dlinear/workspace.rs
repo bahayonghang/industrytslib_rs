@@ -132,16 +132,20 @@ pub fn batch_bytes<const N: usize>(
         .ok_or_else(exhausted)
 }
 
-/// 从具名快照建模时，映射和投影常驻，检查通道及替换单个变量所需的空间临时持有。
+/// 通道去重表只借用名称，按桶容量上取整、控制字节和尾组计上界。
+pub(super) fn channel_bytes(config: &Config) -> Result<usize, Error> {
+    let names =
+        Count(config.channels.len().max(2)) * Count(4 * (size_of::<&String>() + 1)) + Count(16);
+    bytes(words(names))
+}
+
+/// 从具名快照建模时，映射和投影常驻，替换单个变量所需的空间临时持有。
 /// 名称总长按实参计算，错误的超长参数名也要在复制前准入。
 pub fn construction(config: &Config, entries: usize, keys: usize) -> Result<(usize, usize), Error> {
     let metadata =
         shared::<Config>() + shared::<Named>() + index(entries, Count(keys)) + layers(entries);
-    // 一次分配的去重表，按桶容量上取整、控制字节和尾组计上界。
-    let names =
-        Count(config.channels.len().max(2)) * Count(4 * (size_of::<&String>() + 1)) + Count(16);
     let matrix = Count(config.seq_len) * Count(config.pred_len);
-    let scratch = words(names).max(matrix + words(Count(KEY_CAPACITY)));
+    let scratch = matrix + words(Count(KEY_CAPACITY));
     Ok((bytes(metadata)?, bytes(scratch)?))
 }
 

@@ -20,6 +20,34 @@ pub(crate) struct Snapshot<T> {
     pub(crate) _shape: MemoryPermit,
 }
 
+impl<T> Snapshot<T> {
+    /// 取得全部额度后才允许复制。形状单独归还，数值可以移交给模型或视图。
+    pub(crate) fn copy_from(
+        token: &CancelToken,
+        shape: &[usize],
+        reason: &'static str,
+        copy: impl FnOnce() -> Result<Vec<T>, Error>,
+    ) -> Result<Self, Error> {
+        let bytes = shape
+            .iter()
+            .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid_array("快照字节数溢出"))?;
+        let dims = size_of_val(shape);
+        let mut permit = token.ctx.reserve(bytes + dims)?;
+        let shape_permit = permit.split_off(dims)?;
+        let start = Instant::now();
+        let values = copy()?;
+        token.record_copy(reason, bytes, start.elapsed());
+        Ok(Self {
+            values,
+            shape: shape.to_vec(),
+            permit,
+            _shape: shape_permit,
+        })
+    }
+}
+
 /// 只排列下标，不复制名称或打乱用户声明的列序。构造时调用者已交出解释器。
 pub(crate) struct NameIndex {
     order: Vec<usize>,
@@ -108,8 +136,12 @@ pub(crate) fn names(
     Ok((result, permit))
 }
 
+fn invalid_array(reason: &str) -> Error {
+    Error::new("invalid_shape", "array", "numpy", reason)
+}
+
 fn invalid(reason: &str) -> PyErr {
-    error(Error::new("invalid_shape", "array", "numpy", reason))
+    error(invalid_array(reason))
 }
 
 pub(crate) fn require_copy(copy: bool) -> PyResult<()> {
@@ -141,41 +173,26 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
     if !array.is_aligned() {
         return Err(invalid("数组未按元素类型对齐"));
     }
-    let bytes = array
-        .shape()
-        .iter()
-        .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
-        .filter(|&n| n <= isize::MAX as usize)
-        .ok_or_else(|| invalid("快照字节数溢出"))?;
-    // 形状随快照释放，不让消费数值的模型或输出视图继续占用这笔空间。
-    let dims = size_of_val(array.shape());
-    let mut permit = token.ctx.reserve(bytes + dims).map_err(error)?;
-    let shape_permit = permit.split_off(dims).map_err(error)?;
     let source = array.try_readonly().map_err(|_| invalid("数组正在写入"))?;
-    let start = Instant::now();
-    // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
-    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<bool>() {
-        let raw = array.as_raw_array().cast::<u8>();
-        // 安全性：已持有只读借用，bool 与 u8 等宽，按原始步长检查，不构造非法 bool 引用。
-        if unsafe { raw.deref_into_view() }.iter().any(|&v| v > 1) {
-            return Err(invalid("布尔掩码的存储字节必须为 0 或 1"));
+    Snapshot::copy_from(token, array.shape(), reason, || {
+        // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<bool>() {
+            let raw = array.as_raw_array().cast::<u8>();
+            // 安全性：已持有只读借用，bool 与 u8 等宽，按原始步长检查，不构造非法 bool 引用。
+            if unsafe { raw.deref_into_view() }.iter().any(|&v| v > 1) {
+                return Err(invalid_array("布尔掩码的存储字节必须为 0 或 1"));
+            }
         }
-    }
-    let values = if array.is_c_contiguous() {
-        source
-            .as_slice()
-            .map_err(|_| invalid("无法读取连续数组"))?
-            .to_vec()
-    } else {
-        source.as_array().iter().copied().collect()
-    };
-    token.record_copy(reason, bytes, start.elapsed());
-    Ok(Snapshot {
-        values,
-        shape: array.shape().to_vec(),
-        permit,
-        _shape: shape_permit,
+        Ok(if array.is_c_contiguous() {
+            source
+                .as_slice()
+                .map_err(|_| invalid_array("无法读取连续数组"))?
+                .to_vec()
+        } else {
+            source.as_array().iter().copied().collect()
+        })
     })
+    .map_err(error)
 }
 
 #[pyclass(frozen, module = "industrytslib_rs._native")]

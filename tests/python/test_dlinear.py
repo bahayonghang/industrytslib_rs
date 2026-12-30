@@ -247,6 +247,75 @@ class DLinearTest(unittest.TestCase):
         self.assertNotIn("numpy_writable", token.copies)
         self.assertIn("config_names", token.copies)
 
+    def test_preflight_before_weight_snapshot_or_package_read(self):
+        width = 16384
+        config = self.config | {"seq_len": width}
+        # 先放能装下的偏置，若逐项检查并复制，读到矩阵时已产生一次无效快照。
+        weights = {
+            "Linear_Trend.bias": np.zeros(1, np.float32),
+            "Linear_Trend.weight": np.zeros((1, width), np.float32),
+            "Linear_Seasonal.weight": np.zeros((1, width), np.float32),
+            "Linear_Seasonal.bias": np.zeros(1, np.float32),
+        }
+        bad_key = weights.copy()
+        bad_key["Linear_Seasonal.other"] = bad_key.pop("Linear_Seasonal.bias")
+        bad_shape = weights | {"Linear_Seasonal.bias": np.zeros((1, 1), np.float32)}
+        for case, channels, parameters in (
+            ("duplicate", ["x", "x"], weights),
+            ("blank", ["x", "\u3000"], weights),
+            ("key", self.channels, bad_key),
+            ("shape", self.channels, bad_shape),
+        ):
+            with self.subTest(case=case):
+                token = its.CancelToken(memory_bytes=8192)
+                with self.assertRaises(its.ModelError) as caught:
+                    its.DLinear(
+                        **(config | {"channels": channels}),
+                        weights=parameters,
+                        token=token,
+                    )
+                self.assertEqual(
+                    (caught.exception.code, caught.exception.field),
+                    ("invalid_model", "weights"),
+                )
+                self.assertEqual(set(token.copies), {"config_names"})
+                self.assertEqual(token.used_bytes, 0)
+
+        # 非目录路径不能掩盖预期结构本身的通道错误。
+        for channels in (["x", "x"], ["x", " \t"]):
+            with self.subTest(load=channels):
+                token = its.CancelToken(memory_bytes=8192)
+                with self.assertRaises(its.ModelError) as caught:
+                    its.DLinear.load_inference(
+                        Path(__file__), **(config | {"channels": channels}), token=token
+                    )
+                self.assertEqual(
+                    (caught.exception.code, caught.exception.field),
+                    ("invalid_package", "columns"),
+                )
+                self.assertEqual(token.used_bytes, 0)
+
+    def test_preflight_channel_workspace_is_temporary(self):
+        channels = [f"x{i}" for i in range(1024)]
+        config = self.config | {"channels": channels, "seq_len": 2048}
+        weights = {
+            name: np.zeros((1, 2048), np.float32) if name.endswith(".weight") else value
+            for name, value in reversed(self.weights.items())
+        }
+        # 只够名称快照，不够建立去重索引，不能先复制参数。
+        small = its.CancelToken(memory_bytes=30 << 10)
+        with self.assertRaises(its.ResourceError):
+            its.DLinear(**config, weights=weights, token=small)
+        self.assertEqual(set(small.copies), {"config_names"})
+        self.assertEqual(small.used_bytes, 0)
+
+        # 名称去重与投影导入分别放得下，同时预留则超额。
+        token = its.CancelToken(memory_bytes=72 << 10)
+        model = its.DLinear(**config, weights=weights, token=token)
+        self.assertEqual(token.copies["config_names"]["count"], 1)
+        del model
+        self.assertEqual(token.used_bytes, 0)
+
     def test_tensor_export_copies_logical_axes_once(self):
         weights = {
             name: np.array([[1, 0, 0], [0, 0, 1]], np.float32)

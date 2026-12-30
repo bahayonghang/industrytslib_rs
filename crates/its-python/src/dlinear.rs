@@ -1,6 +1,5 @@
 //! CPU float32 DLinear。绑定只负责交接缓冲和提交完整训练结果。
 
-use std::num::Saturating as Count;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -135,18 +134,8 @@ fn tensor(
 
 // 只在导出时复制一次数值，形状和索引的临时空间不随 NumPy 视图常驻。
 fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, Error> {
-    let shape = value.dims();
-    let bytes = workspace::bytes(shape.iter().fold(Count(1), |n, &d| n * Count(d)))?;
-    let mut permit = token.ctx.reserve(bytes + size_of_val(shape))?;
-    let shape_permit = permit.split_off(size_of_val(shape))?;
-    let start = Instant::now();
-    let values = value.to_flat_vec().map_err(backend)?;
-    token.record_copy("tensor_to_numpy", bytes, start.elapsed());
-    Ok(Snapshot {
-        values,
-        shape: shape.to_vec(),
-        permit,
-        _shape: shape_permit,
+    Snapshot::copy_from(token, value.dims(), "tensor_to_numpy", || {
+        value.to_flat_vec().map_err(backend)
     })
 }
 
@@ -240,6 +229,11 @@ impl PyDLinear {
         token.ctx.check().map_err(error)?;
         require_copy(copy)?;
         let (cfg, mut permit) = config(settings, &token)?;
+        // 脱离解释器时只检查自有配置。回到解释器后才读取参数表及其可变数组。
+        let plan = settings
+            .py()
+            .detach(|| cfg.prepare(&token.ctx))
+            .map_err(error)?;
         let incompatible = || {
             error(Error::new(
                 "invalid_model",
@@ -249,13 +243,7 @@ impl PyDLinear {
             ))
         };
         let weights = weights.cast::<PyDict>().map_err(|_| incompatible())?;
-        if weights.len()
-            != 4 * if cfg.individual {
-                cfg.channels.len()
-            } else {
-                1
-            }
-        {
+        if weights.len() != plan.parameter_count() {
             return Err(incompatible());
         }
         let mut keys = 0usize;
@@ -263,9 +251,17 @@ impl PyDLinear {
             keys = keys.saturating_add(key.extract::<&str>().map_err(|_| incompatible())?.len());
         }
         let (metadata, scratch) =
-            workspace::construction(&cfg, weights.len(), keys).map_err(error)?;
+            workspace::construction(plan.config(), weights.len(), keys).map_err(error)?;
         let total = permit.bytes_in(&token.ctx).saturating_add(metadata);
         permit = token.ctx.resize(permit, total).map_err(error)?;
+        plan.check_shapes(|name, shape| {
+            token.ctx.check().map_err(error)?;
+            let value = weights.get_item(name)?.ok_or_else(incompatible)?;
+            if array(&value, "weights")?.shape() != shape {
+                return Err(incompatible());
+            }
+            Ok(())
+        })?;
         let mut parameters = Named::new();
         for (key, value) in weights.iter() {
             let data = snapshot(array(&value, "weights")?, copy, &token)?;
@@ -279,7 +275,7 @@ impl PyDLinear {
         // 构造器逐个用私有变量替换输入张量，常驻部分沿用快照许可。
         let _scratch = token.ctx.reserve(scratch).map_err(error)?;
         let model = compute(settings.py(), &token, |_| {
-            DLinear::from_named(cfg, parameters).map_err(|_| {
+            plan.import(parameters).map_err(|_| {
                 Error::new(
                     "invalid_model",
                     "weights",

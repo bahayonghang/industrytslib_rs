@@ -1,7 +1,6 @@
 //! DLinear 的 CPU float32 预测与可微前向。参数行是预测步，列是历史步。
 
-use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use candle_core::{CpuStorage, Device, Module, Result, Storage, Tensor, Var};
@@ -10,9 +9,11 @@ pub use its_nn::decomposition::check_finite;
 use its_nn::decomposition::{Components, moving_average};
 use serde::{Deserialize, Serialize};
 
+mod import;
 mod package;
 mod prediction;
 pub mod workspace;
+pub use import::ImportPlan;
 pub use package::{InferencePackage, TrainingPackage};
 pub use prediction::{Backward, FlatPrediction, Pending, Prediction};
 
@@ -130,19 +131,7 @@ pub struct DLinear {
 
 impl DLinear {
     pub fn from_named(config: Config, parameters: Named) -> Result<Self> {
-        let mut names = HashSet::with_capacity(config.channels.len());
-        if config.seq_len == 0
-            || config.pred_len == 0
-            || config.moving_avg.is_multiple_of(2)
-            || config.channels.is_empty()
-            || config
-                .channels
-                .iter()
-                .any(|name| name.trim().is_empty() || !names.insert(name))
-        {
-            candle_core::bail!("历史和预测长度须为正，窗口须为正奇数，通道名不能为空或重复")
-        }
-        drop(names);
+        config.validate()?;
         Self::build(Arc::new(config), parameters)
     }
 
@@ -152,48 +141,30 @@ impl DLinear {
     }
 
     fn build(config: Arc<Config>, mut parameters: Named) -> Result<Self> {
-        let count = if config.individual {
-            config.channels.len()
-        } else {
-            1
-        };
+        let count = config.groups();
         if parameters.len() != 4 * count {
             candle_core::bail!("DLinear 具名参数数量与投影配置不符")
         }
-        let mut name = String::with_capacity(KEY_CAPACITY);
-        let mut parameter =
-            |branch: &str, i: usize, suffix: &str, shape: &[usize]| -> Result<Tensor> {
-                name.clear();
-                name.push_str(branch);
-                if config.individual {
-                    write!(name, ".{i}").unwrap();
-                }
-                name.push_str(suffix);
-                let Some(value) = parameters.get_mut(&name) else {
-                    candle_core::bail!("缺少参数 {name}")
-                };
-                if value.dims() != shape {
-                    candle_core::bail!("参数 {name} 的维度不符")
-                }
-                check_finite(value)?;
-                *value = Var::from_tensor(&value.detach())?.into_inner();
-                Ok(value.clone())
+        let parameter = |name: &str, shape: &[usize]| -> Result<Tensor> {
+            let Some(value) = parameters.get_mut(name) else {
+                candle_core::bail!("缺少参数 {name}")
             };
-        let mut layers = |branch: &str| -> Result<Vec<Linear>> {
-            let mut layers = Vec::with_capacity(count);
-            for i in 0..count {
-                let weight = parameter(branch, i, ".weight", &[config.pred_len, config.seq_len])?;
-                let bias = parameter(branch, i, ".bias", &[config.pred_len])?;
-                layers.push(Linear::new(weight, Some(bias)));
+            if value.dims() != shape {
+                candle_core::bail!("参数 {name} 的维度不符")
             }
-            Ok(layers)
+            check_finite(value)?;
+            *value = Var::from_tensor(&value.detach())?.into_inner();
+            Ok(value.clone())
         };
-        let seasonal = layers(SEASONAL)?;
-        let trend = layers(TREND)?;
+        let mut layers = [Vec::with_capacity(count), Vec::with_capacity(count)];
+        for projection in config.projections(parameter) {
+            let (branch, weight, bias) = projection?;
+            layers[branch].push(Linear::new(weight, Some(bias)));
+        }
         Ok(Self {
             config,
             parameters: Arc::new(parameters),
-            layers: Arc::new([seasonal, trend]),
+            layers: Arc::new(layers),
         })
     }
 
@@ -243,8 +214,13 @@ impl DLinear {
     }
 
     pub fn decode(config: Config, bytes: &[u8]) -> Result<Self> {
+        config.validate()?;
+        Self::decode_validated(config, bytes)
+    }
+
+    fn decode_validated(config: Config, bytes: &[u8]) -> Result<Self> {
         let weights = candle_core::safetensors::load_buffer(bytes, &Device::Cpu)?;
-        Self::from_named(config, weights.into_iter().collect())
+        Self::build(Arc::new(config), weights.into_iter().collect())
     }
 
     fn project(&self, x: &Tensor, layers: &[Linear], train: bool) -> Result<Tensor> {

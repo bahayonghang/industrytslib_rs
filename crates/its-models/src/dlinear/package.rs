@@ -469,6 +469,12 @@ impl DLinear {
         ctx: &RunContext,
     ) -> Result<Bundle, Error> {
         ctx.check()?;
+        if !config.valid_window() {
+            return Err(invalid("structure", "历史、预测长度或滑窗无效"));
+        }
+        if !config.check_channels(ctx)? {
+            return Err(invalid("columns", "列缺失、重复或顺序与配置不一致"));
+        }
         let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx), pin)?;
         #[cfg(test)]
         tests::replace_after_check(directory);
@@ -489,7 +495,8 @@ impl DLinear {
             &manifest.partitions[0].0.file.0,
             "weights",
             ctx,
-            |bytes| Self::decode(structure, bytes),
+            // 已与预检通过的调用方配置逐项比较，不再为包内结构分配去重表。
+            |bytes| Self::decode_validated(structure, bytes),
             workspace::model_index,
         )?;
         Ok(Bundle {
