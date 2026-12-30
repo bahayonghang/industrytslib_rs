@@ -57,7 +57,7 @@ cargo run --locked -p its-cli --features project -- run "$file"
 python -c 'import sys, industrytslib_rs as its; print(its.run(sys.argv[1]))' "$file"
 ```
 
-同一份 TOML 可交给 `its_runtime::project::run`、`industryts-rs run` 或已安装的 Python 包。`input` 和 `package` 的相对路径以 TOML 所在目录为准。三端都返回 `manifest`、`outputs` 和 `search`。示例先训练、保存并重载临时推理包，返回留出段预测，再固定其他历史格，只替换最后一步的 `value`。每代 8 个候选共用一次批预测，24 次评价后停止。临时包不发布，结果不下发到设备。详见[项目回放与复算](docs/迁移验收.md#核对三端项目)。
+同一份 TOML 可交给 `its_runtime::project::run`、`industryts-rs run` 或已安装的 Python 包。`input` 和 `package` 的相对路径以 TOML 所在目录为准。三端都返回 `manifest`、`outputs` 和 `search`。示例分别训练、保存并重载两个临时 Ridge 包。历史模型只做留出段预测。响应模型固定历史观测，只改变独立的动作列。每代 8 个候选共用一次批预测，24 次评价后停止。临时包不发布，结果不下发到设备。详见[项目回放与复算](docs/迁移验收.md#核对三端项目)。
 
 ## 检查项目
 

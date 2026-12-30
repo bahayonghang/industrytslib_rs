@@ -75,6 +75,8 @@ Ridge 拟合和预测在复制窗口前先预留求解或输出空间。预处�
 
 当前 CPU 包可直接[回放项目](../README.md#回放同一个项目)，也可[独立求解](#独立求解和批量评价)。`its.run(path, token=token)` 接收 TOML 文件路径，返回普通字典。`manifest` 记录设备及其来源、配额、版本和输入摘要。`outputs` 是本次操作的结果。只有配置了候选搜索才返回非空的 `search`。`token.copies["project_json"]` 记录结果从 Rust 交给 Python 的一次字节复制。解码后的字典由 Python 持有，不计入 Rust 常驻内存。
 
+项目失败时，`IndustryTSError` 保留 `code`、`field`、`origin` 和 `reason`。`stage` 区分配置检查、读取输入、训练、加载、搜索和结果交付等阶段。解析出有效运行标识后，`run_id` 与项目一致。项目尚未解析或标识无效时不填运行标识。SDK 和 CLI 的诊断使用相同字段，缺失的可选项不写入 JSON。
+
 ### 后续配置和模型接口
 
 下面两节的 `Overrides`、`TrainResult`、`Config`、`Trainer` 和通用模型工厂是目标接口，当前 wheel 尚未提供。
