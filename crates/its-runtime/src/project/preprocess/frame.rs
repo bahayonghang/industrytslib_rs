@@ -126,8 +126,19 @@ fn timestamp(dtype: &str, value: &str) -> Result<i64, Error> {
         "Int64" => serde_json::from_str(value).map_err(|_| bad()),
         DATETIME => {
             let Text(text) = serde_json::from_str(value).map_err(|_| bad())?;
+            // Chrono 只保留到纳秒。先检查原始小数秒，微秒以后的尾零不改变坐标。
+            if let Some((_, fraction)) = text.split_once('.')
+                && fraction
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .skip(6)
+                    .any(|d| d != b'0')
+            {
+                return Err(bad());
+            }
             let dt = DateTime::parse_from_rfc3339(&text).map_err(|_| bad())?;
-            if !dt.timestamp_subsec_nanos().is_multiple_of(1000) {
+            // 闰秒不能无歧义地映射到 Unix 微秒轴。
+            if dt.timestamp_subsec_nanos() >= 1_000_000_000 {
                 return Err(bad());
             }
             Ok(dt.timestamp_micros())

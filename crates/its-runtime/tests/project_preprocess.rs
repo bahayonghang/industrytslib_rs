@@ -61,6 +61,29 @@ fn filling_respects_limits_and_keeps_unselected_nan_distinct_from_null() {
 }
 
 #[test]
+fn microsecond_axis_accepts_trailing_zeros_but_never_rounds_coordinates() {
+    let ctx = RunContext::new(4 << 20, None);
+    let mut input = frame();
+    input["values"]["ts"][0] = json!("2025-01-01T08:00:00.1234560000+08:00");
+    let output = run("impute_forward_fill", &input, &ctx).unwrap();
+    assert_eq!(output["values"]["ts"], input["values"]["ts"]);
+    for value in [
+        "2025-01-01T00:00:00.0000001Z",
+        "2025-01-01T00:00:00.0000000001Z",
+        "2025-01-01T08:00:00.123456000001+08:00",
+        "2016-12-31T23:59:60Z",
+    ] {
+        input["values"]["ts"][0] = json!(value);
+        let err = run("impute_forward_fill", &input, &ctx).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_preprocess", "times")
+        );
+    }
+    assert_eq!(ctx.used_bytes(), 0);
+}
+
+#[test]
 fn interpolation_uses_elapsed_time_and_refuses_future_values_online() {
     let ctx = RunContext::new(4 << 20, None);
     let mut input = frame();
