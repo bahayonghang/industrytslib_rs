@@ -4,7 +4,7 @@ use crate::{CancelToken, buffer, error};
 use buffer::Snapshot as Array;
 use its_core::{Error, MemoryPermit};
 use its_data::{Observation, Scan, Signal, Snapshot, SnapshotBuilder};
-use numpy::{Element, PyArrayDyn};
+use numpy::{Element, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -14,10 +14,7 @@ pub(super) fn array<T: Element + Copy + 'static>(
     field: &'static str,
     token: &CancelToken,
 ) -> PyResult<Array<T>> {
-    let array = obj
-        .cast::<PyArrayDyn<T>>()
-        .map_err(|_| shape(field, "数组类型不匹配，禁止自动改变精度"))?;
-    buffer::snapshot(array, true, token)
+    buffer::snapshot(buffer::input(obj, field, "dataset")?, true, token)
 }
 
 fn shape(field: &'static str, reason: &'static str) -> PyErr {
@@ -93,28 +90,36 @@ impl Chunk {
         width: usize,
         token: &CancelToken,
     ) -> PyResult<Self> {
-        let values = array::<f64>(values, "values", token)?;
-        let valid = array::<bool>(valid, "valid", token)?;
-        if values.shape.len() != 2 || values.shape[1] != width || valid.shape != values.shape {
-            return Err(shape(
-                "values",
-                "数值和掩码须为相同的 [行, 列]，列数须与声明相同",
-            ));
+        let values = buffer::input::<f64>(values, "values", "dataset")?;
+        let valid = buffer::input::<bool>(valid, "valid", "dataset")?;
+        let time = buffer::input::<i64>(time, "time", "dataset")?;
+        let available = available
+            .map(|v| buffer::input::<i64>(v, "available_at", "dataset"))
+            .transpose()?;
+        if values.ndim() != 2 || values.shape()[1] != width {
+            return Err(shape("values", "需要 [行, 列] 数组，列数须与声明相同"));
         }
-        let times = |obj, field| {
-            let values_at = array::<i64>(obj, field, token)?;
-            if values_at.shape != [values.shape[0]] {
+        if valid.shape() != values.shape() {
+            return Err(shape("valid", "掩码须与数值逐轴一致"));
+        }
+        for (field, axis) in [("time", Some(time)), ("available_at", available)] {
+            if axis.is_some_and(|a| a.shape() != [values.shape()[0]]) {
                 return Err(shape(field, "每行须有一个 UTC 毫秒时间戳"));
             }
+        }
+        let times = |axis| -> PyResult<Times> {
             Ok(Times {
-                values: values_at,
+                values: buffer::snapshot(axis, true, token)?,
                 unit: Unit::Millis,
             })
         };
         Ok(Self {
-            time: times(time, "time")?,
-            available: available.map(|v| times(v, "available_at")).transpose()?,
-            values: Values::Matrix(values, valid),
+            time: times(time)?,
+            available: available.map(times).transpose()?,
+            values: Values::Matrix(
+                buffer::snapshot(values, true, token)?,
+                buffer::snapshot(valid, true, token)?,
+            ),
         })
     }
 

@@ -213,6 +213,55 @@ class DatasetTest(unittest.TestCase):
                 self.assertEqual(list(data.fit["features"]), data.features)
                 self.assertEqual(list(data.fit["targets"]), data.targets)
 
+    def test_partition_limits_precede_stream_consumption(self):
+        low, high = -(2**63), 2**63 - 1
+        for changes in (
+            {"history": 2**64 - 1},
+            {"train_end": low + 3999, "validation_end": low + 6999},
+            {"train_end": high - 4999, "validation_end": high - 1999},
+            {"train_end": high - 3000, "validation_end": high},
+            {"train_end": high - 5999, "validation_end": high - 2999, "strict": True, "horizon": 1},
+            # 两边均未越界，合起来却超过可表示的毫秒跨度。
+            {"step_ms": 1, "train_end": -6, "validation_end": high - 6},
+        ):
+            with self.subTest(changes=changes):
+                stream = SingleUse(chunked())
+                with self.assertRaises(its.DataQualityError) as caught:
+                    its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **(PLAN | changes))
+                self.assertEqual(caught.exception.code, "empty_partition")
+                self.assertIsNotNone(stream.table)
+                self.assertEqual(len(its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **PLAN).train), 2)
+
+        # 分区恰好贴住两个时间端点时仍允许正常使用。
+        for start in (low, high - 11000):
+            args = sample()
+            args["time"] += start
+            plan = PLAN | {"train_end": start + 5000, "validation_end": start + 8000}
+            data = its.Dataset.from_numpy(**args, **plan)
+            self.assertEqual([len(data.train), len(data.validation), len(data.test)], [2, 2, 2])
+
+    def test_numpy_preflight_rejects_all_metadata_before_snapshot(self):
+        x = np.ones((1024, 3))
+        time = np.arange(len(x), dtype=np.int64)
+        args = dict(values=x, valid=np.ones_like(x, dtype=np.bool_), time=time)
+        for field, bad in (
+            ("values", x[:, :-1]),
+            ("valid", args["valid"][:-1]),
+            ("valid", x),
+            ("time", time.astype(np.float64)),
+            ("time", time[:, None]),
+            ("available_at", time[:-1]),
+            ("available_at", np.ndarray(time.shape, np.int64, bytearray(time.nbytes + 1), offset=1)),
+        ):
+            for limit in (8192, 1 << 20):
+                token = its.CancelToken(memory_bytes=limit)
+                with self.subTest(field=field, limit=limit, shape=bad.shape):
+                    with self.assertRaises(its.ShapeError) as caught:
+                        its.Dataset.from_numpy(**(args | {field: bad}), columns=COLUMNS, token=token, **PLAN)
+                    self.assertEqual(caught.exception.field, field)
+                    self.assertFalse(any(key.startswith("numpy_") for key in token.copies))
+                    self.assertEqual(token.used_bytes, 0)
+
     def test_time_roles_are_distinct_before_taking_the_stream(self):
         table = chunked()
         for time, published in (("", None), ("time", ""), ("time", "time"), ("a", None), ("time", "b")):

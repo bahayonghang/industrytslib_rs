@@ -123,13 +123,27 @@ impl Plan {
             let (required, _, _) = feature.requirements(validation)?;
             warmup = warmup.max(required);
         }
-        let before = if self.strict {
-            self.history.saturating_add(warmup)
+        // 训练必须从段内取得历史。其起点即段起点，有限预热和索引阶段一样可截断。
+        // 验证和测试在严格模式下还要各自留出完整的历史及隔离带。
+        let train = self.history as u128 + self.horizon as u128;
+        let held_out = if self.strict {
+            train + warmup as u128
         } else {
-            0
+            self.horizon as u128
         };
-        if self.horizon.saturating_add(before) > validation {
+        let step = self.step_ms as u128;
+        let validation = validation as u128;
+        // 只比较格数，不将不可信的窗口长度乘以毫秒步长。时间端点及整段跨度都须可表示。
+        if held_out > validation
+            || train > self.train_end.abs_diff(i64::MIN) as u128 / step
+            || held_out > self.validation_end.abs_diff(i64::MAX) as u128 / step
+            || train + validation + held_out > i64::MAX as u128 / step
+        {
             return Err(empty_partition());
+        }
+        // 即便两侧只各取一个窗口，索引也要为整个验证区和最短测试区保留候选位置。
+        if validation + held_out + 1 > (isize::MAX as usize / size_of::<Window>()) as u128 {
+            return Err(invalid("samples", "窗口索引过大"));
         }
         Ok(())
     }

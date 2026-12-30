@@ -156,6 +156,22 @@ pub(crate) fn require_copy(copy: bool) -> PyResult<()> {
     Ok(())
 }
 
+/// 只借用数组元数据。多输入请求须在制作第一份快照前核对完全部输入。
+pub(crate) fn input<'a, 'py, T: Element>(
+    value: &'a Bound<'py, PyAny>,
+    field: &str,
+    origin: &str,
+) -> PyResult<&'a Bound<'py, PyArrayDyn<T>>> {
+    let shape = |reason: &str| error(Error::new("invalid_shape", field, origin, reason));
+    let array = value
+        .cast::<PyArrayDyn<T>>()
+        .map_err(|_| shape("需要指定精度和本机字节序的 NumPy 数组"))?;
+    if !array.is_aligned() {
+        return Err(shape("数组未按元素类型对齐"));
+    }
+    Ok(array)
+}
+
 pub(crate) fn snapshot<T: Element + Copy + 'static>(
     array: &Bound<'_, PyArrayDyn<T>>,
     copy: bool,
@@ -163,16 +179,15 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
 ) -> PyResult<Snapshot<T>> {
     token.ctx.check().map_err(error)?;
     require_copy(copy)?;
+    // 安全性：已附着解释器，类型已核实且借用仍有效。按当前 ABI 读取标志，不回调子类的 flags 属性。
+    let flags = unsafe { (*numpy::npyffi::_PyArray_GET_ITEM_DATA(array.as_array_ptr())).flags };
     let reason = if !array.is_c_contiguous() {
         "numpy_strided"
-    } else if array.getattr("flags")?.getattr("writeable")?.is_truthy()? {
+    } else if flags & numpy::npyffi::NPY_ARRAY_WRITEABLE != 0 {
         "numpy_writable"
     } else {
         "numpy_readonly_alias"
     };
-    if !array.is_aligned() {
-        return Err(invalid("数组未按元素类型对齐"));
-    }
     let source = array.try_readonly().map_err(|_| invalid("数组正在写入"))?;
     Snapshot::copy_from(token, array.shape(), reason, || {
         // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
