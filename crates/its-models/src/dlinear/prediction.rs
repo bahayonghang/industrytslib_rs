@@ -1,4 +1,4 @@
-use candle_core::{Tensor, Var};
+use candle_core::{CpuStorage, Device, Storage, Tensor, Var};
 use its_core::{Error, MemoryPermit, RunContext};
 
 use super::workspace::{Shapes, Workspace, bytes, resident, storage};
@@ -24,6 +24,19 @@ pub struct Prediction {
 impl Prediction {
     pub fn values(&self) -> TensorView<'_> {
         TensorView::from(&self.values)
+    }
+}
+
+/// 仅把连续的预测值交给非张量调用方，输出保留独立的字节许可。
+#[derive(Debug)]
+pub struct FlatPrediction {
+    values: Vec<f64>,
+    _permit: MemoryPermit,
+}
+
+impl FlatPrediction {
+    pub fn values(&self) -> &[f64] {
+        &self.values
     }
 }
 
@@ -80,6 +93,66 @@ impl<P> Backward<P> {
 }
 
 impl DLinear {
+    /// 输入和输出均为连续的批、时间、通道。转换与前向共用一次许可，不重复计算输入。
+    pub fn predict_flat(&self, input: &[f64], run: &RunContext) -> Result<FlatPrediction, Error> {
+        self.project_flat(input, run, resident(self))
+    }
+
+    pub(super) fn project_flat(
+        &self,
+        input: &[f64],
+        run: &RunContext,
+        parameters: std::num::Saturating<usize>,
+    ) -> Result<FlatPrediction, Error> {
+        run.check()?;
+        let invalid = |reason| Error::new("invalid_data", "input", ID, reason);
+        let channels = self.config.channels.len();
+        let steps = self.config.seq_len;
+        let width = steps
+            .checked_mul(channels)
+            .ok_or_else(|| invalid("历史窗口维度溢出"))?;
+        if input.is_empty() || !input.len().is_multiple_of(width) {
+            return Err(invalid("输入必须包含完整历史窗口"));
+        }
+        let batch = input.len() / width;
+        let shape = Shapes::new(self.config(), batch);
+        let result = shape.future + shape.future;
+        // 原预测、可能的连续化副本与 f64 结果在拷出时共存。
+        let peak = parameters + shape.history + shape.inference().max(result + result);
+        let mut permit = run.reserve(bytes(peak)?)?;
+        let mut raw = Vec::with_capacity(input.len());
+        for block in input.chunks(4096) {
+            run.check()?;
+            for &x in block {
+                let x = x as f32;
+                if !x.is_finite() {
+                    return Err(invalid("输入超出有限 float32 范围"));
+                }
+                raw.push(x);
+            }
+        }
+        let x = Tensor::from_vec(raw, (batch, steps, channels), &Device::Cpu).map_err(backend)?;
+        run.check()?;
+        let prediction = self.evaluate(&x, false).map_err(backend)?.prediction;
+        run.check()?;
+        let contiguous = prediction.contiguous().map_err(backend)?;
+        let (storage, layout) = contiguous.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(source)) = &*storage else {
+            return Err(invalid("预测必须是 CPU float32"));
+        };
+        let start = layout.start_offset();
+        let mut values = Vec::with_capacity(prediction.elem_count());
+        for block in source[start..start + prediction.elem_count()].chunks(4096) {
+            run.check()?;
+            values.extend(block.iter().copied().map(f64::from));
+        }
+        run.check()?;
+        Ok(FlatPrediction {
+            values,
+            _permit: permit.split_off(bytes(result)?)?,
+        })
+    }
+
     /// 独立推理与重载后的推理均在本次请求内核算输入整块、模型及工作区。
     pub fn forward(&self, input: &Tensor, run: &RunContext) -> Result<Prediction, Error> {
         run.check()?;

@@ -69,7 +69,7 @@ def checked_tests(suite, text):
 
 def summarize(trials):
     if len(trials) != 3 or not trials[0]['tests'] or any(t['tests'] != trials[0]['tests'] for t in trials):
-        raise ValueError('三个冷进程没有执行相同的实库用例')
+        raise ValueError('三个冷进程没有执行相同的测试用例')
     times = [t['wall_ns'] for t in trials]
     peaks = [t['peak_bytes'] for t in trials]
     if not all(type(v) is int and v > 0 for v in times + peaks):
@@ -95,6 +95,39 @@ def identity(name, case):
                 command=f'python -B -S tools/reference/capture_services.py --issue {suite.issue} --output "$OUT"')
 
 
+def validate_release(name, suite, row, tests):
+    """核对冷启动集成测试共同的构建来源、计量范围和三个样本。"""
+    platform = PLATFORMS.get(row['platform'])
+    perf = row['performance']
+    if (not platform or not _instant(row['comparison_at'])
+            or not re.fullmatch('[0-9a-f]{40}', row['implementation_version'])
+            or not isinstance(perf, dict) or perf.get('method') != 'cold_release_test'
+            or perf.get('memory') != platform.memory or type(perf.get('threads')) is not int
+            or perf['threads'] != 1 or type(perf.get('warmups')) is not int or perf['warmups'] != 0
+            or not all(isinstance(perf.get(k), str) and perf[k].strip() for k in ('cpu', 'os'))
+            or not isinstance(perf.get('binary_sha256'), str)
+            or not re.fullmatch('[0-9a-f]{64}', perf['binary_sha256'])):
+        raise ValueError(f'{name} 缺少实测环境或程序摘要')
+    build = perf.get('build')
+    if (not isinstance(build, dict) or build.get('commit') != row['implementation_version']
+            or build.get('dirty') is not False or build.get('profile') != 'release'
+            or build.get('binary_sha256') != perf['binary_sha256']
+            or build.get('package') != suite.package or build.get('features') != list(suite.features)
+            or build.get('test') != suite.target or build.get('target') != platform.target
+            or not isinstance(build.get('rustc_commit'), str) or not isinstance(build.get('rustc'), str)
+            or not re.fullmatch('[0-9a-f]{40}', build['rustc_commit'])
+            or f"({build['rustc_commit'][:9]} " not in build['rustc']
+            or (build.get('source_sha256'), build.get('lock_sha256')) != committed(build['commit'])):
+        raise ValueError(f'{name} 实测与原生构建不符')
+    if not all(isinstance(perf.get(k), list) and len(perf[k]) == 3 for k in ('wall_ns', 'peak_bytes')):
+        raise ValueError(f'{name} 缺少三个独立进程')
+    cost = summarize([dict(tests=tests, wall_ns=t, peak_bytes=p)
+                      for t, p in zip(perf['wall_ns'], perf['peak_bytes'])])
+    if any(perf.get(k) != v or type(perf[k]) is not type(v) for k, v in cost.items()):
+        raise ValueError(f'{name} 延迟或吞吐不符')
+    return build
+
+
 def validate_services(root, issue, records):
     require_suites(issue, records)
     cases = contracts(root)
@@ -105,18 +138,11 @@ def validate_services(root, issue, records):
         name = row['branch']
         case = cases[name]
         suite = SUITES[name]
-        if (any(row[k] != v for k, v in identity(name, case).items())
-                or row['platform'] not in PLATFORMS or not _instant(row['comparison_at'])
-                or not re.fullmatch('[0-9a-f]{40}', row['implementation_version'])):
+        if any(row[k] != v for k, v in identity(name, case).items()):
             raise ValueError(f'{name} 数据源记录与版本、范围或命令不匹配')
         batch = row['batch'], row['platform'], row['implementation_version']
         perf = row['performance']
-        platform = PLATFORMS[row['platform']]
-        if (not isinstance(perf, dict) or perf.get('method') != 'cold_release_test'
-                or perf.get('memory') != platform.memory or perf.get('threads') != 1
-                or perf.get('warmups') != 0 or not perf.get('cpu') or not perf.get('os')
-                or not re.fullmatch('[0-9a-f]{64}', perf.get('binary_sha256', ''))):
-            raise ValueError(f'{name} 缺少实测环境或程序摘要')
+        build = validate_release(name, suite, row, case['outputs']['tests'])
         # libsqlite3-sys 0.40.0 的 bundled 引擎。编译器可随主机变化，但须有名字和版本。
         if name == 'sqlite' and (
                 perf.get('sqlite') != '3.54.1' or not isinstance(perf.get('cc'), str)
@@ -130,23 +156,8 @@ def validate_services(root, issue, records):
             if (not isinstance(image, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', image)
                     or images.setdefault(ref, image) != image):
                 raise ValueError(f'{name} 运行和停服的镜像身份不符')
-        build = perf.get('build')
-        if (not isinstance(build, dict) or build.get('commit') != row['implementation_version']
-                or build.get('dirty') is not False or build.get('profile') != 'release'
-                or build.get('binary_sha256') != perf['binary_sha256']
-                or binaries.setdefault(suite.binary, build['binary_sha256']) != build['binary_sha256']
-                or build.get('package') != suite.package or build.get('features') != row['features']
-                or build.get('test') != suite.target or build.get('target') != platform.target
-                or not re.fullmatch('[0-9a-f]{40}', build.get('rustc_commit', ''))
-                or f"({build['rustc_commit'][:9]} " not in build.get('rustc', '')
-                or (build.get('source_sha256'), build.get('lock_sha256')) != committed(build['commit'])):
+        if binaries.setdefault(suite.binary, build['binary_sha256']) != build['binary_sha256']:
             raise ValueError(f'{name} 实测与原生构建不符')
         groups.add((*batch, build['rustc_commit']))
-        if len(perf.get('wall_ns', [])) != 3 or len(perf.get('peak_bytes', [])) != 3:
-            raise ValueError(f'{name} 缺少三个独立进程')
-        cost = summarize([dict(tests=case['outputs']['tests'], wall_ns=t, peak_bytes=p)
-                          for t, p in zip(perf['wall_ns'], perf['peak_bytes'])])
-        if any(perf.get(k) != v for k, v in cost.items()):
-            raise ValueError(f'{name} 延迟或吞吐不符')
     if len(groups) != 1:
         raise ValueError(f'#{issue} 实测批次或来源不一致')

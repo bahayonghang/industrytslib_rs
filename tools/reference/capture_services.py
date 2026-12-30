@@ -19,34 +19,52 @@ from services import (ISSUES, SCENARIO, SUITES, check_observed, checked_tests, c
                       identity, summarize)
 
 
-def build_test(suite, origin, compiler):
+def compile_tests(suite, compiler, *, build_path=None):
     target = PLATFORMS[HOST].target
     build = target_dir(compiler)
-    cargo, env = compiler_tools()
+    cargo, env = compiler_tools(build_path)
     args = [cargo, 'test', '--locked', '--release', '--no-run', '--no-default-features',
             '--target', target, '--target-dir', str(build), '-p', suite.package,
             '--features', ','.join(suite.features), '--test', suite.target,
             '--message-format=json-render-diagnostics']
     messages = subprocess.check_output(args, cwd=ROOT, env=env)
-    item, = [m for m in map(json.loads, messages.splitlines()) if m['reason'] == 'compiler-artifact'
-             and m['target']['kind'] == ['test'] and m['target']['name'] == suite.target]
+    artifacts = [m for m in map(json.loads, messages.splitlines()) if m['reason'] == 'compiler-artifact'
+                 and m['target']['kind'] in (['test'], ['bin'])]
+    return (build / target / 'release').resolve(), artifacts
+
+
+def release_program(suite, release, item):
+    if not item.get('executable'):
+        raise ValueError(f'{suite.target} 缺少可执行文件')
     program = Path(item['executable']).resolve(strict=True)
     manifest = ROOT / 'crates' / suite.package / 'Cargo.toml'
     profile = item['profile']
     if (Path(item['manifest_path']).resolve() != manifest.resolve()
             or not item['package_id'].endswith('#' + SDK_VERSION)
-            or item['features'] != list(suite.features) or not profile['test']
+            or item['features'] != list(suite.features) or item['reason'] != 'compiler-artifact'
+            or profile['test'] is not (item['target']['kind'] == ['test'])
             or profile['debug_assertions'] or profile['opt_level'] != '3'
             # Cargo 可按包和单元哈希拆分目录，不能假设测试总在 release/deps。
-            or not program.is_relative_to((build / target / 'release').resolve())
-            or not program.stem.startswith(suite.target + '-')):
-        raise ValueError(f'{suite.target} 不是指定后端的 release 测试程序')
+            or not program.is_relative_to(release) or not program.is_file()
+            or profile['test'] and not program.stem.startswith(suite.target + '-')):
+        raise ValueError(f'{suite.target} 不是指定后端的 release 程序')
+    return program
+
+
+def test_details(suite, origin, compiler, program):
     details = describe(program)
-    receipt = dict(**origin, **compiler, package=suite.package, features=item['features'],
-                   profile='release', test=suite.target, target=target,
+    receipt = dict(**origin, **compiler, package=suite.package, features=list(suite.features),
+                   profile='release', test=suite.target, target=PLATFORMS[HOST].target,
                    binary_sha256=details['binary_sha256'])
     details.update(method='cold_release_test', build=receipt)
-    return program, details
+    return details
+
+
+def build_test(suite, origin, compiler):
+    release, artifacts = compile_tests(suite, compiler)
+    item, = [m for m in artifacts if m['target']['kind'] == ['test'] and m['target']['name'] == suite.target]
+    program = release_program(suite, release, item)
+    return program, test_details(suite, origin, compiler, program)
 
 
 def observed_images(name, case):

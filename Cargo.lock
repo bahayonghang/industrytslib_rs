@@ -1856,10 +1856,14 @@ dependencies = [
 name = "its-runtime"
 version = "0.1.0"
 dependencies = [
+ "candle-core",
  "its-core",
  "its-models",
  "serde",
+ "serde_json",
  "serde_path_to_error",
+ "sha2",
+ "tempfile",
  "toml",
 ]
 

@@ -13,6 +13,10 @@ pub mod dlinear;
 mod payload;
 #[cfg(feature = "ridge")]
 pub mod ridge;
+#[cfg(any(feature = "ridge", feature = "dlinear"))]
+mod score;
+#[cfg(any(feature = "ridge", feature = "dlinear"))]
+pub use score::SquaredErrorSum;
 
 const MANIFEST: &str = "manifest.json";
 
@@ -21,6 +25,12 @@ const MANIFEST: &str = "manifest.json";
 pub enum PackageKind {
     Inference,
     Training,
+}
+
+/// 由发布记录冻结的包身份。摘要覆盖整个清单原文，包括末尾空白。
+pub struct PackagePin<'a> {
+    pub version: &'a str,
+    pub manifest: [u8; 32],
 }
 
 /// 由配置和注册表确定，不能从待验包反推。
@@ -360,14 +370,37 @@ fn check_files<'a>(
 
 /// 在读取模型之前检查指定的不可变目录，不反序列化模型和训练状态。
 pub fn check_package(directory: &Path, expected: &Expected<'_>) -> Result<(), Error> {
-    checked_manifest(directory, expected, None).map(|_| ())
+    checked_manifest(directory, expected, None, None).map(|_| ())
+}
+
+// 在缓冲器下方计算摘要，保证送入反序列化器的正是被验收的字节，不另开文件。
+struct ManifestSource {
+    file: std::io::Take<File>,
+    digest: Option<Sha256>,
+}
+
+impl Read for ManifestSource {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(output)?;
+        if let Some(digest) = &mut self.digest {
+            digest.update(&output[..n]);
+        }
+        Ok(n)
+    }
 }
 
 fn checked_manifest(
     directory: &Path,
     expected: &Expected<'_>,
     ctx: Option<&RunContext>,
+    pin: Option<PackagePin<'_>>,
 ) -> Result<(Manifest, Option<MemoryPermit>), Error> {
+    if let Some(pin) = &pin
+        && (!metadata(directory, "directory")?.is_dir()
+            || directory.file_name().and_then(|s| s.to_str()) != Some(pin.version))
+    {
+        return Err(invalid("package_id", "包目录与指定版本不匹配"));
+    }
     let path = directory.join(MANIFEST);
     let file = open_file(&path, MANIFEST)?;
     let len = file
@@ -386,10 +419,13 @@ fn checked_manifest(
         })
         .transpose()?;
     // 限定预留时看到的长度，多读一字节以区别正常 EOF 与并发追加。
-    let mut source = file.take(
-        len.checked_add(1)
-            .ok_or_else(|| invalid(MANIFEST, "清单大小溢出"))?,
-    );
+    let mut source = ManifestSource {
+        file: file.take(
+            len.checked_add(1)
+                .ok_or_else(|| invalid(MANIFEST, "清单大小溢出"))?,
+        ),
+        digest: pin.as_ref().map(|_| Sha256::new()),
+    };
     let mut input =
         serde_json::Deserializer::from_reader(BufReader::with_capacity(8192, &mut source));
     let Object(manifest): Object<Manifest> =
@@ -397,8 +433,16 @@ fn checked_manifest(
     input
         .end()
         .map_err(|e| json_error(MANIFEST, "清单末尾存在多余内容", &e))?;
-    if source.limit() != 1 {
+    if source.file.limit() != 1 {
         return Err(invalid(MANIFEST, "读取期间清单长度改变"));
+    }
+    if let Some(pin) = pin {
+        if source.digest.map(|hash| hash.finalize().into()) != Some(pin.manifest) {
+            return Err(invalid("manifest.sha256", "清单摘要与指定版本不匹配"));
+        }
+        if manifest.package_id != pin.version {
+            return Err(invalid("package_id", "清单标识与指定版本不匹配"));
+        }
     }
     if let Some(ctx) = ctx {
         ctx.check()?;

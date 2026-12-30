@@ -1,6 +1,9 @@
 """这组检查仅用标准库和可再分发参考，不加载 Python 上游。"""
 
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +29,89 @@ class ReleasedPackageTests(unittest.TestCase):
                 for row in rows:
                     if row['status'].endswith('_failed') or row['status'] == 'unregistered':
                         self.assertTrue(row['differences'], row['id'])
+
+    def test_publication_requires_the_archived_release_pair_and_three_complete_runs(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        self.assertEqual(verify(root / 'issues/12.json', ids), (1, 0))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+            runs = Path(folder) / 'runs/12.json'
+            for field, change in [
+                ('approval', lambda r: r.update(approval='self')),
+                ('consumer', lambda r: r['performance']['build'].update(consumer='tests/selection.rs')),
+                ('profile', lambda r: r['performance']['build'].update(profile='debug')),
+                ('verifier', lambda r: r['performance']['build'].update(verifier_sha256='0' * 64)),
+                ('scope', lambda r: r['performance'].update(memory_scope='process_tree')),
+                ('trials', lambda r: r['performance']['peak_bytes'].pop()),
+                ('source', lambda r: r['performance']['build'].update(source_sha256='0' * 64)),
+            ]:
+                index = load(root / 'issues/12.json')
+                row, = index['records']
+                change(row)
+                # 即使重算外层摘要，也不能改写实际构建或替维护者签字。
+                pack = load(root / 'runs/12.json')
+                outputs = pack['items']['model-publication']['publication']['outputs']
+                outputs['performance_sha256'] = digest(row['performance'])
+                row['result_sha256'] = digest(outputs)
+                save(runs, pack)
+                save(path, index)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    verify(path, ids, frozen=root)
+
+    def test_shadow_rejects_a_worktree_link_before_opening_controlled_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / 'checkout'
+            (checkout / '.git').mkdir(parents=True)
+            cache = root / 'cache'
+            cache.mkdir()
+            link = checkout / 'target'
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', link, cache],
+                               check=True, stdout=subprocess.PIPE)
+            else:
+                link.symlink_to(cache, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, '-B', '-S', ROOT / 'tools/reference/publication_shadow.py',
+                 '--data', root / 'unread', '--output', link / 'private.json'],
+                capture_output=True, encoding='utf-8', env={**os.environ, 'PYTHONUTF8': '1'})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('受控结果必须与 Git 工作树和公开目录隔离', result.stderr)
+            self.assertEqual(list(cache.iterdir()), [])
+
+    def test_publication_peak_scope_follows_the_recorded_platform(self):
+        root = ROOT / 'evidence'
+        ids = set(inventory())
+        index = load(root / 'issues/12.json')
+        row, = index['records']
+        perf = row['performance']
+        pack = load(root / 'runs/12.json')
+        outputs = pack['items']['model-publication']['publication']['outputs']
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'issues/12.json'
+
+            def check(scope):
+                perf['memory_scope'] = scope
+                outputs['performance_sha256'] = digest(perf)
+                row['result_sha256'] = digest(outputs)
+                save(Path(folder) / 'runs/12.json', pack)
+                save(path, index)
+                return verify(path, ids, frozen=root)
+
+            parent = 'test_parent_process'
+            maximum = 'max_single_process_rss_including_waited_descendants'
+            for platform, target, memory, valid, wrong in (
+                ('linux-x86_64', 'x86_64-unknown-linux-gnu', 'wait4_maxrss', maximum, parent),
+                ('win32-AMD64', 'x86_64-pc-windows-msvc', 'PeakWorkingSetSize', parent, maximum),
+            ):
+                row['platform'] = platform
+                perf['build']['target'] = target
+                perf['memory'] = memory
+                with self.subTest(platform=platform, scope=wrong), self.assertRaisesRegex(ValueError, '计量范围'):
+                    check(wrong)
+                with self.subTest(platform=platform, scope=valid):
+                    self.assertEqual(check(valid), (1, 0))
 
     def test_public_example_with_no_python_upstream(self):
         pack = load(ROOT / 'evidence/references/synthetic.json')['items']

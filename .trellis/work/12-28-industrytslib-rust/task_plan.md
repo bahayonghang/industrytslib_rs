@@ -4,7 +4,13 @@
 
 目标是在没有 Python 的环境中独立完成数据接入、特征处理、训练、推理、优化和影子回放，并通过 PyO3 暴露同一套计算。以 [Python 4.0.1 固定提交](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为范围，3.7.8 只用于追溯变化。
 
-**已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75) 和 [#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
+**已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
+
+**当前交付：[模型发布 #12](https://github.com/bahayonghang/industrytslib_rs/issues/12)。** 复用 #10 的 `MLTrainer:regressor:Ridge` 和 #11 的 `time_series:forecasting:DLinear` 原生 CPU 推理包及其既定判定，不新增算法、旧权重格式或 GPU 结论。按[整包发布约定](../../../docs/模型与实验.md#打包发布与重载)验收：只按验证集均方误差选优，同分保留先到的候选。测试区只用于最后评价。用合成数据和同一段阳泉控制序列检查独立进程重载、发布竞争、在途读者、指定版本损坏及显式回滚。发布前后使用相同固定输入，模型、列序、变换和输出须整包一致；不另设数值容差。
+
+Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
+
+**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #12。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
 |---|---|
@@ -22,7 +28,7 @@ Windows x64 本地 SDK 按 `e205cbc` 的 release 构建复核以下范围。Rust
 
 ### 文件窗口之后的验收边界
 
-已领取 #5、#6、#8、#9、#10、#11。下列判定只确定适用范围，不代表已经通过。#5 的十个直达入口均适用业务验证：在 #3 封存的阳泉控制序列上逐列核对，另用合成数据检查相同分支。离线结果不进入在线历史。三端互读、GPU 实机和总清单结算分别归 #15–#16、#21 和 #73。
+#5 的十个直达入口均适用业务验证：在 #3 封存的阳泉控制序列上逐列核对，另用合成数据检查相同分支。离线结果不进入在线历史。三端互读、GPU 实机和总清单结算分别归 #15 和 #16、#21 和 #73。
 
 | 票和规范 ID | 原生结果生成前确定的验收边界 |
 |---|---|
@@ -39,9 +45,9 @@ Windows x64 本地 SDK 按 `e205cbc` 的 release 构建复核以下范围。Rust
 | #10 `MLTrainer:regressor:Ridge` | 旧权重适用：仅离线转换 #3 摘要匹配的合成 sklearn joblib；Rust 按版本和列序独立加载。重新训练与导入分验。业务验证适用：阳泉前 48 分钟拟合，核对留出预测反变换。原 sklearn 路径不提供 GPU 推理，本 CPU 实现不声明 GPU 能力。 |
 | #11 `time_series:forecasting:DLinear` | 旧权重适用：映射 #3 固定的 PyTorch 具名参数，验证共享与逐列模型，不将权重视作训练状态。业务验证适用：阳泉奇偶长度多通道输入，核对分解、梯度和重载。GPU 推理适用但未验，待 #21 实机独立核对；本票仅放行 CPU f32。 |
 
-#6、#8、#9 是数据源和订阅能力，不新增清单 ID。以同一套可分发的测点和化验修订记录验证历史；已知发布时间由合成夹具提供，不能反推阳泉化验可见时刻。#6 固定 PostgreSQL 17.6 与随 SQLx 编译的 SQLite，核对事务续读、锁、取消、权限和幂等写入。#8 固定 InfluxDB 2.7.12 的 Flux/注释 CSV 与 3.5.0 Core 的 SQL/JSONL，分别验写入、截断和认证，另需维护者复核。#9 在每个决策时刻核对重启、断流、乱序、背压及失效原因。
+#6、#8、#9 是数据源和订阅能力，不新增清单 ID。以同一套可分发的测点和化验修订记录验证历史；已知发布时间由合成夹具提供，不能反推阳泉化验可见时刻。#6 固定 PostgreSQL 17.6 与随 SQLx 编译的 SQLite，核对事务续读、锁、取消、权限和幂等写入。#8 固定 InfluxDB 2.7.12 的 Flux/注释 CSV 与 3.5.0 Core 的 SQL/JSONL，分别验写入、截断和认证。#9 在每个决策时刻核对重启、断流、乱序、背压及失效原因。
 
-Windows x64 已用 Rust 1.95.0 和 stable 分别完成[清洗](../../../evidence/issues/5.json) 48 项、[Ridge](../../../evidence/issues/10.json) 3 项和 [DLinear](../../../evidence/issues/11.json) 8 项。合成 30 项、阳泉 29 项，两套工具链的结果摘要相同。Ridge 旧包只用合成权重，不导出阳泉参数。[实库与订阅](../../../docs/迁移验收.md#实库和订阅的证据)单列，不计入数值覆盖。#8 两代实库和本批高风险变更须由维护者复核后才能合并。
+Windows x64 已用 Rust 1.95.0 和 stable 分别完成[清洗](../../../evidence/issues/5.json) 48 项、[Ridge](../../../evidence/issues/10.json) 3 项和 [DLinear](../../../evidence/issues/11.json) 8 项。合成 30 项、阳泉 29 项，两套工具链的结果摘要相同。Ridge 旧包只用合成权重，不导出阳泉参数。[实库与订阅](../../../docs/迁移验收.md#实库和订阅的证据)单列，不计入数值覆盖。[两代 InfluxDB 实测及变更审核](https://github.com/bahayonghang/industrytslib_rs/issues/8#issuecomment-8192425653)与[五项 CI](https://github.com/bahayonghang/industrytslib_rs/actions/runs/52559763285)均对应 PR #77 的合入内容。
 
 #9 另用原阳泉控制表的同一段 64 分钟分解炉出口温度做影子回放。按 UTC+8，假设控制量采样即本次可用。历史 8 步，保留 10 分钟，允许乱序 1 分钟。核对原值和前填上限 1 步后取 3 步均值两列。第 32 批确认前断开，从已确认的第 31 批续订。57 个决策窗口共 912 个单元的历史、缺失、填补、有效性和失效原因均与离线一致，结束后配额归零。不据此推定化验发布时间。
 

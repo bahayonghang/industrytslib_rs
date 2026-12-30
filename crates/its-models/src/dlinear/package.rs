@@ -4,9 +4,10 @@ use std::path::Path;
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use serde_json::{Value, json};
 
-use super::{Config, DLinear, ID, Named, workspace};
+use super::{Config, DLinear, FlatPrediction, ID, Named, workspace};
 use crate::{
-    Expected, FileSpec, MANIFEST, Manifest, PackageKind, check_package, checked_manifest, invalid,
+    Expected, FileSpec, MANIFEST, Manifest, PackageKind, PackagePin, check_package,
+    checked_manifest, invalid,
     payload::{encode, payload, read_object, write},
 };
 
@@ -102,6 +103,19 @@ impl TrainingPackage {
         initialize: impl FnOnce(DLinear, DLinear, Named, Value) -> Result<T, Error>,
     ) -> Result<T, Error> {
         initialize(self.model, self.best, self.velocity, self.state)
+    }
+}
+
+/// 发布后由所有读者共享同一份参数和结构许可，不允许取走或改写模型。
+pub struct InferencePackage {
+    model: DLinear,
+    _weights: Partition,
+    _structure: MemoryPermit,
+}
+
+impl InferencePackage {
+    pub fn predict_flat(&self, input: &[f64], ctx: &RunContext) -> Result<FlatPrediction, Error> {
+        self.model.project_flat(input, ctx, std::num::Saturating(0))
     }
 }
 
@@ -229,9 +243,31 @@ impl DLinear {
             directory,
             &expected(config, PackageKind::Inference, &["weights".into()]),
             config,
+            None,
             ctx,
         )?;
         Ok(bundle.model)
+    }
+
+    /// 按发布记录核对清单原文和版本，保留常驻模型占用的加载许可。
+    pub fn load_pinned(
+        directory: &Path,
+        config: &Config,
+        pin: PackagePin<'_>,
+        ctx: &RunContext,
+    ) -> Result<InferencePackage, Error> {
+        let bundle = Self::load_bundle(
+            directory,
+            &expected(config, PackageKind::Inference, &["weights".into()]),
+            config,
+            Some(pin),
+            ctx,
+        )?;
+        Ok(InferencePackage {
+            model: bundle.model,
+            _weights: bundle.weights,
+            _structure: bundle._structure,
+        })
     }
 
     pub fn load_training(
@@ -253,6 +289,7 @@ impl DLinear {
                 &["weights".into(), "best".into()],
             ),
             config,
+            None,
             ctx,
         )?;
         let (best, best_permit) = tensors(
@@ -339,10 +376,11 @@ impl DLinear {
         directory: &Path,
         wanted: &Expected<'_>,
         config: &Config,
+        pin: Option<PackagePin<'_>>,
         ctx: &RunContext,
     ) -> Result<Bundle, Error> {
         ctx.check()?;
-        let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx))?;
+        let (manifest, permit) = checked_manifest(directory, wanted, Some(ctx), pin)?;
         #[cfg(test)]
         tests::replace_after_check(directory);
         if manifest.package_id != identity(directory)? {
