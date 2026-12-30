@@ -9,7 +9,9 @@ use numpy::{PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PySequence, PyString, PyTuple};
 
-use crate::buffer::{Snapshot, input, names, require_copy, ridge_view, snapshot, view};
+use crate::buffer::{
+    Snapshot, check_names, input, names, require_copy, ridge_view, snapshot, view,
+};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f64>>;
@@ -223,20 +225,10 @@ impl PyRidge {
                 "列名或顺序与训练时不一致",
             ))
         };
-        if columns.is_instance_of::<PyString>()
-            || columns.len().map_err(|_| mismatch())? != expected.len()
-        {
+        if columns.is_instance_of::<PyString>() {
             return Err(mismatch());
         }
-        for (i, name) in expected.iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                token.ctx.check().map_err(error)?;
-            }
-            let item = columns.get_item(i).map_err(|_| mismatch())?;
-            if item.extract::<&str>().map_err(|_| mismatch())? != name {
-                return Err(mismatch());
-            }
-        }
+        check_names(&token.ctx, columns, expected, mismatch)?;
         let (array, [_, steps, channels]) = batch(value, field)?;
         if channels != expected.len()
             || (labels && steps < spec.pred_len)

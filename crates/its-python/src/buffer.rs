@@ -136,6 +136,28 @@ pub(crate) fn names(
     Ok((result, permit))
 }
 
+/// 仅比较调用方传入的序列，不复制列名；各模型自行限定允许的序列容器。
+pub(crate) fn check_names(
+    ctx: &RunContext,
+    sequence: &Bound<'_, PyAny>,
+    expected: &[String],
+    mismatch: impl Fn() -> PyErr,
+) -> PyResult<()> {
+    if sequence.len().map_err(|_| mismatch())? != expected.len() {
+        return Err(mismatch());
+    }
+    for (i, name) in expected.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            ctx.check().map_err(error)?;
+        }
+        let item = sequence.get_item(i).map_err(|_| mismatch())?;
+        if item.extract::<&str>().map_err(|_| mismatch())? != name {
+            return Err(mismatch());
+        }
+    }
+    Ok(())
+}
+
 fn invalid_array(reason: &str) -> Error {
     Error::new("invalid_shape", "array", "numpy", reason)
 }

@@ -12,7 +12,7 @@ use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::buffer::{Snapshot, input, names, require_copy, snapshot, view};
+use crate::buffer::{Snapshot, check_names, input, names, require_copy, snapshot, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
@@ -199,19 +199,10 @@ impl PyDLinear {
         let mismatch = || invalid("channels", "通道名称和顺序须与模型一致");
         if !(channels.is_exact_instance_of::<PyList>()
             || channels.is_exact_instance_of::<PyTuple>())
-            || channels.len()? != cfg.channels.len()
         {
             return Err(mismatch());
         }
-        for (i, name) in cfg.channels.iter().enumerate() {
-            if i.is_multiple_of(4096) {
-                token.ctx.check().map_err(error)?;
-            }
-            let item = channels.get_item(i)?;
-            if item.extract::<&str>().map_err(|_| mismatch())? != name {
-                return Err(mismatch());
-            }
-        }
+        check_names(&token.ctx, channels, &cfg.channels, mismatch)?;
         WindowInput::check(batch, "x", cfg.seq_len, cfg.channels.len())
     }
 }
