@@ -169,21 +169,28 @@ pub(super) fn parse(
     ctx: &RunContext,
     permit: &mut MemoryPermit,
 ) -> Result<(Vec<String>, CleanStep), Error> {
+    let (expected, variant) = entry(id).ok_or_else(|| invalid("id", "不支持的预处理规范 ID"))?;
+    let actual = frame
+        .entrypoint
+        .strip_prefix("industrytslib.utils.ts_process.");
+    if variant == "Difference" && actual == Some("stationarity.DifferenceProcessor.auto_difference")
+    {
+        return Err(Error::new(
+            "unsupported_preprocess",
+            "entrypoint",
+            "its-runtime.preprocess",
+            "不支持自动定阶入口",
+        ));
+    }
+    if actual != Some(expected) {
+        return Err(invalid("entrypoint", "预处理规范 ID 与入口不匹配"));
+    }
     let mut raw = std::mem::take(&mut frame.parameters);
     let selected = from_raw(
         "columns",
         raw.remove("columns")
             .ok_or_else(|| invalid("parameters.columns", "缺少所选列"))?,
     )?;
-    let (expected, variant) = entry(id).ok_or_else(|| invalid("id", "不支持的预处理规范 ID"))?;
-    let actual = frame
-        .entrypoint
-        .strip_prefix("industrytslib.utils.ts_process.");
-    let auto = variant == "Difference"
-        && actual == Some("stationarity.DifferenceProcessor.auto_difference");
-    if actual != Some(expected) && !auto {
-        return Err(invalid("entrypoint", "预处理规范 ID 与入口不匹配"));
-    }
     if matches!(variant, "ForwardFill" | "Difference" | "Average") && frame.mode != Mode::Online {
         return Err(invalid("mode", "增量变换要求在线模式"));
     }
@@ -237,7 +244,7 @@ pub(super) fn parse(
             CleanStep::Causal(parameters(options, Some(variant))?)
         }
         "Difference" => {
-            if auto || options.get("order").and_then(Value::as_str) == Some("auto") {
+            if options.get("order").and_then(Value::as_str) == Some("auto") {
                 CleanStep::Causal(Transform::AutoDifference)
             } else {
                 let diff: Difference = parameters(options, None)?;

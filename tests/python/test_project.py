@@ -310,6 +310,24 @@ input="windows.json"
             ('F', [], 'invalid_config'), ('G', [], 'invalid_config'), ('H', [], 'invalid_config'),
         ])
 
+    def test_automatic_difference_identifies_the_requested_entry_or_order(self):
+        model = 'direct:preprocess:series_difference'
+        project = self.project.replace(_RIDGE, model).replace('"train"', '"transform"')
+        self.file.write_bytes(project.encode())
+        path = Path(__file__).resolve().parents[2] / 'evidence/references/synthetic.json'
+        frame = json.loads(path.read_bytes())['items'][model]['first']['inputs']
+        entry = frame['entrypoint'].removesuffix('.difference') + '.auto_difference'
+        for order in (1, None, 'auto'):
+            with self.subTest(order=order):
+                parameters = dict(frame['parameters'], order=order)
+                if order is None:
+                    del parameters['order']
+                self.data.write_bytes(json.dumps(dict(frame, entrypoint=entry, parameters=parameters)).encode())
+                self.reject('unsupported_preprocess', stage='transform', field='entrypoint')
+        frame['parameters']['order'] = 'auto'
+        self.data.write_bytes(json.dumps(frame).encode())
+        self.reject('unsupported_preprocess', stage='transform', field='parameters.order')
+
     def test_parameter_decode_keeps_nested_names_separate_from_sdk_aliases(self):
         model = 'direct:preprocess:smooth_savgol'
         project = self.project.replace(_RIDGE, model).replace('"train"', '"transform"')
