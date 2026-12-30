@@ -167,7 +167,9 @@ with solver.start(spec, budget=320, seed=7) as session:
 | Python 回调抛错 | 停止派发。在调用线程抛出异常，保留原异常和回溯为 `__cause__`，不记为无解。回调和 `tell` 的批次错误都带 `run_id`、`batch_id` 和 `stage`（初代 `initial`，后代 `offspring`）。两批之间的错误不归到上一批 |
 | 请求取消或超过时限 | 分别抛 `its.CancelledError`、`its.TimeoutError`，保留诊断信息，不发布半包或返回成功建议。用户中断清理后重抛 `KeyboardInterrupt` |
 
-同步 `run`、分层训练、预测和求解都可传入 `CancelToken`，从另一线程调用 `token.cancel()`。交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已经启动的 Python 回调须等它安全退出，迟到的合法回传只计工作量，不更新种群。同步等待期间定期检查 Python 信号。
+同步 `run`、分层训练、预测和求解都可传入 `CancelToken`，从另一线程调用 `token.cancel()`。交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。同步等待期间定期检查 Python 信号。
+
+已经启动的 Python 回调须等它安全退出。取消或超时后，首次合法回传仍报告停止原因，只计一次工作量，不更新种群。此前传错事件 ID 不占用这次核算，再次提交同一批则报 `closed`。从 `IndustryTSError.batch_id` 读取批次号，从 `stats` 读取求解统计。没有对应批次或求解统计时，相应字段为 `None`。
 
 ## GIL 和缓冲区所有权
 
