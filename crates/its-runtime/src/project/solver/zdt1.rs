@@ -93,12 +93,11 @@ impl Experiment {
 
     pub(super) fn run(self, ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
         let mut task = self.problem()?;
-        its_opt::Schedule {
-            initial: self.population,
-            offspring: self.population,
-            population: self.population,
-        }
-        .check_exact(self.evaluations_per_seed)?;
+        super::check_schedule(
+            self.population,
+            self.evaluations_per_seed,
+            ["population", "evaluations_per_seed"],
+        )?;
         // SDK 必须保存每个事件。预检单次运行的下界，不按预算分配实际事件表。
         drop(reserve_rows(
             ctx,
@@ -117,7 +116,7 @@ impl Experiment {
                     ctx.clone(),
                 )?
             };
-            check_budget(&report, self.evaluations_per_seed)?;
+            check_budget(&report, self.evaluations_per_seed, "evaluations_per_seed")?;
             runs.push(self.front(seed, &report, ctx)?);
         }
         ctx.check()?;

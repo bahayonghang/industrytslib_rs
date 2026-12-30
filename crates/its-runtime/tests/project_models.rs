@@ -151,6 +151,15 @@ fn dlinear_load_preserves_every_axis_and_rejects_training_fields() {
         result["outputs"],
         json!({"prediction":[[[3.,4.]], [[7.,8.]]]})
     );
+    for names in [json!(["a", "a"]), json!(["", "b"]), json!([])] {
+        let mut invalid = input.clone();
+        invalid["config"]["channels"] = names;
+        let err = execute(dir.path(), dlinear::ID, "load", &invalid).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_model", "config.channels")
+        );
+    }
     let mut reordered = input.clone();
     reordered["config"]["channels"] = json!(["b", "a"]);
     assert_eq!(

@@ -111,7 +111,7 @@ input="windows.json"
     def test_quota_unsupported_history_and_incomplete_budget_have_identical_errors(self):
         self.reject('resource_exhausted', 1, stage='project', run_id=None)
         self.file.write_bytes((self.project + _SEARCH.replace('budget = 24', 'budget = 23')).encode())
-        self.reject('budget')
+        self.reject('budget', field='search.budget')
         self.file.write_bytes((self.project.replace(_RIDGE, 'time_series:forecasting:DLinear') + _SEARCH).encode())
         self.reject('unsupported_capability')
         self.data.unlink()
@@ -149,7 +149,11 @@ input="windows.json"
             else:
                 data.update(population=8, evaluations_per_seed=1_000_001)
                 self.data.write_bytes(json.dumps(data).encode())
-                self.reject('budget', stage='solve', field='budget')
+                self.reject('budget', stage='solve', field='evaluations_per_seed')
+                for population, budget, field in [(0, 8, 'population'), (8, 0, 'evaluations_per_seed')]:
+                    data.update(population=population, evaluations_per_seed=budget)
+                    self.data.write_bytes(json.dumps(data).encode())
+                    self.reject('invalid_size', stage='solve', field=field)
 
     def test_solver_errors_locate_the_actual_missing_or_invalid_field(self):
         base = Path(__file__).resolve().parents[2] / 'evidence/references'
@@ -226,6 +230,29 @@ input="windows.json"
             ('config.pop_size', 0, 'invalid_config'), ('X', [], 'invalid_config'),
             ('F', [], 'invalid_config'), ('G', [], 'invalid_config'), ('H', [], 'invalid_config'),
         ])
+
+    def test_invalid_action_values_point_to_the_offending_scalar_before_opening_data(self):
+        self.data.unlink()
+        for old, new, field in [
+            ('upper = 2.0', 'upper = nan', 'search.upper'),
+            ('lower = -1.0', 'lower = -inf', 'search.lower'),
+            ('[[2.0, 1.0]]', '[[2.0, nan]]', 'search.window[0][1]'),
+            ('[[1.0, 0.0]', '[[1.0, inf]', 'response.design[0][1]'),
+            ('labels = [1.0, 2.0]', 'labels = [nan, 2.0]', 'response.labels[0]'),
+            ('labels = [1.0, 2.0]', 'labels = [1.0]', 'response.labels'),
+            ('budget = 24', 'budget = 0', 'search.budget'),
+        ]:
+            with self.subTest(field=field):
+                self.file.write_bytes((self.project + _SEARCH.replace(old, new)).encode())
+                self.reject('invalid_size' if field == 'search.budget' else 'invalid_search', field=field)
+
+    def test_load_rejects_illegal_channels_before_reading_the_package(self):
+        project = self.project.replace(_RIDGE, 'time_series:forecasting:DLinear')
+        self.file.write_bytes((project.replace('"train"', '"load"') + 'package="missing"\n').encode())
+        for names in ([], ['a', 'a'], ['a', ' ']):
+            config = dict(seq_len=1, pred_len=1, moving_avg=1, individual=False, channels=names)
+            self.data.write_bytes(json.dumps(dict(config=config, x=[[[1, 2]]])).encode())
+            self.reject('invalid_model', stage='load', field='config.channels')
 
     def test_action_configuration_refuses_rounded_integers_before_training(self):
         for old, new, field in [('tolerance = 0.5', 'tolerance = 9007199254740993', 'search.tolerance'),

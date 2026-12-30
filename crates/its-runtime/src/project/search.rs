@@ -129,16 +129,25 @@ impl Search {
         if self.feature.trim().is_empty() {
             return Err(invalid("search.feature", "动作名不能为空"));
         }
-        for row in &self.window {
-            for block in row.chunks(4096) {
+        for (i, row) in self.window.iter().enumerate() {
+            for (block, values) in row.chunks(4096).enumerate() {
                 ctx.check()?;
-                if !block.iter().all(|v| v.is_finite()) {
-                    return Err(invalid("search.window", "历史窗口必须全部有限"));
+                if let Some(j) = values.iter().position(|v| !v.is_finite()) {
+                    return Err(invalid(
+                        &format!("search.window[{i}][{}]", block * 4096 + j),
+                        "历史窗口必须全部有限",
+                    ));
                 }
             }
         }
         if self.population < 2 {
             return Err(invalid("search.population", "初代至少需要两个不同候选"));
+        }
+        if !self.lower.is_finite() {
+            return Err(invalid("search.lower", "候选下界必须有限"));
+        }
+        if !self.upper.is_finite() {
+            return Err(invalid("search.upper", "候选上界必须有限"));
         }
         if self.lower >= self.upper || !(self.upper - self.lower).is_finite() {
             return Err(invalid("search.lower", "候选上下界须递增且跨度有限"));
@@ -153,12 +162,11 @@ impl Search {
             return Err(invalid("search.tolerance", "等式容差须为非负有限数"));
         }
 
-        its_opt::Schedule {
-            initial: self.population,
-            offspring: self.population,
-            population: self.population,
-        }
-        .check_exact(self.budget)
+        super::solver::check_schedule(
+            self.population,
+            self.budget,
+            ["search.population", "search.budget"],
+        )
     }
 
     pub fn run(&self, model: &RidgeModel, ctx: &RunContext) -> Result<SearchResult, Error> {

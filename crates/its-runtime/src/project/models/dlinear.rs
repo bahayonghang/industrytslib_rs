@@ -70,7 +70,11 @@ struct Optimizer {
 }
 
 // SDK 的导入阶段把结构和权重合并报告；项目可在访问权重前定位到原始配置。
-fn check_window(cfg: &Config) -> Result<(), Error> {
+fn prepare(
+    cfg: Config,
+    channels_field: &str,
+    ctx: &RunContext,
+) -> Result<its_models::dlinear::ImportPlan, Error> {
     if !cfg.valid_window() {
         let (field, reason) = if cfg.seq_len == 0 {
             ("config.seq_len", "历史长度须为正")
@@ -81,7 +85,13 @@ fn check_window(cfg: &Config) -> Result<(), Error> {
         };
         return Err(Error::new("invalid_model", field, ID, reason));
     }
-    Ok(())
+    cfg.prepare(ctx).map_err(|mut e| {
+        if e.code == "invalid_model" {
+            e.field = channels_field.into();
+            e.reason = "通道名不能为空或重复".into();
+        }
+        e
+    })
 }
 
 fn shape_error(field: &str) -> Error {
@@ -158,7 +168,8 @@ pub(super) fn load(
         config: Object(cfg),
         x,
     } = decode(input)?;
-    check_window(&cfg)?;
+    let plan = prepare(cfg, "config.channels", ctx)?;
+    let cfg = plan.config();
     let channels = cfg.channels.len();
     validate(
         &x,
@@ -167,7 +178,7 @@ pub(super) fn load(
         |v| v.is_finite(),
         ctx,
     )?;
-    let prediction = predict(package, &cfg, &x, ctx, out)?;
+    let prediction = predict(package, cfg, &x, ctx, out)?;
     out.write(&ResultData {
         prediction: Array(prediction.values(), &[x.len(), cfg.pred_len, channels]),
     })
@@ -243,14 +254,7 @@ pub(super) fn train(
         individual: data.individual,
         channels: data.channels,
     };
-    check_window(&config)?;
-    let plan = config.prepare(ctx).map_err(|mut e| {
-        if e.code == "invalid_model" {
-            e.field = "channels".into();
-            e.reason = "通道名不能为空或重复".into();
-        }
-        e
-    })?;
+    let plan = prepare(config, "channels", ctx)?;
     let batch = data.x.len();
     let history = [batch, cfg.seq_len, cfg.enc_in];
     let future = [batch, cfg.pred_len, cfg.enc_in];

@@ -74,13 +74,36 @@ fn coordinates(candidate: &Candidate) -> [f64; 2] {
     [*x, *y]
 }
 
+/// 项目中的两种固定日程都按整代发出，错误须指向各自的配置键。
+pub(super) fn check_schedule(
+    population: usize,
+    budget: usize,
+    fields: [&str; 2],
+) -> Result<(), Error> {
+    its_opt::Schedule {
+        initial: population,
+        offspring: population,
+        population,
+    }
+    .check_exact(budget)
+    .map_err(|mut e| {
+        e.field = if population == 0 {
+            fields[0]
+        } else {
+            fields[1]
+        }
+        .into();
+        e
+    })
+}
+
 fn budget(count: usize, seed: u64) -> Config {
     let mut config = Config::new(count, seed);
     config.exact = true;
     config
 }
 
-fn check_budget(report: &Report, count: usize) -> Result<(), Error> {
+fn check_budget(report: &Report, count: usize, field: &str) -> Result<(), Error> {
     let stats = &report.stats;
     if report.stop != Some(Stop::Budget)
         || stats.issued != count
@@ -89,7 +112,7 @@ fn check_budget(report: &Report, count: usize) -> Result<(), Error> {
     {
         return Err(Error::new(
             "budget",
-            "budget",
+            field,
             "project.solver",
             "发出、提交与实际评价须等于精确预算",
         ));

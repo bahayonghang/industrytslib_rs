@@ -38,21 +38,27 @@ impl Calibration {
     pub(crate) fn check(&self, search: &Search, ctx: &RunContext) -> Result<(), Error> {
         search.check(ctx)?;
         search.indices(&columns(), &structure())?;
-        if self.design.is_empty() || self.design.len() != self.labels.len() {
-            return Err(invalid(
-                "response.design",
-                "标定输入和响应必须非空且逐行对应",
-            ));
+        if self.design.is_empty() {
+            return Err(invalid("response.design", "标定输入不能为空"));
         }
-        for (rows, labels) in self.design.chunks(4096).zip(self.labels.chunks(4096)) {
-            ctx.check()?;
-            if !rows
-                .as_flattened()
-                .iter()
-                .chain(labels)
-                .all(|v| v.is_finite())
-            {
-                return Err(invalid("response", "标定样本必须全部有限"));
+        if self.labels.len() != self.design.len() {
+            return Err(invalid("response.labels", "响应须与标定输入逐行对应"));
+        }
+        for (i, (row, label)) in self.design.iter().zip(&self.labels).enumerate() {
+            if i.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            if let Some(j) = row.iter().position(|v| !v.is_finite()) {
+                return Err(invalid(
+                    &format!("response.design[{i}][{j}]"),
+                    "标定输入必须有限",
+                ));
+            }
+            if !label.is_finite() {
+                return Err(invalid(
+                    &format!("response.labels[{i}]"),
+                    "标定响应必须有限",
+                ));
             }
         }
         Ok(())

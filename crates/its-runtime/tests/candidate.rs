@@ -192,13 +192,16 @@ fn invalid_coordinates_and_even_an_overwritten_nonfinite_value_are_rejected() {
         },
         "search.tolerance",
     );
-    for window in [
-        vec![vec![1., 2.]],
-        vec![vec![1.], vec![2., 3.]],
-        vec![vec![1., 2.], vec![f64::NAN, 3.]],
-    ] {
+    for window in [vec![vec![1., 2.]], vec![vec![1.], vec![2., 3.]]] {
         reject(Search { window, ..search() }, "search.window");
     }
+    reject(
+        Search {
+            window: vec![vec![1., 2.], vec![f64::NAN, 3.]],
+            ..search()
+        },
+        "search.window[1][0]",
+    );
 }
 
 #[test]

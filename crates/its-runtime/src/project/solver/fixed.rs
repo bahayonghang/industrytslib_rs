@@ -129,7 +129,7 @@ impl Fixed {
             }
         }
         let report = session.report();
-        check_budget(report, rows.len())?;
+        check_budget(report, rows.len(), "config.pop_size")?;
         if report.stats.discarded != pop_size - rows.len() {
             return Err(invalid("initial", "初代去重计数不符"));
         }
