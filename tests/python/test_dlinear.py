@@ -197,6 +197,34 @@ class DLinearTest(unittest.TestCase):
         del result
         self.assertEqual(request.used_bytes, 0)
 
+    def test_saving_with_a_separate_token_includes_resident_parameters(self):
+        width = 16384
+        weights = {
+            name: np.ones((1, width), np.float32) if name.endswith(".weight") else value
+            for name, value in self.weights.items()
+        }
+        owner = its.CancelToken()
+        model = its.DLinear(
+            **(self.config | {"seq_len": width, "channels": ["x"]}),
+            weights=weights,
+            token=owner,
+        )
+        resident = owner.used_bytes
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "model"
+            narrow = its.CancelToken(memory_bytes=256 << 10)
+            with self.assertRaises(its.ResourceError):
+                model.save_inference(path, token=narrow)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            self.assertEqual(narrow.used_bytes, 0)
+            request = its.CancelToken()
+            model.save_inference(path, token=request)
+            self.assertGreaterEqual(request.peak_bytes, resident + 2 * width * 4)
+            self.assertEqual(request.used_bytes, 0)
+            self.assertEqual(owner.used_bytes, resident)
+            model.save_inference(Path(folder) / "owned")
+            self.assertEqual(owner.used_bytes, resident)
+
     def test_names_admitted_before_copy(self):
         token = its.CancelToken(memory_bytes=2048)
         with self.assertRaises(its.IndustryTSError) as exc:

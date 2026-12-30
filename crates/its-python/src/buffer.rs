@@ -17,6 +17,7 @@ pub(crate) struct Snapshot<T> {
     pub(crate) values: Vec<T>,
     pub(crate) shape: Vec<usize>,
     pub(crate) permit: MemoryPermit,
+    pub(crate) _shape: MemoryPermit,
 }
 
 pub(crate) fn valid_names<T>(items: &[T], name: impl Fn(&T) -> &str) -> bool {
@@ -112,7 +113,10 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
         .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or_else(|| invalid("快照字节数溢出"))?;
-    let permit = token.ctx.reserve(bytes).map_err(error)?;
+    // 形状随快照释放，不让消费数值的模型或输出视图继续占用这笔空间。
+    let dims = size_of_val(array.shape());
+    let mut permit = token.ctx.reserve(bytes + dims).map_err(error)?;
+    let shape_permit = permit.split_off(dims).map_err(error)?;
     let source = array.try_readonly().map_err(|_| invalid("数组正在写入"))?;
     let start = Instant::now();
     // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
@@ -136,6 +140,7 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
         values,
         shape: array.shape().to_vec(),
         permit,
+        _shape: shape_permit,
     })
 }
 

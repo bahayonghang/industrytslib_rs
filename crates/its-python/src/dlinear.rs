@@ -113,7 +113,10 @@ impl Window {
                 "DLinear 不接受缺失观测或监督",
             ));
         }
-        tensor(self.data)
+        // Candle 接收并继续持有该维度向量；映射到模型权重时维度已由参数表预留。
+        let mut data = self.data;
+        data.permit.merge(data._shape)?;
+        tensor(data.values, data.shape, data.permit)
     }
 }
 
@@ -121,16 +124,21 @@ fn backend(_: candle_core::Error) -> Error {
     Error::new("tensor_error", "dlinear", ID, "CPU float32 张量转换失败")
 }
 
-fn tensor(data: Snapshot<f32>) -> Result<(Tensor, MemoryPermit), Error> {
-    let value = Tensor::from_vec(data.values, data.shape, &Device::Cpu).map_err(backend)?;
-    Ok((value, data.permit))
+fn tensor(
+    values: Vec<f32>,
+    shape: Vec<usize>,
+    permit: MemoryPermit,
+) -> Result<(Tensor, MemoryPermit), Error> {
+    let value = Tensor::from_vec(values, shape, &Device::Cpu).map_err(backend)?;
+    Ok((value, permit))
 }
 
 // 只在导出时复制一次数值，形状和索引的临时空间不随 NumPy 视图常驻。
 fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, Error> {
     let shape = value.dims();
     let bytes = workspace::bytes(shape.iter().fold(Count(1), |n, &d| n * Count(d)))?;
-    let permit = token.ctx.reserve(bytes + size_of_val(shape))?;
+    let mut permit = token.ctx.reserve(bytes + size_of_val(shape))?;
+    let shape_permit = permit.split_off(size_of_val(shape))?;
     let start = Instant::now();
     let values = value.to_flat_vec().map_err(backend)?;
     token.record_copy("tensor_to_numpy", bytes, start.elapsed());
@@ -138,6 +146,7 @@ fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, E
         values,
         shape: shape.to_vec(),
         permit,
+        _shape: shape_permit,
     })
 }
 
@@ -160,12 +169,8 @@ fn named<'a, 'v>(
     })
 }
 
-fn freeze(py: Python<'_>, mut data: Snapshot<f32>) -> PyResult<Array<'_>> {
-    let permit = data
-        .permit
-        .split_off(size_of_val(data.values.as_slice()))
-        .map_err(error)?;
-    view(py, data.values, &data.shape, permit)
+fn freeze(py: Python<'_>, data: Snapshot<f32>) -> PyResult<Array<'_>> {
+    view(py, data.values, &data.shape, data.permit)
 }
 
 fn dictionary<'py>(py: Python<'py>, values: Outputs<'_>) -> PyResult<Bound<'py, PyDict>> {
@@ -189,9 +194,7 @@ impl PyDLinear {
         if self.permit.bytes_in(ctx) != 0 {
             return Ok(None);
         }
-        ctx.reserve(self.permit.bytes_in(&self.token.ctx))
-            .map(Some)
-            .map_err(error)
+        ctx.reserve(self.permit.bytes()).map(Some).map_err(error)
     }
 
     fn history(
@@ -266,7 +269,7 @@ impl PyDLinear {
         let mut parameters = Named::new();
         for (key, value) in weights.iter() {
             let data = snapshot(array(&value, "weights")?, copy, &token)?;
-            let (value, storage) = tensor(data).map_err(error)?;
+            let (value, storage) = tensor(data.values, data.shape, data.permit).map_err(error)?;
             permit.merge(storage).map_err(error)?;
             let start = Instant::now();
             let name = key.extract::<String>().map_err(|_| incompatible())?;
@@ -317,6 +320,7 @@ impl PyDLinear {
         token: Option<&CancelToken>,
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
+        let _borrow = self.borrow_model(&token.ctx)?;
         let model = &self.model;
         crate::package::publish(py, token, &directory, ID, |ctx, staged| {
             model.save_inference_with_context(staged, ctx)
