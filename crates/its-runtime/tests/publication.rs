@@ -372,13 +372,12 @@ mod ridge {
                 assert_eq!(limited.used_bytes(), 0);
             }
             let worker_limited = LocalStore::open(&root, contract(), VERIFY, 1, &ctx).unwrap();
-            assert_eq!(
-                worker_limited
-                    .publish(&selected, Some(&first), &ctx)
-                    .unwrap_err()
-                    .code,
-                "verification_failed"
-            );
+            let failure = worker_limited
+                .publish(&selected, Some(&first), &ctx)
+                .unwrap_err();
+            assert_eq!(failure.code, "verification_failed");
+            assert_eq!(failure.field, "worker");
+            assert!(failure.reason.contains("resource_exhausted"), "{failure}");
             assert_eq!(
                 store.bind(&["t".into()], &[2.], &ctx).unwrap().revision(),
                 &first

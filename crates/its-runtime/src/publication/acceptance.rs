@@ -15,6 +15,9 @@ use super::{Best, Candidate, Contract, Hash, Loaded, LocalStore, hex, invalid, i
 
 const ACCEPTANCE: &str = "acceptance.json";
 
+/// 校验器的独立内存配额不足。只用退出状态传递原因，不转发子进程诊断文本。
+pub const VERIFIER_RESOURCE_EXHAUSTED: u8 = 3;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Proof<C, T, S> {
@@ -161,14 +164,7 @@ impl LocalStore {
         ctx: &RunContext,
     ) -> Result<(), Error> {
         ctx.check()?;
-        let failed = || {
-            Error::new(
-                "verification_failed",
-                "worker",
-                "publication",
-                "独立重载或固定样本预测失败",
-            )
-        };
+        let failed = |reason| Error::new("verification_failed", "worker", "publication", reason);
         let mut child = Command::new(&self.verifier)
             .arg(directory)
             .arg(hex(digest))
@@ -179,7 +175,7 @@ impl LocalStore {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| failed())?;
+            .map_err(|_| failed("无法启动独立校验器"))?;
         // 受信校验器最多写一行摘要。取消时先回收子进程而非留下后台计算。
         loop {
             match ctx.check().and_then(|_| child.try_wait().map_err(io)) {
@@ -194,7 +190,14 @@ impl LocalStore {
                     }
                     return Err(error);
                 }
-                Ok(Some(status)) if !status.success() => return Err(failed()),
+                Ok(Some(status)) if !status.success() => {
+                    let reason = if status.code() == Some(i32::from(VERIFIER_RESOURCE_EXHAUSTED)) {
+                        "resource_exhausted：独立校验器内存配额不足"
+                    } else {
+                        "独立重载或固定样本预测失败"
+                    };
+                    return Err(failed(reason));
+                }
                 Ok(Some(_)) => break,
                 Ok(None) => std::thread::sleep(Duration::from_millis(2)),
             }
@@ -208,7 +211,7 @@ impl LocalStore {
             .read_to_string(&mut response)
             .map_err(io)?;
         if response != format!("{}\n", hex(output)) {
-            return Err(failed());
+            return Err(failed("独立校验器返回的预测摘要不符"));
         }
         ctx.check()
     }

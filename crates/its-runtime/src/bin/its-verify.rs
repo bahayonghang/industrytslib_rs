@@ -56,6 +56,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
             eprintln!("{code}");
+            #[cfg(any(feature = "ridge", feature = "dlinear"))]
+            if code == "resource_exhausted" {
+                return ExitCode::from(its_runtime::publication::VERIFIER_RESOURCE_EXHAUSTED);
+            }
             ExitCode::FAILURE
         }
     }

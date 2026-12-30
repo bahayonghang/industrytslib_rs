@@ -12,7 +12,7 @@ mod acceptance;
 mod journal;
 mod model;
 
-pub use acceptance::verify;
+pub use acceptance::{VERIFIER_RESOURCE_EXHAUSTED, verify};
 pub use journal::Revision;
 use model::Loaded;
 pub use model::{Best, Contract, Forecast, Network, Predictor, Validation};
