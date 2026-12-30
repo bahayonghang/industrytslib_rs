@@ -237,6 +237,25 @@ for cancelled in (False, True):
         self.assertNotIn("preprocess_config", token.copies)
         self.assertEqual(token.used_bytes, 0)
 
+    def test_explicit_weights_fit_without_an_intermediate_value_array(self):
+        count = 131072
+        for constructor, copies in ((tuple, 1), (list, 2)):
+            with self.subTest(constructor=constructor):
+                # 列表另需冻结一份指针。最终只保留 SDK 的 float64 权重。
+                token = its.CancelToken(memory_bytes=count * 8 * copies + 8192)
+                stream = its.Preprocessor(
+                    "smooth_moving_average", columns=["x"], method="weighted",
+                    weights=constructor([1] * count), window_size=count, token=token,
+                )
+                self.assertGreaterEqual(token.used_bytes, 8 * count)
+                self.assertLess(token.used_bytes, 8 * count + 8192)
+                del stream
+                self.assertEqual(token.used_bytes, 0)
+        for params in (dict(method="simple", window_size=2), dict(method="exponential", alpha=.5, adjust=True)):
+            for value in (None, [1, 3]):
+                with self.assertRaises(its.ConfigurationError):
+                    its.Preprocessor("smooth_moving_average", columns=["x"], weights=value, **params)
+
     def test_weight_encoding_uses_the_checked_sequence(self):
         class ChangingWeights(list):
             def __iter__(self):
@@ -309,6 +328,27 @@ for cancelled in (False, True):
             )
         self.assertEqual(tight.used_bytes, 0)
         self.assertNotIn("preprocess_columns", tight.copies)
+
+    def test_time_copy_remains_visible_when_column_workspace_is_refused(self):
+        rows = 100_000
+        data, times = {"x": [1.] * rows}, list(range(rows))
+        for budget in (1 << 20, 4 << 20):
+            token = its.CancelToken(memory_bytes=budget)
+            stream = its.Preprocessor(
+                "impute_linear", columns=["x"], online=False, token=token,
+                missing_threshold=1., consider_trend=True, limit_direction="both",
+            )
+            resident = token.used_bytes
+            if budget == 1 << 20:
+                with self.assertRaises(its.ResourceError):
+                    stream.transform(data, times=times)
+                self.assertNotIn("preprocess_columns", token.copies)
+            else:
+                self.assertEqual(stream.transform(data, times=times)["values"], data)
+                self.assertLess(token.copies["preprocess_columns"]["bytes"], 17 * rows)
+            axis = token.copies["preprocess_times"]
+            self.assertEqual((axis["count"], axis["bytes"]), (1, rows * 8))
+            self.assertEqual(token.used_bytes, resident)
 
     def test_time_interpolation_rejects_an_invalid_axis_before_copying_values(self):
         data = {"x": [0.0, None, 9.0, None] * 256}

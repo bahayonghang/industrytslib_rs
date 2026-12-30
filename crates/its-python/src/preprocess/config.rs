@@ -23,7 +23,7 @@ fn bad_option() -> PyErr {
     error(invalid("options", "参数缺失、类型错误或含有未知参数"))
 }
 
-fn number(item: &Bound<'_, PyAny>, field: &str) -> PyResult<Value> {
+fn number(item: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
     let bad = || {
         error(Error::new(
             "invalid_config",
@@ -36,28 +36,31 @@ fn number(item: &Bound<'_, PyAny>, field: &str) -> PyResult<Value> {
         return Err(bad());
     }
     let value = scalar::float64(item, bad)?;
-    serde_json::Number::from_f64(value)
-        .map(Value::Number)
-        .ok_or_else(bad)
+    if !value.is_finite() {
+        return Err(bad());
+    }
+    Ok(value)
 }
 
 // 按内建布局冻结引用，不调用列表或元组子类的迭代器。数值只转换一次。
-fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Value, MemoryPermit)> {
+fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Vec<f64>, MemoryPermit)> {
     let list = value.cast::<PyList>().ok();
     let len = match list {
         Some(list) => list.len(),
         None => value.cast::<PyTuple>().map_err(|_| bad_option())?.len(),
     };
-    // 反序列化期间参数数组和 SDK 权重可能共存。
-    let storage = ctx
-        .reserve(len.saturating_mul(size_of::<Value>() + size_of::<f64>()))
+    // 权重直接移交 SDK，不让带标签的枚举解码再缓存一份序列。
+    let refs = if list.is_some() {
+        len.saturating_mul(size_of::<usize>())
+    } else {
+        0
+    };
+    let mut storage = ctx
+        .reserve(len.saturating_mul(size_of::<f64>()).saturating_add(refs))
         .map_err(error)?;
+    let _refs = storage.split_off(refs).map_err(error)?;
     let frozen;
-    let _refs;
     let items = if let Some(list) = list {
-        _refs = ctx
-            .reserve(len.saturating_mul(size_of::<usize>()))
-            .map_err(error)?;
         frozen = list.to_tuple();
         &frozen
     } else {
@@ -70,7 +73,7 @@ fn weights(value: &Bound<'_, PyAny>, ctx: &RunContext) -> PyResult<(Value, Memor
         }
         values.push(number(&item, "weights")?);
     }
-    Ok((Value::Array(values), storage))
+    Ok((values, storage))
 }
 
 fn scalar_option(field: &str, value: &Bound<'_, PyAny>) -> PyResult<Value> {
@@ -79,7 +82,7 @@ fn scalar_option(field: &str, value: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     match field {
         "alpha" | "missing_threshold" | "smoothing_factor" | "iqr_factor" | "threshold"
-        | "quantile" | "bandwidth" | "frac" | "delta" => number(value, field),
+        | "quantile" | "bandwidth" | "frac" | "delta" => number(value, field).map(Value::from),
         _ if value.is_instance_of::<PyBool>() => Ok(Value::Bool(value.extract()?)),
         _ if value.is_instance_of::<PyInt>() => value
             .extract::<u64>()
@@ -126,23 +129,16 @@ pub(super) struct Config {
     online: bool,
     name: String,
     options: Map<String, Value>,
+    weights: Option<Vec<f64>>,
     permit: MemoryPermit,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "method", rename_all = "lowercase", deny_unknown_fields)]
 enum Average {
-    Simple {
-        window_size: usize,
-    },
-    Weighted {
-        window_size: usize,
-        weights: Option<Vec<f64>>,
-    },
-    Exponential {
-        alpha: f64,
-        adjust: bool,
-    },
+    Simple { window_size: usize },
+    Weighted { window_size: usize },
+    Exponential { alpha: f64, adjust: bool },
 }
 
 pub(super) struct Settings {
@@ -211,30 +207,44 @@ impl Config {
         let start = Instant::now();
         let name = name.owned();
         let mut params = Map::new();
+        let mut supplied = None;
         let mut copied = name.len();
         for (key, value) in options.iter() {
             let field = Text::new(&key)?.owned();
-            let item = if field == "weights" && !value.is_none() {
-                let (item, storage) = weights(&value, ctx)?;
-                permit.merge(storage).map_err(error)?;
-                item
-            } else {
-                scalar_option(&field, &value)?
+            copied += field.len();
+            if field == "weights" {
+                supplied = Some(value);
+                continue;
+            }
+            let item = scalar_option(&field, &value)?;
+            copied += match &item {
+                Value::String(text) => text.len(),
+                _ => size_of::<Value>(),
             };
-            copied += field.len()
-                + match &item {
-                    Value::Array(values) => values.len() * size_of::<Value>(),
-                    Value::String(text) => text.len(),
-                    _ => size_of::<Value>(),
-                };
             params.insert(field, item);
         }
+        // 即使显式传 None，也只能由加权移动平均接收此字段。
+        if supplied.is_some()
+            && (name != "smooth_moving_average"
+                || params.get("method").and_then(Value::as_str) != Some("weighted"))
+        {
+            return Err(bad_option());
+        }
+        let weights = if let Some(value) = supplied.filter(|value| !value.is_none()) {
+            let (values, storage) = weights(&value, ctx)?;
+            copied += storage.bytes();
+            permit.merge(storage).map_err(error)?;
+            Some(values)
+        } else {
+            None
+        };
         token.record_copy("preprocess_config", copied, start.elapsed());
         Ok(Self {
             columns,
             online,
             name,
             options: params,
+            weights,
             permit,
         })
     }
@@ -245,6 +255,7 @@ impl Config {
             online,
             name,
             options,
+            weights,
             permit: mut decode,
         } = self;
         let mode = if online { Mode::Online } else { Mode::Offline };
@@ -256,10 +267,7 @@ impl Config {
                     Average::Simple { window_size } => Transform::Simple {
                         window: window_size,
                     },
-                    Average::Weighted {
-                        window_size,
-                        weights,
-                    } => {
+                    Average::Weighted { window_size } => {
                         if weights.is_none() {
                             // 隐式权重在 SDK 展开窗口前取得额度。
                             let bytes = window_size.saturating_mul(size_of::<f64>());

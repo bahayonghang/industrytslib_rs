@@ -109,7 +109,6 @@ impl Preprocessor {
         data: &Bound<'py, PyDict>,
         times: Option<&Bound<'py, PyList>>,
     ) -> PyResult<(Frame<'py>, Computed)> {
-        let start = Instant::now();
         let ctx = &self.token.ctx;
         ctx.check().map_err(error)?;
         let (rows, diff_suffix) = self.check_columns(data)?;
@@ -122,6 +121,7 @@ impl Preprocessor {
         let times = if let Some(axis) = times {
             // __index__ 可重入并改变列表或输入表。始终只读已准入的行数，
             // 非内建整数转换后重新核对模式；普通整数轴无需再次扫描列头。
+            let start = Instant::now();
             let mut ticks = Vec::with_capacity(rows);
             let mut recheck = false;
             for row in 0..rows {
@@ -132,6 +132,9 @@ impl Preprocessor {
                 recheck |= !tick.is_exact_instance_of::<PyInt>();
                 ticks.push(tick.extract::<i64>().map_err(|_| shape())?);
             }
+            // 即使随后的轴校验或观测准入失败，已取得的快照也应可见。
+            self.token
+                .record_copy("preprocess_times", axis_bytes, start.elapsed());
             if recheck && (axis.len() != rows || self.check_columns(data)?.0 != rows) {
                 return Err(shape());
             }
@@ -158,6 +161,7 @@ impl Preprocessor {
         let order = ctx
             .reserve(count.saturating_mul(size_of::<(Bound<'_, PyAny>, usize)>()))
             .map_err(error)?;
+        let start = Instant::now();
         let mut frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
@@ -214,7 +218,7 @@ impl Preprocessor {
             inputs.push(input);
         }
         self.token
-            .record_copy("preprocess_columns", bytes + axis_bytes, start.elapsed());
+            .record_copy("preprocess_columns", bytes, start.elapsed());
         let computed = compute(py, &self.token, |ctx| {
             self.run(ctx, inputs, total, permit, clean)
         })?;
