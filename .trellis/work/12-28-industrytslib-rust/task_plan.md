@@ -6,11 +6,15 @@
 
 **已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
-**当前交付：[模型发布 #12](https://github.com/bahayonghang/industrytslib_rs/issues/12)。** 复用 #10 的 `MLTrainer:regressor:Ridge` 和 #11 的 `time_series:forecasting:DLinear` 原生 CPU 推理包及其既定判定，不新增算法、旧权重格式或 GPU 结论。按[整包发布约定](../../../docs/模型与实验.md#打包发布与重载)验收：只按验证集均方误差选优，同分保留先到的候选。测试区只用于最后评价。用合成数据和同一段阳泉控制序列检查独立进程重载、发布竞争、在途读者、指定版本损坏及显式回滚。发布前后使用相同固定输入，模型、列序、变换和输出须整包一致；不另设数值容差。
+**当前交付：[Python 绑定 #15](https://github.com/bahayonghang/industrytslib_rs/issues/15)。** 以干净环境实际安装的 CPU wheel 为入口。下表中 #4、#5、#10、#11 的 15 个规范 ID 均沿用各自的适用性、冻结输入和已批准规则。合成 39 项、原阳泉孪生样本 38 项，逐项关联原生结果与 4.0.1 参考摘要。固定阶和季节差分分列，自动定阶留给 #40。Ridge 的合成旧包只读已验收的离线转换结果，不加载 joblib。两类推理包分别验证 Rust 导出后由 Python 重载、Python 导出后由独立 Rust 进程重载。
+
+同时检查窗口、列序、时间、掩码、在线拒绝、异常码、持有视图的配额和并发取消。记录快照原因与复制开销，只有最后一个视图释放后才归还许可。受控输入、输出和派生模型只在库外保存。三端组合、回调及独立求解归 #16，不预先结算覆盖。
+
+**模型发布 #12 已由 [PR #78](https://github.com/bahayonghang/industrytslib_rs/pull/78) 合入并关闭。** [五组 CI](https://github.com/bahayonghang/industrytslib_rs/actions/runs/52644430239) 的受测树与合并提交 `2b78170` 一致。复用 #10 和 #11 的原生 CPU 推理包，只在验证集按原单位均方误差选优，同分保留首项。切换时核对前置版本，旧请求继续使用原包。损坏版本不能替换当前包，冷启动可显式回滚。
 
 Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
 
-**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #12。
+**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #15。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
 |---|---|
