@@ -1,6 +1,7 @@
 //! 直接回调和外部评价共用 SDK 会话。只有持有解释器的调用线程接触 Python 对象。
 
 mod batch;
+mod late;
 mod reply;
 mod result;
 mod spec;
@@ -23,8 +24,9 @@ struct OptSession {
     inner: Option<Session>,
     token: CancelToken,
     population: usize,
-    dictionaries: Py<PyTuple>,
+    dictionaries: Option<Py<PyTuple>>,
     pending: Option<Pending>,
+    late: Option<late::Ticket>,
     closed_stats: its_opt::Stats,
 }
 
@@ -41,12 +43,24 @@ impl OptSession {
     }
 
     fn submit(&mut self, py: Python<'_>, scores: &Bound<'_, PyAny>) -> PyResult<()> {
-        let session = self.current()?;
+        let Some(session) = &self.inner else {
+            let ticket = self
+                .late
+                .as_ref()
+                .ok_or_else(|| invalid("closed", "batch", "没有待提交的批次"))?;
+            let before = self.closed_stats.actual_rows;
+            let result = ticket.submit(py, scores, &self.token, &mut self.closed_stats);
+            if self.closed_stats.actual_rows != before {
+                self.late = None;
+            }
+            return result;
+        };
         let pending = self
             .pending
             .as_ref()
             .ok_or_else(|| invalid("closed", "batch", "没有待提交的批次"))?;
-        let replies = reply::snapshot(scores, session, pending, &self.token)?;
+        let candidate = &session.report().events.last().unwrap().candidate;
+        let replies = reply::snapshot(scores, candidate, pending, &self.token)?;
         let session = self.inner.as_mut().unwrap();
         let before = session.report().stats.actual_rows;
         // 完整快照必须交给 SDK 校验并核账。即使已经收到中断，也要先通知会话
@@ -72,7 +86,10 @@ impl OptSession {
 
     // 提交和失败结算都可能释放在途表，先保留发出时的身份，不能信任回复里的 ID。
     fn pending_id(&self) -> Option<its_opt::EventId> {
-        self.pending.as_ref().map(|batch| batch.ids[0])
+        self.pending
+            .as_ref()
+            .map(|batch| batch.ids[0])
+            .or_else(|| self.late.as_ref().map(|ticket| ticket.id))
     }
 
     fn diagnostic(
@@ -142,8 +159,9 @@ impl OptSession {
             inner: Some(session),
             token: token.clone(),
             population,
-            dictionaries,
+            dictionaries: Some(dictionaries),
             pending: None,
+            late: None,
             closed_stats: its_opt::Stats::default(),
         })
     }
@@ -174,7 +192,7 @@ impl OptSession {
             &self.token,
             session,
             self.population,
-            &self.dictionaries,
+            self.dictionaries.as_ref().unwrap(),
             &mut self.pending,
         ) {
             Err(e) => Err(self.diagnostic(py, e, self.pending_id())?),
@@ -199,13 +217,19 @@ impl OptSession {
 
     fn close(&mut self) {
         if let Some(mut session) = self.inner.take() {
+            self.dictionaries = None;
             if session.report().stop.is_none() {
-                self.token.ctx.cancel();
+                if self.token.ctx.check().is_ok() {
+                    self.token.ctx.cancel();
+                }
                 // 触发 SDK 的停止检查，结清在途计时，不把未回传行记为已完成。
                 let _ = session.ask();
             }
             self.closed_stats = session.report().stats;
-            self.pending = None;
+            if let (Some(pending), Some(stopped)) = (self.pending.take(), session.late_since()) {
+                let candidate = &session.report().events.last().unwrap().candidate;
+                self.late = late::Ticket::issue(pending, candidate, stopped);
+            }
         }
     }
 

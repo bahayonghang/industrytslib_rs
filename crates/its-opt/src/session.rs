@@ -192,6 +192,10 @@ impl<S: Solver> AskTell<S> {
     pub fn report(&self) -> &Report {
         &self.report
     }
+    /// 仍有迟到行时，返回已计入评价耗时的截止点。外部接管核账时从该点继续计时。
+    pub fn late_since(&self) -> Option<Instant> {
+        self.late.as_ref().map(|batch| batch.last)
+    }
     pub(crate) fn archive_front(&self) -> &[Individual] {
         self.full_archive.as_deref().unwrap_or(&self.report.archive)
     }

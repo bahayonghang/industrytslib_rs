@@ -315,6 +315,52 @@ class BatchOptimization(unittest.TestCase):
         with self.assertRaises(its.CancelledError):
             session.ask()
 
+    def test_early_exit_only_accounts_one_valid_outstanding_batch(self):
+        token = its.CancelToken()
+        with opt.NSGA2(4).start(problem_spec(), budget=12, seed=1, token=token) as session:
+            session.tell(scores(session.ask()))
+            reply = scores(session.ask())
+            active = token.used_bytes
+        self.assertLess(token.used_bytes, active)
+        self.assertEqual((session.stats.issued, session.stats.committed), (8, 4))
+        with self.assertRaises(its.OptimizationError) as duplicate:
+            session.tell(reply._replace(ids=reply.ids[:1] * 4))
+        self.assertEqual(duplicate.exception.code, 'duplicate')
+        with self.assertRaises(its.IndustryTSError) as bad:
+            session.tell(reply._replace(G=np.full_like(reply.G, np.nan)))
+        self.assertEqual(bad.exception.code, 'nonfinite')
+        self.assertEqual((session.stats.calls, session.stats.actual_rows), (1, 4))
+        with self.assertRaises(its.CancelledError) as late:
+            session.tell(reply._replace(ids=reply.ids[::-1], F=reply.F[::-1], G=reply.G[::-1]))
+        exc = late.exception
+        self.assertEqual((exc.run_id, exc.batch_id, exc.stage), (reply.ids[0].run, 1, 'offspring'))
+        self.assertEqual((exc.stats.calls, exc.stats.actual_rows, exc.stats.committed), (2, 8, 4))
+        with self.assertRaises(its.OptimizationError) as repeated:
+            session.tell(reply)
+        self.assertEqual(repeated.exception.code, 'closed')
+        self.assertEqual((session.stats.calls, session.stats.actual_rows, session.stats.completed), (2, 8, 4))
+        del reply, exc, late, duplicate, bad, repeated
+        gc.collect()
+        self.assertEqual(token.used_bytes, 0)
+
+    def test_dropping_outstanding_ids_releases_the_closed_batch(self):
+        token = its.CancelToken()
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+            ids = session.ask().ids
+        self.assertGreater(token.used_bytes, 0)
+        del ids
+        self.assertEqual((token.used_bytes, session.stats.calls), (0, 0))
+
+    def test_late_batch_after_deadline_keeps_timeout_on_context_exit(self):
+        token = its.CancelToken(timeout_ms=500)
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+            reply = scores(session.ask())
+            threading.Event().wait(.51)
+        with self.assertRaises(its.TimeoutError) as late:
+            session.tell(reply)
+        self.assertEqual((late.exception.code, late.exception.batch_id), ('deadline_exceeded', 0))
+        self.assertEqual((session.stats.calls, session.stats.actual_rows, session.stats.committed), (1, 4, 0))
+
     def test_retained_slice_consumes_next_request_quota_until_released(self):
         spec = problem_spec()
         solver = opt.NSGA2(8)

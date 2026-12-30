@@ -216,6 +216,10 @@ impl Candidate {
             parents: proposal.parents,
         }
     }
+    /// 发出时冻结的列和约束。外部评价方在会话关闭后仍可按原规格核对迟到结果。
+    pub fn spec(&self) -> &ProblemSpec {
+        &self.content.frozen.spec
+    }
     pub fn x(&self) -> &[Gene] {
         &self.content.x
     }

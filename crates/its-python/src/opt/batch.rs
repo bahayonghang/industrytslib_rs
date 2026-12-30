@@ -1,17 +1,18 @@
 //! 候选脱离 SDK 的行表后独立持有许可；保留一列或切片不应钉住整个会话。
 
-use super::Session;
+use super::{Session, late::Slot};
 use crate::{CancelToken, buffer::view, error};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_opt::{Domain, Gene, Reply, Stage};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[pyclass(frozen, eq, hash, module = "industrytslib_rs.opt")]
 pub(super) struct EventId {
     pub(super) raw: its_opt::EventId,
+    pub(super) _slot: Option<Arc<Slot>>,
     pub(super) _permit: Arc<MemoryPermit>,
 }
 
@@ -63,6 +64,7 @@ pub(super) struct CandidateBatch {
 
 pub(super) struct Pending {
     pub(super) ids: Vec<its_opt::EventId>,
+    pub(super) slot: Weak<Slot>,
     // SDK 已为每行的 F/G/H 预留载荷，绑定只保留应答表和失败时的实际发出身份。
     _workspace: MemoryPermit,
 }
@@ -95,6 +97,7 @@ struct Prepared {
     dense: bool,
     dims: usize,
     id_permit: Arc<MemoryPermit>,
+    slot: Arc<Slot>,
     _temporary: MemoryPermit,
 }
 
@@ -124,7 +127,8 @@ fn prepare(
     let metadata = cols.saturating_mul(size_of::<(Data, MemoryPermit)>() + size_of::<Py<PyAny>>());
     let bytes = count
         .saturating_mul(row_bytes + scratch + size_of::<EventId>())
-        .saturating_add(metadata);
+        .saturating_add(metadata)
+        .saturating_add(size_of::<Slot>());
     // 预算不足一代时由 SDK 判定停止，不为永远不会发出的候选申请空间。
     let issue = session.report().remaining() >= count && session.report().stop.is_none();
     let mut permit = ctx.reserve(if issue { bytes } else { 0 })?;
@@ -172,15 +176,18 @@ fn prepare(
         }
     }
     drop(copy);
+    let slot = Arc::new(Slot::new(None));
     let pending = Pending {
         ids: rows.iter().map(|c| c.id).collect(),
+        slot: Arc::downgrade(&slot),
         _workspace: permit.split_off(count * scratch)?,
     };
     let prepared = Prepared {
         columns,
         dense,
         dims,
-        id_permit: Arc::new(permit.split_off(count * size_of::<EventId>())?),
+        id_permit: Arc::new(permit.split_off(count * size_of::<EventId>() + size_of::<Slot>())?),
+        slot,
         _temporary: permit,
     };
     Ok(Some((prepared, pending)))
@@ -203,6 +210,7 @@ pub(super) fn ask<'py>(
         py,
         issued.ids.iter().map(|&raw| EventId {
             raw,
+            _slot: Some(data.slot.clone()),
             _permit: data.id_permit.clone(),
         }),
     )?;

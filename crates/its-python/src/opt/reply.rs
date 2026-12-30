@@ -1,7 +1,6 @@
 //! Python 只允许整批提交。直接写入 SDK 将要接管的独占行，避免再复制整张矩阵。
 
 use super::{
-    Session,
     batch::{EventId, Pending},
     invalid,
 };
@@ -84,7 +83,7 @@ fn fill(
 
 pub(super) fn snapshot(
     value: &Bound<'_, PyAny>,
-    session: &Session,
+    candidate: &its_opt::Candidate,
     pending: &Pending,
     token: &CancelToken,
 ) -> PyResult<Vec<Reply>> {
@@ -101,15 +100,13 @@ pub(super) fn snapshot(
     {
         return Err(invalid("shape", "batch", "必须返回整批事件 ID"));
     }
-    let spec = session.spec();
+    let spec = candidate.spec();
     let (f, g, h) = (batch.get_item(1)?, batch.get_item(2)?, batch.get_item(3)?);
     let f = matrix(&f, "F", count, spec.objectives.len())?;
     let g = matrix(&g, "G", count, spec.g.len())?;
     let h = matrix(&h, "H", count, spec.h.len())?;
     let mut replies = Vec::with_capacity(count);
-    // 所有行共用冻结列契约。保留回传的 ID 而不是用位置配对，由 SDK 检查归属、
-    // 重复、有限性和约束；取消后的合法迟到回传也要由同一入口核算一次实际工作。
-    let candidate = &session.report().events.last().unwrap().candidate;
+    // 所有行共用冻结列契约。保留回传 ID，正常提交和退出后的核账均按完整事件身份校验。
     for item in ids.try_iter()? {
         let item = item?;
         let id = item

@@ -133,6 +133,7 @@ pub(super) fn publish<'py>(
                 py,
                 EventId {
                     raw: row.candidate.id,
+                    _slot: None,
                     _permit: Arc::new(permit.split_off(size_of::<EventId>()).map_err(error)?),
                 },
             )?;
