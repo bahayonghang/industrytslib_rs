@@ -510,11 +510,16 @@ impl<S: Solver> AskTell<S> {
 
     fn accept(
         &mut self,
-        permit: Option<MemoryPermit>,
+        mut permit: Option<MemoryPermit>,
         replies: Vec<Reply>,
         expected: Option<&[Candidate]>,
     ) -> Result<bool> {
-        let validation = self.validate(&replies, expected);
+        let validation = self.validate(&replies, expected).and_then(|()| {
+            if let Some(batch) = &permit {
+                protocol::check_request(batch, &self.context)?;
+            }
+            Ok(())
+        });
         if self.pending.is_none() {
             validation?;
             self.record_work(replies.iter().map(|r| r.id), false);
@@ -535,7 +540,7 @@ impl<S: Solver> AskTell<S> {
         for reply in replies {
             let row = reply.id.row;
             let content = &self.report.events[p.start + row].candidate.content;
-            let evaluation = Evaluation::retain(reply, content, &self.context)?;
+            let evaluation = Evaluation::retain(reply, content, &self.context, permit.as_mut())?;
             staged.push((row, Arc::new(evaluation)));
         }
         drop(permit);

@@ -76,7 +76,7 @@ impl FrozenSpec {
         spec.validate_in(Some(ctx))?;
         let columns_permit = ctx.reserve(columns_bytes)?;
         let mut columns = Columns::from(spec.as_ref());
-        columns._permit = Some(columns_permit);
+        columns.permit = Mutex::new(Some(columns_permit));
         let frozen = Self {
             spec: spec.into_owned(),
             _permit: permit,
@@ -129,15 +129,39 @@ pub struct Columns {
     pub f: Vec<String>,
     pub g: Vec<String>,
     pub h: Vec<String>,
-    _permit: Option<MemoryPermit>,
+    permit: Mutex<Option<MemoryPermit>>,
 }
+
+impl Columns {
+    // 第三方可自行构造列或写时复制冻结列。共享同一列对象的行只登记一次。
+    fn retain(&self, ctx: &RunContext) -> Result<()> {
+        let mut slot = self.permit.lock().unwrap();
+        let mut bytes = size_of::<Self>();
+        for column in [&self.f, &self.g, &self.h] {
+            bytes += column.capacity() * size_of::<String>();
+            bytes += column.iter().map(String::capacity).sum::<usize>();
+        }
+        if let Some(held) = slot.as_mut() {
+            check_request(held, ctx)?;
+            if bytes > held.bytes() {
+                held.merge(ctx.reserve(bytes - held.bytes())?)?;
+            } else if bytes < held.bytes() {
+                drop(held.split_off(held.bytes() - bytes)?);
+            }
+        } else {
+            *slot = Some(ctx.reserve(bytes)?);
+        }
+        Ok(())
+    }
+}
+
 impl Clone for Columns {
     fn clone(&self) -> Self {
         Self {
             f: self.f.clone(),
             g: self.g.clone(),
             h: self.h.clone(),
-            _permit: None,
+            permit: Mutex::new(None),
         }
     }
 }
@@ -153,7 +177,7 @@ impl From<&ProblemSpec> for Columns {
             f: spec.objectives.iter().map(|v| v.name.clone()).collect(),
             g: spec.g.iter().map(|v| v.name.clone()).collect(),
             h: spec.h.iter().map(|v| v.name.clone()).collect(),
-            _permit: None,
+            permit: Mutex::new(None),
         }
     }
 }
@@ -258,6 +282,27 @@ pub struct Reply {
     pub evidence: Option<String>,
 }
 
+impl Reply {
+    fn text_bytes(&self) -> usize {
+        let reason = match &self.outcome {
+            Outcome::Invalid(reason) => reason.capacity(),
+            Outcome::Valid(_) => 0,
+        };
+        reason + self.evidence.as_ref().map_or(0, String::capacity)
+    }
+}
+
+pub(crate) fn check_request(permit: &MemoryPermit, ctx: &RunContext) -> Result<()> {
+    if permit.bytes_in(ctx) != permit.bytes() {
+        return Err(crate::error(
+            "invalid_config",
+            "memory_bytes",
+            "回复许可不属于当前请求",
+        ));
+    }
+    Ok(())
+}
+
 /// 一次评价的连续回复表。许可跟随表而不是单行，直到求解器接管或整表丢弃。
 #[derive(Debug)]
 pub struct ReplyBatch {
@@ -294,13 +339,24 @@ impl ReplyBatch {
 }
 
 impl ReplyBuffer<'_> {
-    pub fn fill(self, replies: impl Iterator<Item = Result<Reply>>) -> Result<ReplyBatch> {
-        let mut rows = Vec::with_capacity(self.count);
+    pub fn fill(mut self, replies: impl Iterator<Item = Result<Reply>>) -> Result<ReplyBatch> {
+        let mut rows: Vec<Reply> = Vec::with_capacity(self.count);
         for reply in replies {
             if rows.len() == self.count {
                 return Err(crate::error("shape", "batch", "回复行数超过声明容量"));
             }
             let mut reply = reply?;
+            if rows
+                .last()
+                .is_none_or(|r| !Arc::ptr_eq(&r.columns, &reply.columns))
+            {
+                reply.columns.retain(self.ctx)?;
+            }
+            // 文本随行移动，不像数值和列那样能单独共享。提交时从表许可逐行拆出。
+            let text = reply.text_bytes();
+            if text != 0 {
+                self.permit.merge(self.ctx.reserve(text)?)?;
+            }
             if let Outcome::Valid(values) = &mut reply.outcome {
                 ValuePermit::retain(values, self.ctx)?;
             }
@@ -450,22 +506,30 @@ impl Clone for Evaluation {
     }
 }
 impl Evaluation {
-    pub(crate) fn retain(mut reply: Reply, content: &ContentId, ctx: &RunContext) -> Result<Self> {
-        let charge = |extra| -> Result<PayloadPermit> {
-            Ok(PayloadPermit {
-                _batch: content.permit.clone(),
-                _extra: (extra > 0).then(|| ctx.reserve(extra)).transpose()?,
-            })
-        };
-        let mut text = reply.evidence.as_ref().map_or(0, String::capacity);
-        match &mut reply.outcome {
-            Outcome::Invalid(reason) => text = text.saturating_add(reason.capacity()),
-            Outcome::Valid(v) => ValuePermit::retain(v, ctx)?,
+    pub(crate) fn retain(
+        mut reply: Reply,
+        content: &ContentId,
+        ctx: &RunContext,
+        prepaid: Option<&mut MemoryPermit>,
+    ) -> Result<Self> {
+        // 原生批次的数值已在填表时登记。外部自管回复直到提交才交由 SDK 接管。
+        if prepaid.is_none()
+            && let Outcome::Valid(v) = &mut reply.outcome
+        {
+            ValuePermit::retain(v, ctx)?;
         }
+        let text = match (reply.text_bytes(), prepaid) {
+            (0, _) => None,
+            (bytes, Some(batch)) => Some(batch.split_off(bytes)?),
+            (bytes, None) => Some(ctx.reserve(bytes)?),
+        };
         Ok(Self {
             outcome: reply.outcome,
             evidence: reply.evidence,
-            _permit: Some(charge(text)?),
+            _permit: Some(PayloadPermit {
+                _batch: content.permit.clone(),
+                _extra: text,
+            }),
         })
     }
 }

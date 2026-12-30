@@ -624,6 +624,120 @@ fn cache_eviction_and_full_cache_hits_preserve_event_budgets() -> Result<()> {
     Ok(())
 }
 
+fn reserved_text(bytes: usize) -> String {
+    let mut text = String::with_capacity(bytes);
+    text.push('x');
+    text
+}
+
+#[test]
+fn reply_text_follows_unsubmitted_batches_and_transfers_without_a_second_charge() -> Result<()> {
+    let context = RunContext::new(1 << 16, None);
+    let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let mut excessive = score(&batch[1]);
+    excessive.evidence = Some(reserved_text(context.memory_limit()));
+    for bad in [
+        batch[1].invalid(reserved_text(context.memory_limit())),
+        excessive,
+    ] {
+        let rows = [Ok(batch[0].invalid(reserved_text(100))), Ok(bad)];
+        let err = ReplyBatch::try_collect(&context, rows.into_iter()).unwrap_err();
+        assert_eq!(err.code, "resource_exhausted");
+        assert_eq!(context.used_bytes(), before);
+        assert_eq!(session.missing().len(), 3);
+    }
+
+    let make = || {
+        let mut invalid = batch[0].invalid(reserved_text(1024));
+        invalid.evidence = Some(reserved_text(2048));
+        let mut valid = score(&batch[1]);
+        valid.evidence = Some(reserved_text(4096));
+        ReplyBatch::try_collect(
+            &context,
+            [Ok(invalid), Ok(valid), Ok(score(&batch[2]))].into_iter(),
+        )
+    };
+    let bytes = 3 * size_of::<Reply>() + 1024 + 2048 + 4096;
+    let one = make()?;
+    assert_eq!(context.used_bytes(), before + bytes);
+    let two = make()?;
+    // 两次各有两行有效，超过三个候选已预留的空间一行。
+    let extra_row = size_of::<Values>() + size_of::<f64>();
+    assert_eq!(context.used_bytes(), before + 2 * bytes + extra_row);
+    drop((one, two));
+    assert_eq!(context.used_bytes(), before);
+    let other = context.reserve(context.memory_limit() - before - bytes)?;
+    let replies = make()?;
+    assert_eq!(context.used_bytes(), context.memory_limit());
+    assert!(session.tell_batch(replies)?);
+    let events = &session.report().events;
+    let invalid = events[0].evaluation.clone().unwrap();
+    let valid = events[1].evaluation.clone().unwrap();
+    drop((session, batch, other));
+    assert!(context.used_bytes() >= 1024 + 2048 + 4096);
+    assert_eq!(valid.evidence.as_deref(), Some("x"));
+    let retained = context.used_bytes();
+    drop(invalid);
+    assert_eq!(retained - context.used_bytes(), 1024 + 2048);
+    drop(valid);
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn shared_reply_columns_have_one_owner_and_foreign_batches_cannot_pay_for_a_session() -> Result<()>
+{
+    use std::sync::Arc;
+    let context = RunContext::new(1 << 16, None);
+    let foreign = ctx();
+    let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let mut oversized = score(&batch[0]);
+    Arc::make_mut(&mut oversized.columns).f[0] = reserved_text(context.memory_limit());
+    let err = ReplyBatch::try_collect(&context, [Ok(oversized)].into_iter()).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    assert_eq!(context.used_bytes(), before);
+
+    let columns = Arc::new(Columns::from(session.spec()));
+    let custom = |candidate: &Candidate| {
+        let mut reply = score(candidate);
+        reply.columns = columns.clone();
+        Ok(reply)
+    };
+    let replies = ReplyBatch::try_collect(&context, batch.iter().map(custom))?;
+    let held = context.used_bytes() - before - 3 * size_of::<Reply>();
+    assert_eq!(
+        held,
+        size_of::<Columns>() + size_of::<String>() + "误差".len()
+    );
+    drop(replies);
+    assert_eq!(context.used_bytes(), before + held);
+    let err = ReplyBatch::try_collect(&foreign, batch.iter().map(custom)).unwrap_err();
+    assert_eq!(err.code, "invalid_config");
+    drop(columns);
+    assert_eq!(context.used_bytes(), before);
+
+    let mut reply = batch[0].invalid("无效");
+    reply.columns = Arc::new(Columns::from(session.spec()));
+    let alien = ReplyBatch::try_collect(&foreign, [Ok(reply)].into_iter())?;
+    assert_eq!(
+        session.tell_batch(alien).unwrap_err().code,
+        "invalid_config"
+    );
+    assert_eq!(foreign.used_bytes(), 0);
+    assert_eq!(session.report().stats.actual_rows, 0);
+    assert!(session.tell_batch(ReplyBatch::try_collect(
+        &context,
+        batch.iter().map(|c| Ok(score(c)))
+    )?)?);
+    drop((batch, session));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
 #[test]
 fn reply_storage_quota_is_atomic_even_for_spare_capacity() -> Result<()> {
     let context = RunContext::new(1 << 16, None);
