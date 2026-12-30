@@ -34,14 +34,17 @@ fn invalid(field: &str, reason: &str) -> Error {
 }
 
 fn reserve_rows(ctx: &RunContext, count: usize, width: usize) -> Result<MemoryPermit, Error> {
-    let bytes = count.checked_mul(width).ok_or_else(|| {
-        Error::new(
-            "resource_exhausted",
-            "memory_bytes",
-            "project.solver",
-            "求解缓冲区字节数溢出",
-        )
-    })?;
+    let bytes = count
+        .checked_mul(width)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| {
+            Error::new(
+                "resource_exhausted",
+                "memory_bytes",
+                "project.solver",
+                "求解缓冲区字节数溢出",
+            )
+        })?;
     ctx.reserve(bytes)
 }
 
@@ -85,6 +88,7 @@ fn real_count([lo, hi]: [f64; 2]) -> u128 {
 
 /// 两种随机初始化项目都按整代发出，固定输入初代则按实际去重结果检查。
 pub(super) fn check_schedule(
+    ctx: &RunContext,
     population: usize,
     budget: usize,
     fields: [&str; 2],
@@ -119,6 +123,8 @@ pub(super) fn check_schedule(
             "边界内可表示的不同候选不足以按去重规则组成完整种群",
         ));
     }
+    // 每次运行保留全部已发事件，不能只看初代。这里仅检查下界，不建表也不占用后续工作区。
+    drop(reserve_rows(ctx, budget, size_of::<its_opt::Event>())?);
     Ok(())
 }
 

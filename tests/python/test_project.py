@@ -191,6 +191,14 @@ input="windows.json"
                     self.data.write_bytes(json.dumps(data).encode())
                     self.reject('invalid_size', stage='solve', field=field)
 
+    def test_full_event_budget_must_fit_before_opening_training_data(self):
+        self.data.unlink()
+        for count, budget in [(10**9, 10**9), (8, 10**9), (8, 2**60)]:
+            with self.subTest(population=count, budget=budget):
+                search = _SEARCH.replace('population = 8', f'population = {count}').replace('budget = 24', f'budget = {budget}')
+                self.file.write_bytes((self.project + search).encode())
+                self.reject('resource_exhausted', field='memory_bytes')
+
     def test_population_fits_the_distinct_floats_before_training_or_solving(self):
         self.data.unlink()
         for low, high, count, budget in [

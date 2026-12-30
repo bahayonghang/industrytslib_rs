@@ -151,6 +151,7 @@ impl Search {
         }
 
         super::solver::check_schedule(
+            ctx,
             self.population,
             self.budget,
             ["search.population", "search.budget"],

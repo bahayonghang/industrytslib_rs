@@ -1,7 +1,7 @@
 use super::{Output, budget, check_budget, coordinates, invalid, reserve_rows};
 use crate::project::number;
 use its_core::{Error, MemoryPermit, RunContext};
-use its_opt::{Event, Nsga2, Report, Solver, Zdt1};
+use its_opt::{Nsga2, Report, Solver, Zdt1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -94,18 +94,13 @@ impl Experiment {
     pub(super) fn run(self, ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
         let mut task = self.problem()?;
         super::check_schedule(
+            ctx,
             self.population,
             self.evaluations_per_seed,
             ["population", "evaluations_per_seed"],
             &self.bounds,
             invalid,
         )?;
-        // SDK 必须保存每个事件。预检单次运行的下界，不按预算分配实际事件表。
-        drop(reserve_rows(
-            ctx,
-            self.evaluations_per_seed,
-            size_of::<Event>(),
-        )?);
         let _runs = reserve_rows(ctx, self.seeds.len(), size_of::<Run<'_>>())?;
         let mut runs = Vec::with_capacity(self.seeds.len());
         for seed in self.seeds {
