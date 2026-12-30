@@ -191,6 +191,26 @@ class DatasetTest(unittest.TestCase):
                 data = its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **PLAN)
                 self.assertEqual(data.features, PLAN["features"])
 
+    def test_minimum_index_budget_precedes_fit_and_reload_from_stream(self):
+        # 只有四行观测，但验证区的 4096 个候选锚点本身已放不进 32 KiB。
+        table = pa.table(
+            {"time": [0, 1, 2, 4098], **{name: [1., 2., 3., 4.] for name in COLUMNS}}
+        )
+        plan = PLAN | dict(history=1, horizon=1, train_end=2, validation_end=4098, step_ms=1)
+        dataset = its.Dataset.from_arrow(table, time="time", columns=COLUMNS, **plan)
+        for args in (plan, {"state": dataset.save(), "step_ms": 1}):
+            with self.subTest(reload="state" in args):
+                token = its.CancelToken(memory_bytes=32 << 10)
+                stream = SingleUse(table)
+                with self.assertRaises(its.ResourceError) as caught:
+                    its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, token=token, **args)
+                self.assertEqual(caught.exception.field, "memory_bytes")
+                self.assertIs(stream.table, table)
+                self.assertEqual(token.used_bytes, 0)
+                retry = its.Dataset.from_arrow(stream, time="time", columns=COLUMNS, **args)
+                self.assertEqual(retry.fit, dataset.fit)
+                self.assertEqual(next(retry.test.batches(1)).anchors.tolist(), [4097])
+
     def test_impossible_validation_partition_keeps_the_stream_reusable(self):
         table = chunked()
         for changes in ({"strict": True}, {"horizon": 4}, {"strict": True, "history": 2**64 - 1}):

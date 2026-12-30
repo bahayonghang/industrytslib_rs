@@ -205,17 +205,18 @@ impl PreparedDataset {
         {
             return Err(invalid("fit", "参数版本、统计量或列数无效"));
         }
-        state.plan.validate()?;
+        let index = state.plan.reserve_minimum_index(ctx)?;
         Ok(Self {
             plan: state.plan,
             restored: Some((state.fit, state.digest)),
             config,
+            index,
             context: ctx.clone(),
         })
     }
 
     pub fn bind<'a>(self, sources: &'a [&'a Snapshot]) -> Result<Dataset<'a>, Error> {
-        let mut data = Dataset::index(sources, self.plan, &self.context, self.config)?;
+        let mut data = Dataset::index(sources, self.plan, &self.context, self.config, self.index)?;
         if let Some((fit, digest)) = self.restored {
             data.fit = fit;
             if data.fingerprint()? != digest {

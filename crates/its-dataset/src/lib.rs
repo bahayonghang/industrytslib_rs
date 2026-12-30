@@ -101,7 +101,7 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
 }
 
 impl Plan {
-    fn validate(&self) -> Result<(), Error> {
+    fn reserve_minimum_index(&self, ctx: &RunContext) -> Result<MemoryPermit, Error> {
         let span = self
             .validation_end
             .checked_sub(self.train_end)
@@ -142,10 +142,16 @@ impl Plan {
             return Err(empty_partition());
         }
         // 即便两侧只各取一个窗口，索引也要为整个验证区和最短测试区保留候选位置。
-        if validation + held_out + 1 > (isize::MAX as usize / size_of::<Window>()) as u128 {
+        ctx.reserve(self.index_bytes(validation + held_out + 1)?)
+    }
+
+    fn index_bytes(&self, capacity: u128) -> Result<usize, Error> {
+        if capacity > (isize::MAX as usize / size_of::<Window>()) as u128 {
             return Err(invalid("samples", "窗口索引过大"));
         }
-        Ok(())
+        Ok((capacity as usize * size_of::<Window>())
+            .saturating_add(self.features.len().saturating_mul(size_of::<Input>()))
+            .saturating_add(self.targets.len().saturating_mul(size_of::<Binding>())))
     }
 
     // 只在确认训练分区非空后使用。训练历史的成员资格不依赖未来标签。
@@ -287,6 +293,7 @@ pub struct PreparedDataset {
     plan: Plan,
     restored: Option<(Fitted, [u8; 32])>,
     config: MemoryPermit,
+    index: MemoryPermit,
     context: RunContext,
 }
 
@@ -302,7 +309,7 @@ impl PreparedDataset {
         ctx: &RunContext,
     ) -> Result<Self, Error> {
         ctx.check()?;
-        plan.validate()?;
+        let index = plan.reserve_minimum_index(ctx)?;
         let bytes = plan
             .heap_bytes()
             .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>());
@@ -314,6 +321,7 @@ impl PreparedDataset {
             plan,
             restored: None,
             config,
+            index,
             context: ctx.clone(),
         })
     }
@@ -329,6 +337,7 @@ impl<'a> Dataset<'a> {
         plan: Plan,
         ctx: &RunContext,
         config: MemoryPermit,
+        index: MemoryPermit,
     ) -> Result<Self, Error> {
         ctx.check()?;
         let first = sources
@@ -353,15 +362,8 @@ impl<'a> Dataset<'a> {
             .and_then(|n| n.checked_sub(plan.horizon))
             .ok_or_else(|| invalid("history", "网格不足一个窗口"))?
             + 1;
-        let bytes = capacity
-            .checked_mul(size_of::<Window>())
-            .filter(|b| *b <= isize::MAX as usize)
-            .ok_or_else(|| invalid("samples", "窗口索引过大"))?;
-        let permit = ctx.reserve(
-            bytes
-                .saturating_add(plan.features.len() * size_of::<Input>())
-                .saturating_add(plan.targets.len() * size_of::<Binding>()),
-        )?;
+        // 计划已持有最短可行段的许可。快照给出实际跨度后只补差额。
+        let permit = ctx.resize(index, plan.index_bytes(capacity as u128)?)?;
         for (i, source) in sources.iter().enumerate() {
             if source.entity() != first.entity()
                 || source.segment() != first.segment()

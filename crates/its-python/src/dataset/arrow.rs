@@ -9,15 +9,20 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Chunks {
     pub items: Vec<Chunk>,
-    permits: Vec<MemoryPermit>,
+    storage: Option<MemoryPermit>,
 }
 
 impl Chunks {
     pub fn push(&mut self, chunk: Chunk, token: &CancelToken) -> PyResult<()> {
         if self.items.len() == self.items.capacity() {
             let extra = self.items.len().max(1);
-            let bytes = extra * size_of::<Chunk>() + size_of::<MemoryPermit>();
-            self.permits.push(token.ctx.reserve(bytes).map_err(error)?);
+            let bytes = extra.saturating_mul(size_of::<Chunk>());
+            let additional = token.ctx.reserve(bytes).map_err(error)?;
+            if let Some(storage) = &mut self.storage {
+                storage.merge(additional).map_err(error)?;
+            } else {
+                self.storage = Some(additional);
+            }
             self.items.reserve_exact(extra);
         }
         self.items.push(chunk);
