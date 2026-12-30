@@ -124,7 +124,7 @@ impl Fixed {
             return Err(invalid("front", "初代前沿与档案不一致"));
         }
         let mut selected = Selected::default();
-        if !self.selection_types.is_empty() {
+        if !front.is_empty() && !self.selection_types.is_empty() {
             let _selection =
                 reserve_rows(ctx, front.len(), size_of::<&Values>() + size_of::<f64>())?;
             let values: Vec<_> = front.iter().map(|p| p.values.as_ref()).collect();

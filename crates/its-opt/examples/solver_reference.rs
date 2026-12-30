@@ -131,21 +131,29 @@ fn fixed(input: Fixed) -> Checked<Value> {
         return Err("固定初代的末代前沿与档案不一致".into());
     }
     let front = &report.archive;
-    let qualified = front.iter().map(|p| p.values.as_ref()).collect::<Vec<_>>();
-    let mut selected = serde_json::Map::new();
+    let mut modes = [None; 2];
     for name in input.selection_types {
-        let mode = match name.as_str() {
-            "均衡" => Selection::Balanced,
-            "能耗" => Selection::Energy,
+        let (slot, mode) = match name.as_str() {
+            "均衡" => (&mut modes[0], Selection::Balanced),
+            "能耗" => (&mut modes[1], Selection::Energy),
             _ => return Err("未知选解类型".into()),
         };
-        let index = spec.select(&qualified, mode)?;
-        let choice = &front[index];
-        selected.insert(
-            name,
-            json!({"selected_index":index,"row":source(&choice.candidate),
-                "X":coordinates(&choice.candidate),"F":choice.values.f}),
-        );
+        if slot.replace((name, mode)).is_some() {
+            return Err("选解方式不能重复".into());
+        }
+    }
+    let mut selected = serde_json::Map::new();
+    if !front.is_empty() && modes.iter().any(Option::is_some) {
+        let qualified = front.iter().map(|p| p.values.as_ref()).collect::<Vec<_>>();
+        for (name, mode) in modes.into_iter().flatten() {
+            let index = spec.select(&qualified, mode)?;
+            let choice = &front[index];
+            selected.insert(
+                name,
+                json!({"selected_index":index,"row":source(&choice.candidate),
+                    "X":coordinates(&choice.candidate),"F":choice.values.f}),
+            );
+        }
     }
     // 在完整幸存种群上另做一次截断，不改写会话中的初代和前沿。
     let order = pop
@@ -192,33 +200,11 @@ struct Experiment {
     precision: String,
     device: String,
 }
-struct Zdt1(ProblemSpec);
 fn coordinates(c: &Candidate) -> [f64; 2] {
     let [Gene::Real(x), Gene::Real(y)] = c.x() else {
         unreachable!()
     };
     [*x, *y]
-}
-impl Problem for Zdt1 {
-    fn spec(&self) -> &ProblemSpec {
-        &self.0
-    }
-    fn evaluate_batch(
-        &mut self,
-        batch: &[Candidate],
-        _: &ProblemSpec,
-        ctx: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        ctx.check()?;
-        Ok(batch
-            .iter()
-            .map(|c| {
-                let [x, y] = coordinates(c);
-                let g = 1. + 9. * y;
-                c.reply(Values::objectives(vec![x, g * (1. - (x / g).sqrt())]))
-            })
-            .collect())
-    }
 }
 fn randomized(input: Experiment) -> Checked<Value> {
     if input.id != ID
@@ -230,7 +216,7 @@ fn randomized(input: Experiment) -> Checked<Value> {
     {
         return Err("协议不符合二维 ZDT1 对照".into());
     }
-    let mut task = Zdt1(problem("zdt1", input.bounds, &input.objectives)?);
+    let mut task = Zdt1::new(input.bounds)?;
     let mut runs = Vec::new();
     for seed in input.seeds {
         let mut config = Config::new(input.evaluations_per_seed, seed);

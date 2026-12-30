@@ -119,27 +119,15 @@ impl<S: Solver> AskTell<S> {
         let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
         let spec = &frozen.spec;
         let iteration = solver.iteration(spec)?;
-        if config.micro_batch == 0
-            || config.budget == 0
-            || config.archive_capacity == Some(0)
-            || matches!(&iteration, Iteration::Fixed(s) if [s.initial, s.offspring, s.population].contains(&0))
-        {
-            return Err(error(
-                "invalid_size",
-                "config",
-                "批次、预算、种群和档案容量必须为正",
-            ));
+        if config.micro_batch == 0 || config.budget == 0 || config.archive_capacity == Some(0) {
+            return Err(solver::invalid_size());
         }
-        if config.exact
-            && let Iteration::Fixed(schedule) = &iteration
-            && (config.budget < schedule.initial
-                || !(config.budget - schedule.initial).is_multiple_of(schedule.offspring))
-        {
-            return Err(error(
-                "budget",
-                "budget",
-                "精确预算必须覆盖初代和整数批后代",
-            ));
+        if let Iteration::Fixed(schedule) = &iteration {
+            if config.exact {
+                schedule.check_exact(config.budget)?;
+            } else {
+                schedule.check_sizes(config.budget)?;
+            }
         }
         if config.cache_capacity > 0
             && (!spec.deterministic

@@ -3,7 +3,7 @@
 use its_core::{Error, RunContext};
 use its_opt::{
     Candidate, Config, Constraint, Direction, Domain, Gene, Nsga2, Objective, Problem, ProblemSpec,
-    Reply, Solver, Stop, Values, Variable,
+    Reply, Schedule, Solver, Stop, Values, Variable,
 };
 use its_runtime::project;
 use serde_json::{Value, json};
@@ -151,6 +151,76 @@ fn fixed_ask_tell_keeps_original_rows_and_matches_direct_search() {
                 .collect::<Vec<_>>()
         )
     );
+}
+
+#[test]
+fn infeasible_initial_population_keeps_diagnostics_without_selecting() {
+    let mut input = json!({
+        "values": (0..64).collect::<Vec<_>>(), "config": {"pop_size": 3, "seed": 29},
+        "generations": 1, "survivor_count": 2, "selection_types": ["均衡", "能耗"],
+        "directions": ["min", "min"], "X": [[0,0],[1,1],[2,2]],
+        "F": [[0,0],[1,1],[2,2]], "G": [[9],[9],[9]], "H": [[0.625],[0],[-0.375]],
+        "tol_g": 0.25, "tol_h": 0.125,
+    });
+    let output = replay("fixed_population", &input, 8 << 20).unwrap();
+    assert_eq!(
+        output,
+        json!({
+            "evaluated_rows": [0,1,2], "sorted_rows": [1,2,0],
+            "feasible": [false,false,false], "CV": [8.75,9.0,9.25],
+            "rank": [null,null,null], "crowding": [null,null,null],
+            "crowding_infinite": [false,false,false], "survivor_rows": [1,2],
+            "pareto_rows": [], "X": [], "F": [], "selected": {},
+        })
+    );
+    for modes in [json!(["未知"]), json!(["均衡", "均衡"])] {
+        input["selection_types"] = modes;
+        let error = replay("fixed_population", &input, 8 << 20).unwrap_err();
+        assert_eq!(error.code, "invalid_config");
+        assert_eq!(error.field, "selection_types");
+    }
+}
+
+#[test]
+fn exact_schedule_counts_initial_and_offspring_separately() {
+    let schedule = Schedule {
+        initial: 3,
+        offspring: 2,
+        population: 5,
+    };
+    schedule.check_exact(3).unwrap();
+    schedule.check_exact(7).unwrap();
+    for budget in [2, 6] {
+        assert_eq!(schedule.check_exact(budget).unwrap_err().code, "budget");
+    }
+    for (plan, budget) in [
+        (schedule, 0),
+        (
+            Schedule {
+                initial: 0,
+                ..schedule
+            },
+            7,
+        ),
+        (
+            Schedule {
+                offspring: 0,
+                ..schedule
+            },
+            3,
+        ),
+        (
+            Schedule {
+                population: 0,
+                ..schedule
+            },
+            7,
+        ),
+    ] {
+        let error = plan.check_exact(budget).unwrap_err();
+        assert_eq!(error.code, "invalid_size");
+        assert_eq!(error.field, "config");
+    }
 }
 
 fn experiment() -> Value {

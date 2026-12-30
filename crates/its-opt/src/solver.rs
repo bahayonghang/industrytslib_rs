@@ -84,6 +84,36 @@ pub struct Schedule {
     pub population: usize,
 }
 
+pub(crate) fn invalid_size() -> crate::Error {
+    crate::error(
+        "invalid_size",
+        "config",
+        "批次、预算、种群和档案容量必须为正",
+    )
+}
+
+impl Schedule {
+    pub(crate) fn check_sizes(&self, budget: usize) -> Result<()> {
+        if [budget, self.initial, self.offspring, self.population].contains(&0) {
+            return Err(invalid_size());
+        }
+        Ok(())
+    }
+
+    /// 初代可与种群规模不同；扣除初代后，剩余额度必须恰好覆盖整数批后代。
+    pub fn check_exact(&self, budget: usize) -> Result<()> {
+        self.check_sizes(budget)?;
+        if budget < self.initial || !(budget - self.initial).is_multiple_of(self.offspring) {
+            return Err(crate::error(
+                "budget",
+                "budget",
+                "精确预算必须覆盖初代和整数批后代",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 一次完整提议的规模。population 为零时只维护事件与档案，不执行种群选择。
 #[derive(Debug, Clone, Copy)]
 pub struct BatchPlan {

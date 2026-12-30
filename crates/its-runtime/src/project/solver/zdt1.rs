@@ -1,6 +1,6 @@
-use super::{Output, budget, check_budget, coordinates, invalid, problem, reserve_rows};
+use super::{Output, budget, check_budget, coordinates, invalid, reserve_rows};
 use its_core::{Error, MemoryPermit, RunContext};
-use its_opt::{Candidate, Event, Nsga2, Problem, ProblemSpec, Reply, Report, Solver, Values};
+use its_opt::{Event, Nsga2, Reply, Report, Solver, Zdt1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -26,7 +26,7 @@ pub(super) struct Experiment {
 }
 
 impl Experiment {
-    fn validate(&self) -> Result<(), Error> {
+    fn problem(&self) -> Result<Zdt1, Error> {
         if self.id != "optimization:solver:NSGA2"
             || self.task != "solver"
             || self.scope != "synthetic_zdt1_2d"
@@ -39,16 +39,7 @@ impl Experiment {
         if self.objectives != ["min", "min"] {
             return Err(invalid("objectives", "ZDT1 两个目标均须最小化"));
         }
-        if self
-            .bounds
-            .iter()
-            .any(|&[lo, hi]| lo < 0. || lo >= hi || hi > 1.)
-        {
-            return Err(invalid(
-                "bounds",
-                "二维 ZDT1 每列须在单位区间内且下界小于上界",
-            ));
-        }
+        let task = Zdt1::new(self.bounds).map_err(|e| invalid(&e.field, &e.reason))?;
         if self
             .seeds
             .iter()
@@ -80,12 +71,11 @@ impl Experiment {
                 return Err(invalid("reject_any", "拒绝条件缺失或重复"));
             }
         }
-        Ok(())
+        Ok(task)
     }
 
     pub(super) fn run(self, ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
-        self.validate()?;
-        let mut task = Zdt1(problem("zdt1", self.bounds, &self.objectives)?);
+        let mut task = self.problem()?;
         // SDK 必须保存每个事件。预检单次运行的下界，不按预算分配实际事件表。
         drop(reserve_rows(
             ctx,
@@ -145,31 +135,6 @@ impl Experiment {
             run.feasible.push(p.cv == 0.);
         }
         Ok(run)
-    }
-}
-
-struct Zdt1(ProblemSpec);
-
-impl Problem for Zdt1 {
-    fn spec(&self) -> &ProblemSpec {
-        &self.0
-    }
-
-    fn evaluate_batch(
-        &mut self,
-        batch: &[Candidate],
-        _: &ProblemSpec,
-        ctx: &RunContext,
-    ) -> Result<Vec<Reply>, Error> {
-        ctx.check()?;
-        Ok(batch
-            .iter()
-            .map(|candidate| {
-                let [x, y] = coordinates(candidate);
-                let g = 1. + 9. * y;
-                candidate.reply(Values::objectives(vec![x, g * (1. - (x / g).sqrt())]))
-            })
-            .collect())
     }
 }
 
