@@ -32,6 +32,16 @@ fn matrix<'a, 'py>(
             "必须按事件逐行返回指定列数的二维数组",
         ));
     }
+    // 空的约束矩阵没有元素；非空轴复用同一个地址则不是逐事件评价。
+    if cols != 0
+        && array
+            .shape()
+            .iter()
+            .zip(array.strides())
+            .any(|(&len, &stride)| len > 1 && stride == 0)
+    {
+        return Err(invalid("shape", field, "评价矩阵不能沿候选或结果列广播"));
+    }
     Ok(Some(array))
 }
 

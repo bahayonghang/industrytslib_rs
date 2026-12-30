@@ -86,6 +86,8 @@ class BatchOptimization(unittest.TestCase):
                 (good._replace(ids=good.ids[:-1] + good.ids[:1]), its.OptimizationError, 'duplicate'),
                 (good._replace(ids=good.ids[:-1]), its.ShapeError, 'shape'),
                 (good._replace(F=good.F[:, 0]), its.ShapeError, 'shape'),
+                (good._replace(F=np.broadcast_to(good.F[:, :1], good.F.shape)), its.ShapeError, 'shape'),
+                (good._replace(G=np.broadcast_to(good.G[:1], good.G.shape)), its.ShapeError, 'shape'),
                 (good._replace(F=good.F.astype(np.float32)), its.ShapeError, 'invalid_shape'),
                 (good._replace(F=bad_f), its.OptimizationError, 'nonfinite'),
                 (good._replace(G=bad_g), its.OptimizationError, 'nonfinite'),
@@ -99,7 +101,7 @@ class BatchOptimization(unittest.TestCase):
                 self.assertEqual((trial.stats.issued, trial.stats.committed, trial.stats.actual_rows),
                                  (16, 8, 8))
                 self.assertEqual(token.used_bytes, before)
-            trial.tell(good)
+            trial.tell(good._replace(H=np.empty((8, 0))))
             control.tell(scores(foreign))
             with self.assertRaises(its.OptimizationError) as closed:
                 trial.tell(good)
@@ -136,6 +138,18 @@ class BatchOptimization(unittest.TestCase):
         self.assertEqual((rejected.id, rejected.G, rejected.H, rejected.cv),
                          (batch.ids[3], (2.,), (-1.25,), 1.25))
         self.assertEqual(rejected.x, tuple(col[3].item() for col in batch.x))
+
+    def test_broadcast_callback_cannot_commit_a_shared_evaluation(self):
+        spec = opt.ProblemSpec([opt.Real(-1., 1.)], ['min'], n_eq=1)
+        for field in ('F', 'H'):
+            def evaluate(batch):
+                score = opt.EvaluationBatch(batch.ids, batch.x.copy(), H=batch.x.copy())
+                return score._replace(**{field: np.broadcast_to(batch.x[:1], (4, 1))})
+
+            with self.subTest(field=field), self.assertRaises(its.ShapeError) as failed:
+                opt.NSGA2(4).solve(opt.Problem(spec, evaluate), budget=4, seed=17)
+            error = failed.exception
+            self.assertEqual((error.code, error.field, error.stats.committed), ('shape', field, 0))
 
     def test_infeasible_duplicates_count_as_events_not_solutions(self):
         spec = opt.ProblemSpec([opt.Integer(11, 11)], ['min'], n_ineq=1)
