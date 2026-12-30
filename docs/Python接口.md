@@ -1,8 +1,53 @@
-# Python 接口设计
+# Python 接口
 
-[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。以下是目标调用方式，仓库尚未提供可安装的包。
+## 安装与分层调用
 
-## 按配置运行和加载模型
+[从源码安装](../README.md#安装-python-cpu-包)或在干净的虚拟环境中用 `python -m pip install "$WHEEL"` 安装对应平台和解释器的 CPU wheel。常规数组和模型只依赖 NumPy。`Dataset.from_arrow` 另需 PyArrow，`from_polars` 还需 Polars。
+
+```python
+import numpy as np
+import industrytslib_rs as its
+
+token = its.CancelToken(memory_bytes=64 << 20)
+values = np.arange(12, dtype=np.float64).reshape(-1, 1)
+data = its.Dataset.from_numpy(
+    values, time=np.arange(12, dtype=np.int64) * 1000,
+    valid=np.ones_like(values, dtype=np.bool_), columns=["v"],
+    features=["v"], targets=["v"], history=2, horizon=1,
+    step_ms=1000, train_end=6000, validation_end=9000, token=token,
+)
+batch = next(data.train.batches(32))
+stats = data.fit["features"]["v"]
+model = its.Ridge.fit(
+    batch.inputs, batch.labels, columns=data.features, target_columns=data.targets,
+    pred_len=1, mean=[stats["mean"]], scale=[stats["scale"]],
+    fit_range=[0, 5], token=token,
+)
+test = next(data.test.batches(32))
+prediction = model.predict(test.inputs, columns=data.features)
+print(test.anchors, prediction.shape, token.copies)
+```
+
+时间和可见时刻 `available_at` 都用 UTC 毫秒。省略可见时刻表示采样时已经可见。批次保留 `[样本, 时间步, 通道]` 三个轴，历史和标签的无效格填零，以 `valid` 和 `label_valid` 为准。示例没有缺口。有缺口时先按业务规则处理，不能直接把填入的零当作观测。用 `data.save()` 保存训练统计和窗口计划，重载时向相同数据入口传入数据、列序、`step_ms` 和 `state`，不重新拟合。
+
+Ridge 接收 `float64`。训练和推理都按声明的列序交接，已按同一变换标准化的输入须传 `standardized=True`。`Ridge.save` 和 `Ridge.load` 读写 SDK 推理包。DLinear 接收 `float32` 和具名初值，`step` 执行一次无动量 SGD，返回更新前的预测、损失、分解和梯度。更新后的参数由 `parameters()` 读取。`save_inference` 和 `load_inference` 不保存或恢复优化器。两种模型都只写新目录，见[双向互读测试](../tests/python)。
+
+```python
+stream = its.Preprocessor("impute_forward_fill", columns=["v"], limit=2)
+stream.transform({"v": [7., None]})
+restored = its.Preprocessor.loads(stream.dumps())
+assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
+```
+
+`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
+
+`CancelToken` 共享内存配额和截止时间。另一线程可调用 `cancel()`，等待线程释放 GIL。`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
+
+## 后续组合接口
+
+以下配置、训练器、求解和回调示例是目标接口，不属于当前 wheel。[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。
+
+### 按配置运行和加载模型
 
 ```python
 from pathlib import Path
@@ -20,7 +65,7 @@ if isinstance(result, its.TrainResult):
 
 `RunResult` 是按任务区分的结果联合，每种结果都带 `run_id` 和任务类型。`TrainResult` 返回指标和完整写入的候选模型包路径，不自动切换正式版本。`PredictResult` 返回带样本标识的预测批次，求解和决策分开返回。`load_model(path, *, device) -> Model` 只读完整推理包，核对格式、摘要、特征顺序、频率、预处理参数和权重。加载时解析一次版本，后续切换发布指针不改变已有句柄。旧配置和权重须显式转换，不在加载时执行旧项目代码。
 
-## 分开使用数据集、训练器和模型
+### 分开使用数据集、训练器和模型
 
 ```python
 cfg = its.Config.load("dlinear.toml")
@@ -37,7 +82,7 @@ for batch in data.test.batches(batch_size=64):
 - `Model.from_config` 创建待训练实例。`Trainer.fit` 只在训练集拟合预处理参数，验证集择优，返回 `FitResult`，含冻结的 `model`、指标和训练记录。推理句柄按包内规则处理输入一次，检查字段、形状、精度及能力。示例中 DLinear 的预测值按 `[批量, 预测步, 目标列]` 排列，不压缩长度为一的轴。测试集仅用于最终评估。
 - 用 `fit(..., warm_start=package)` 以指定权重重新开始训练，用 `trainer.resume(checkpoint, data=...)` 恢复完整训练状态。缺少精确续训所需状态时拒绝恢复，不能改作热启动。包与检查点的区别见[模型与实验](模型与实验.md)。
 
-## 独立求解和批量评价
+### 独立求解和批量评价
 
 以下问题有两个连续变量、两个最小化目标和一个不等式约束。示例预算是调用参数，不是性能标准。
 
@@ -80,7 +125,7 @@ with solver.start(spec, budget=320, seed=7) as session:
 
 同样的注册方式用于数据源、预处理、特征、模型、损失、指标、训练步骤、进化算子和选解策略。事件回调只收只读快照。可训练的 Python 损失须提供对应梯度或接管训练步骤，不能把返回的 NumPy 标量当作可微张量。依赖 Python 回调的任务标明运行条件，不计入 Rust 原生覆盖。目录查询区分已注册、当前可运行和已验证，不加载权重。
 
-## 结果、异常与取消
+### 结果、异常与取消
 
 | 情况 | Python 调用方看到的结果 |
 |---|---|
