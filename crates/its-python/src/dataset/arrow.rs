@@ -1,0 +1,185 @@
+//! 仅在附着解释器时接收流。Arrow 处理切片偏移和位图；脱离解释器前逐列快照。
+use super::invalid;
+use super::source::{ArrowColumn, Chunk, Times, Unit, Values, array};
+use crate::{CancelToken, error};
+use its_core::MemoryPermit;
+use pyo3::{prelude::*, types::IntoPyDict};
+use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct Chunks {
+    pub items: Vec<Chunk>,
+    permits: Vec<MemoryPermit>,
+}
+
+impl Chunks {
+    pub fn push(&mut self, chunk: Chunk, token: &CancelToken) -> PyResult<()> {
+        if self.items.len() == self.items.capacity() {
+            let extra = self.items.len().max(1);
+            let bytes = extra * size_of::<Chunk>() + size_of::<MemoryPermit>();
+            self.permits.push(token.ctx.reserve(bytes).map_err(error)?);
+            self.items.reserve_exact(extra);
+        }
+        self.items.push(chunk);
+        Ok(())
+    }
+}
+
+fn schema_error() -> PyErr {
+    error(invalid(
+        "columns",
+        "Arrow 字段须与时间列和声明的数值列顺序一致，数值只接受 float64",
+    ))
+}
+
+fn times(
+    pa: &Bound<'_, PyModule>,
+    column: &Bound<'_, PyAny>,
+    token: &CancelToken,
+) -> PyResult<Times> {
+    let ty = column.getattr("type")?;
+    let int64 = pa.call_method0("int64")?;
+    let unit = if ty.eq(&int64)? {
+        Unit::Millis
+    } else if pa
+        .getattr("types")?
+        .call_method1("is_timestamp", (&ty,))?
+        .is_truthy()?
+    {
+        match ty.getattr("unit")?.extract::<String>()?.as_str() {
+            "s" => Unit::Seconds,
+            "ms" => Unit::Millis,
+            "us" => Unit::Micros,
+            "ns" => Unit::Nanos,
+            _ => return Err(error(invalid("time", "不支持的时间单位"))),
+        }
+    } else {
+        return Err(error(invalid("time", "时间列须为 timestamp 或 int64 毫秒")));
+    };
+    if column.getattr("null_count")?.extract::<usize>()? != 0 {
+        return Err(error(invalid("time", "时间列不允许空值")));
+    }
+    // 直接读取时间戳的物理整数；经 Python datetime 会截去纳秒并引入本地时区。
+    let view = column
+        .call_method1("view", (int64,))?
+        .call_method0("to_numpy")?;
+    Ok(Times {
+        values: array(&view, "time", token)?,
+        unit,
+    })
+}
+
+fn numeric(column: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<ArrowColumn> {
+    let nullable = column.getattr("null_count")?.extract::<usize>()? != 0;
+    if !nullable {
+        let view = column.call_method0("to_numpy")?;
+        return Ok(ArrowColumn {
+            values: array(&view, "values", token)?,
+            valid: None,
+        });
+    }
+    // 有空值时不能直接读未初始化的载荷。先把位图展开，再单独物化浮点列，空值由位图解释。
+    let rows = column.len()?;
+    let kwargs = [("zero_copy_only", false)].into_py_dict(column.py())?;
+    let valid = {
+        let bytes = rows + rows.div_ceil(8);
+        let _scratch = token.ctx.reserve(bytes).map_err(error)?;
+        let start = Instant::now();
+        let mask = column
+            .call_method0("is_valid")?
+            .call_method("to_numpy", (), Some(&kwargs))?;
+        token.record_copy("arrow_validity_unpack", bytes, start.elapsed());
+        array(&mask, "valid", token)?
+    };
+    let bytes = rows * size_of::<f64>();
+    let _scratch = token.ctx.reserve(bytes).map_err(error)?;
+    let start = Instant::now();
+    let dense = column.call_method("to_numpy", (), Some(&kwargs))?;
+    token.record_copy("arrow_nullable_values", bytes, start.elapsed());
+    Ok(ArrowColumn {
+        values: array(&dense, "values", token)?,
+        valid: Some(valid),
+    })
+}
+
+pub(super) fn read(
+    table: &Bound<'_, PyAny>,
+    columns: &[String],
+    time: &str,
+    available: Option<&str>,
+    token: &CancelToken,
+) -> PyResult<Chunks> {
+    let py = table.py();
+    let pa = py.import("pyarrow")?;
+    if !table.hasattr("__arrow_c_stream__")? {
+        return Err(error(invalid("table", "需要 Arrow PyCapsule 流")));
+    }
+    let reader = pa
+        .getattr("RecordBatchReader")?
+        .call_method1("from_stream", (table,))?;
+    let schema = reader.getattr("schema")?;
+    let names: Vec<String> = schema.getattr("names")?.extract()?;
+    let find = |name: &str| {
+        names
+            .iter()
+            .position(|s| s == name)
+            .ok_or_else(schema_error)
+    };
+    let sample = find(time)?;
+    let published = available.map(find).transpose()?;
+    let indices = || (0..names.len()).filter(|&i| i != sample && Some(i) != published);
+    if time.is_empty()
+        || available == Some(time)
+        || available == Some("")
+        || columns
+            .iter()
+            .any(|s| s == time || Some(s.as_str()) == available)
+        || !indices().map(|i| &names[i]).eq(columns)
+    {
+        return Err(schema_error());
+    }
+    let double = pa.call_method0("float64")?;
+    for i in indices() {
+        if !schema
+            .call_method1("field", (i,))?
+            .getattr("type")?
+            .eq(&double)?
+        {
+            return Err(schema_error());
+        }
+    }
+    let mut chunks = Chunks::default();
+    for batch in reader.try_iter()? {
+        token.ctx.check().map_err(error)?;
+        py.check_signals()?;
+        let batch = batch?;
+        if !batch.getattr("schema")?.eq(&schema)? {
+            return Err(schema_error());
+        }
+        if batch.len()? == 0 {
+            continue;
+        }
+        let column = |index: usize| batch.call_method1("column", (index,));
+        let time = times(&pa, &column(sample)?, token)?;
+        let available = published
+            .map(|i| times(&pa, &column(i)?, token))
+            .transpose()?;
+        let permit = token
+            .ctx
+            .reserve(columns.len() * size_of::<ArrowColumn>())
+            .map_err(error)?;
+        let mut values = Vec::with_capacity(columns.len());
+        for index in indices() {
+            values.push(numeric(&column(index)?, token)?);
+        }
+        chunks.push(
+            Chunk {
+                time,
+                available,
+                values: Values::Columns(values, permit),
+            },
+            token,
+        )?;
+    }
+    Ok(chunks)
+}
