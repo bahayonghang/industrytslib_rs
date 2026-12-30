@@ -1,0 +1,20 @@
+//! 只有显式启用 CPU 绑定时才链接解释器。原生工作区不需要 Python。
+#![cfg(feature = "cpu")]
+
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+#[pyfunction]
+fn capabilities(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("version", env!("CARGO_PKG_VERSION"))?;
+    result.set_item("devices", ["cpu"])?;
+    result.set_item("features", ["cpu"])?;
+    Ok(result)
+}
+
+#[pymodule(gil_used = true)]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(capabilities, m)?)?;
+    Ok(())
+}

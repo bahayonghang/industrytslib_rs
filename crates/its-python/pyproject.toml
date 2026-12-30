@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin==1.17.1"]
+build-backend = "maturin"
+
+[project]
+name = "industrytslib-rs"
+dynamic = ["version"]
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0,<3"]
+
+[tool.maturin]
+bindings = "pyo3"
+features = ["cpu"]
+no-default-features = true
+python-source = "python"
+module-name = "industrytslib_rs._native"
+locked = true
