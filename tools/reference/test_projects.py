@@ -142,6 +142,27 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '档案'):
             check_result(row, inputs, response)
 
+    def test_discarded_proposals_and_scores_are_not_optional_or_boolean(self):
+        from project_case import check_result
+
+        row, inputs, response = self._ridge_search()
+        search = response['search']
+        count = search.pop('discarded')
+        for invalid in (None, -1, False, 1.5):
+            if invalid is not None:
+                search['discarded'] = invalid
+            with self.assertRaisesRegex(ValueError, '预算'):
+                check_result(row, inputs, response)
+        search['discarded'] = count
+        event = next(e for e in search['events'] if e['feasible'])
+        for key, value in [('cv', False), ('x', True), ('y', float('inf')),
+                           ('f', [event['y'], False]), ('g', [False]), ('h', [float('nan')])]:
+            original = event[key]
+            event[key] = value
+            with self.assertRaisesRegex(ValueError, '有限数值'):
+                check_result(row, inputs, response)
+            event[key] = original
+
     def test_search_rejects_wrong_survivors_fronts_and_diagnostics(self):
         from project_case import check_result
 

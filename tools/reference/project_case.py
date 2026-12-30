@@ -143,6 +143,11 @@ def _check_generations(report, size):
         raise ValueError('无解标记与逐行可行性不符')
 
 
+def _finite(value):
+    # bool 是 int 的子类，但不是评价矩阵中的数值。
+    return type(value) is int or type(value) is float and math.isfinite(value)
+
+
 def _check_search(config, report):
     budget, size = config['budget'], config['population']
     batches = budget // size
@@ -150,6 +155,7 @@ def _check_search(config, report):
                   prediction_calls=batches, calls=batches, budget=budget, remaining=0, failed=0, uncommitted=0,
                   cache_hits=0, merged=0)
     if (not isinstance(report, dict) or report.get('stop') != 'budget'
+            or type(report.get('discarded')) is not int or report['discarded'] < 0
             or not re.fullmatch('[a-f0-9]{64}', report.get('package_sha256', ''))
             or any(type(report.get(k)) is not int or report[k] != v for k, v in counts.items())
             or len(report.get('events', [])) != budget or len(report.get('snapshots', [])) != batches):
@@ -157,13 +163,18 @@ def _check_search(config, report):
     for i, event in enumerate(report['events']):
         batch, row = divmod(i, size)
         expected = dict(batch=batch, row=row, stage='offspring' if batch else 'initial')
+        if (not isinstance(event, dict) or any(not _finite(event.get(k)) for k in ('x', 'y', 'cv'))
+                or any(not isinstance(event.get(k), list) or len(event[k]) != width
+                       or not all(map(_finite, event[k])) for k, width in (('f', 2), ('g', 1), ('h', 1)))):
+            raise ValueError('候选响应和目标、约束、违规量必须是有限数值')
         x, y = event['x'], event['y']
         history, current = config['window'][0]
+        if not config['lower'] <= x <= config['upper'] or y != .5 * history + x:
+            raise ValueError('候选动作越界或响应不符')
         delta = x - current
         g, h = y - config['limit'], y - config['aim']
         cv = max(0., g) + max(0., abs(h) - config['tolerance'])
-        if (encode(event['id']) != encode(expected) or not config['lower'] <= x <= config['upper']
-                or not math.isfinite(y) or y != .5 * history + x
+        if (encode(event['id']) != encode(expected)
                 or event['f'] != [y, delta * delta] or event['g'] != [g]
                 or event['h'] != [h] or event['cv'] != cv or event['feasible'] is not (cv == 0)):
             raise ValueError('候选身份、响应、目标或可行性不符')
