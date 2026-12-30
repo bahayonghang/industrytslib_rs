@@ -220,7 +220,8 @@ impl Preprocessor {
         let mut capacity = 0usize;
         serde_json::to_writer(Sink(|bytes: &[u8]| capacity += bytes.len()), &snapshot)
             .map_err(|_| damaged())?;
-        let permit = ctx.reserve(capacity)?;
+        // dumps 交付时 Rust 编码和 Python bytes 同时存活，先准入完整峰值。
+        let permit = ctx.reserve(capacity.saturating_mul(2))?;
         let mut output = Vec::with_capacity(capacity);
         serde_json::to_writer(&mut output, &snapshot).map_err(|_| damaged())?;
         Ok((output, permit))

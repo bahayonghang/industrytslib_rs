@@ -1,7 +1,7 @@
 //! 只翻译公开参数名。步骤的数值约束和是否允许在线执行由 SDK 判定。
 
 use super::invalid;
-use crate::{error, scalar};
+use crate::{buffer::check_keywords, error, scalar};
 use its_core::{Error, MemoryPermit, RunContext};
 use its_preprocess::{CleanStep, Mode, Transform};
 use pyo3::{
@@ -42,10 +42,13 @@ pub(super) fn encode<'py>(
     config: &Bound<'py, PyDict>,
     ctx: &RunContext,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let bad_key = || error(invalid("options", "参数名须为内建字符串"));
+    check_keywords(config, bad_key)?;
     let options = config
         .get_item("options")?
         .ok_or_else(|| error(invalid("options", "缺少步骤参数")))?
         .cast_into::<PyDict>()?;
+    check_keywords(&options, bad_key)?;
     let weights = freeze_weights(&options, ctx)?;
     let (updated, params);
     let (config, options) = if let Some((snapshot, _)) = &weights {

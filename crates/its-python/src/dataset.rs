@@ -172,6 +172,7 @@ impl Request {
             ))
         };
         let options = options.ok_or_else(config)?;
+        buffer::check_keywords(options, config)?;
         let (columns, names) = buffer::names(
             &options.get_item("columns")?.ok_or_else(config)?,
             "columns",

@@ -147,6 +147,23 @@ class PreprocessTests(unittest.TestCase):
         stream = its.Preprocessor("impute_forward_fill", columns=["x"], limit=2**53 + 1)
         self.assertEqual(stream.transform({"x": [4, None]})["values"]["x"], [4, 4])
 
+    def test_option_keys_cannot_hide_weights_from_precision_checks(self):
+        class Alias(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        token = its.CancelToken()
+        with self.assertRaises(its.ConfigurationError) as caught:
+            its.Preprocessor(
+                "smooth_moving_average", columns=["x"], method="weighted", window_size=2,
+                token=token, **{Alias("weights"): [2**53 + 1, 1]},
+            )
+        self.assertEqual(caught.exception.field, "options")
+        self.assertNotIn("preprocess_config", token.copies)
+        self.assertEqual(token.used_bytes, 0)
+
     def test_weight_encoding_uses_the_checked_sequence(self):
         class ChangingWeights(list):
             def __iter__(self):
@@ -351,6 +368,24 @@ class PreprocessTests(unittest.TestCase):
         self.assertEqual(token.used_bytes, resident)
         del restored
         self.assertEqual(token.used_bytes, 0)
+
+    def test_checkpoint_reserves_the_python_copy_until_delivery(self):
+        options = dict(columns=["x"], method="weighted", window_size=8192)
+        limit = 128 << 10
+        token = its.CancelToken(memory_bytes=limit)
+        stream = its.Preprocessor("smooth_moving_average", **options, token=token)
+        resident = token.used_bytes
+        with self.assertRaises(its.ResourceError):
+            stream.dumps()
+        self.assertNotIn("preprocess_state_output", token.copies)
+        self.assertEqual(token.used_bytes, resident)
+        larger = its.CancelToken(memory_bytes=2 * limit)
+        saved = its.Preprocessor("smooth_moving_average", **options, token=larger).dumps()
+        self.assertLessEqual(resident + len(saved), limit)
+        self.assertGreater(resident + 2 * len(saved), limit)
+        self.assertGreaterEqual(larger.peak_bytes, resident + 2 * len(saved))
+        self.assertEqual(larger.used_bytes, 0)
+        self.assertEqual(its.Preprocessor.loads(saved).dumps(), saved)
 
     def test_generated_weights_reuse_decode_permit(self):
         # 足够容纳 64 KiB 权重和其余配置，但不能再叠加一份解码工作区。
