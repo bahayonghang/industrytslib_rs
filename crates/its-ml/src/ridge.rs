@@ -66,33 +66,35 @@ impl<'a> Matrix<'a> {
     }
 
     /// 每行只保留末尾 cols 个值，变换、压紧和有限性检查一次完成。
+    /// `written` 是已写入的元素数，遇到无效值或取消时也保留实际进度。
     pub fn map_tail(
         data: &'a mut [f64],
         stride: usize,
         cols: usize,
+        written: &mut usize,
         ctx: &RunContext,
         map: impl Fn(usize, f64) -> f64,
     ) -> Result<Self, Error> {
+        *written = 0;
         ctx.check()?;
         if cols == 0 || cols > stride || data.is_empty() || !data.len().is_multiple_of(stride) {
             return Err(invalid("shape", "矩阵行为空或行宽与步长不匹配"));
         }
-        let mut write = 0;
         for end in (stride..=data.len()).step_by(stride) {
             for read in end - cols..end {
-                checkpoint(write, ctx)?;
+                checkpoint(*written, ctx)?;
                 // 写指针不超过读指针，尚未读取的行不会被覆盖。
-                let value = map(write, data[read]);
+                let value = map(*written, data[read]);
                 if !value.is_finite() {
                     return Err(invalid("data", "矩阵中存在非有限值"));
                 }
-                data[write] = value;
-                write += 1;
+                data[*written] = value;
+                *written += 1;
             }
         }
         ctx.check()?;
         Ok(Self {
-            data: &data[..write],
+            data: &data[..*written],
             cols,
         })
     }

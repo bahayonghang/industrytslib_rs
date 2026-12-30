@@ -202,16 +202,14 @@ fn labels<'a>(
     space: Space,
     token: &CancelToken,
 ) -> Result<Matrix<'a>, Error> {
-    let start = Instant::now();
-    let matrix = plan.label_matrix(&mut data.values, data.shape[1], space, &token.ctx)?;
-    if data.shape[1] != plan.structure().pred_len {
-        token.record_copy(
-            "ridge_label_tail",
-            size_of_val(matrix.as_slice()),
-            start.elapsed(),
-        );
+    let steps = data.shape[1];
+    let copy = (steps != plan.structure().pred_len).then(|| token.copying("ridge_label_tail"));
+    let mut written = 0;
+    let matrix = plan.label_matrix(&mut data.values, steps, space, &mut written, &token.ctx);
+    if let Some(mut copy) = copy {
+        copy.add(written * size_of::<f64>());
     }
-    Ok(matrix)
+    matrix
 }
 
 #[pyclass(name = "Ridge", module = "industrytslib_rs._native", frozen)]

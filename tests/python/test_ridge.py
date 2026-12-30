@@ -128,6 +128,45 @@ class RidgeTests(unittest.TestCase):
             its.Ridge.fit(x, y, token=tiny, **settings)
         self.assertEqual(tiny.used_bytes, 0)
 
+    def test_label_tail_copy_counts_only_compacted_values(self):
+        inputs = _case()["inputs"]
+        x = np.asarray(inputs["windows"])
+        y = np.asarray(inputs["targets"])
+        steps = inputs["parameters"]["pred_len"]
+        settings = dict(
+            columns=_COLUMNS, target_columns=_COLUMNS, pred_len=steps, standardized=True,
+            mean=[inputs["mean"], 2 * inputs["mean"]], scale=[inputs["scale"]] * 2,
+            fit_range=inputs["fit_range"], **inputs["parameters"]["ml_params"],
+        )
+        model = its.Ridge.fit(x, y, **settings)
+        tail = y[:, -steps:]
+        token = its.CancelToken()
+        for batch in (tail, y):
+            labels = model.labels(batch, target_columns=_COLUMNS, standardized=True, token=token)
+            np.testing.assert_array_equal(labels, tail.reshape(len(y), -1))
+        self.assertEqual(token.copies["ridge_label_tail"]["count"], 1)
+        self.assertEqual(token.copies["ridge_label_tail"]["bytes"], tail.nbytes)
+
+        for index in (0, 1, tail.size - 1):
+            bad = y.copy()
+            bad[:, -steps:].flat[index] = np.nan
+            for fit in (False, True):
+                with self.subTest(fit=fit, index=index):
+                    token = its.CancelToken()
+                    with self.assertRaises(its.ModelError) as caught:
+                        if fit:
+                            its.Ridge.fit(x, bad, **settings, token=token)
+                        else:
+                            model.labels(bad, target_columns=_COLUMNS, standardized=True, token=token)
+                    self.assertEqual(caught.exception.field, "targets")
+                    self.assertEqual(token.used_bytes, 0)
+                    if index == 0:
+                        self.assertNotIn("ridge_label_tail", token.copies)
+                    else:
+                        cost = token.copies["ridge_label_tail"]
+                        self.assertEqual(cost["count"], 1)
+                        self.assertEqual(cost["bytes"], index * y.itemsize)
+
     def test_fit_reserves_solver_and_full_label_snapshots_before_copy(self):
         x = np.ones((131072, 1, 1))
         opts = dict(

@@ -360,7 +360,7 @@ impl RidgePlan {
         space: Space,
         ctx: &RunContext,
     ) -> Result<Matrix<'a>, Error> {
-        self.prepare_flat(windows, self.structure.seq_len, space, false, ctx)
+        self.prepare_flat(windows, self.structure.seq_len, space, false, &mut 0, ctx)
     }
 
     /// 每个标签样本可带历史前缀；只把末尾预测步压到缓冲区前部，返回有效矩阵。
@@ -371,20 +371,22 @@ impl RidgePlan {
         space: Space,
         ctx: &RunContext,
     ) -> Result<&'a mut [f64], Error> {
-        let matrix = self.label_matrix(targets, sample_steps, space, ctx)?;
+        let matrix = self.label_matrix(targets, sample_steps, space, &mut 0, ctx)?;
         let len = matrix.as_slice().len();
         Ok(&mut targets[..len])
     }
 
     /// 标签快照可有历史前缀；矩阵仅借用原地压紧后的有效部分。
+    /// `written` 包含失败前已写的元素，直接借用标准化标签时为零。
     pub fn label_matrix<'a>(
         &self,
         targets: &'a mut [f64],
         sample_steps: usize,
         space: Space,
+        written: &mut usize,
         ctx: &RunContext,
     ) -> Result<Matrix<'a>, Error> {
-        self.prepare_flat(targets, sample_steps, space, true, ctx)
+        self.prepare_flat(targets, sample_steps, space, true, written, ctx)
     }
 
     fn prepare_flat<'a>(
@@ -393,8 +395,10 @@ impl RidgePlan {
         sample_steps: usize,
         space: Space,
         labels: bool,
+        written: &mut usize,
         ctx: &RunContext,
     ) -> Result<Matrix<'a>, Error> {
+        *written = 0;
         ctx.check()?;
         let (field, steps, channels) = self.shape(labels);
         let stride = sample_steps.checked_mul(channels).ok_or_else(overflow)?;
@@ -402,7 +406,7 @@ impl RidgePlan {
         let matrix = if space == Space::Standardized && stride == width {
             Matrix::new(values, width, ctx)
         } else {
-            Matrix::map_tail(values, stride, width, ctx, |i, value| {
+            Matrix::map_tail(values, stride, width, written, ctx, |i, value| {
                 self.convert(value, i % channels, space, labels)
             })
         };
