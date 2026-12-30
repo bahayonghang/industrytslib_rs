@@ -6,8 +6,7 @@ use serde_json::{Value, json};
 
 use super::{Config, DLinear, FlatPrediction, ID, Named, workspace};
 use crate::{
-    Expected, FileSpec, MANIFEST, Manifest, PackageKind, PackagePin, check_package,
-    checked_manifest, invalid,
+    Expected, FileSpec, MANIFEST, Manifest, PackageKind, PackagePin, checked_manifest, invalid,
     payload::{encode, payload, read_object, write},
 };
 
@@ -145,10 +144,57 @@ fn expected<'a>(config: &'a Config, kind: PackageKind, partitions: &'a [String])
     }
 }
 
+// 结构、权重、清单依次写出，三个编码缓冲区不同时存活。仅预留新增工作区，
+// 不再为调用方持有的模型本身收费。
+fn encoding_bytes(model: &DLinear, package_id: &str) -> Result<usize, Error> {
+    use std::num::Saturating as N;
+
+    let config = model.config();
+    let names = config
+        .channels
+        .iter()
+        .fold(N(package_id.len()), |sum, name| sum + N(name.len()));
+    let columns = N(config.channels.len());
+    // 控制字节最多变成六字节的 \uXXXX，每列另有两个引号和分隔符。
+    // 1 KiB 覆盖固定字段、十进制整数及两个文件摘要。Vec 翻倍时新旧缓冲可能共存。
+    let json = N(1024) + N(6) * names + N(3) * columns;
+    let manifest = N(3) * json + names + columns * N(size_of::<Value>());
+
+    // safetensors 一次分配整个分区；Candle 每次另拷出一个张量，最大的是投影矩阵。
+    // 每个参数名由模型限定，头项至多两个维度和两个偏移（各 20 位），不超过
+    // 192 字节。每项 1 KiB 覆盖头部扩容、对齐、排序、形状及名称索引。
+    let matrix = N(config.seq_len) * N(config.pred_len) * N(size_of::<f32>());
+    let weights = N(workspace::bytes(workspace::parameters(config))?)
+        + matrix
+        + N(model.parameters.len()) * N(1024);
+
+    // 固定对象包括清单根、分区、文件描述及其副本和最终摘要。每个对象至多
+    // 一个 B 树节点（清单根至多三个），连同固定键值、数组和路径暂存预留 16 KiB。
+    let bytes = (N(16 * 1024) + manifest.max(weights)).0;
+    if bytes > isize::MAX as usize {
+        return Err(Error::new(
+            "resource_exhausted",
+            "memory_bytes",
+            ID,
+            "推理包编码工作区过大",
+        ));
+    }
+    Ok(bytes)
+}
+
 impl DLinear {
     /// 写入同级临时目录，全部文件落盘且清单检查通过后再整体发布。
     pub fn save_inference(&self, directory: &Path) -> Result<(), Error> {
-        self.save_bundle(directory, None)
+        self.save_bundle(directory, None, None)
+    }
+
+    /// 在同一请求的配额内编码、验包。取消或超时不发布临时目录。
+    pub fn save_inference_with_context(
+        &self,
+        directory: &Path,
+        ctx: &RunContext,
+    ) -> Result<(), Error> {
+        self.save_bundle(directory, None, Some(ctx))
     }
 
     /// 训练器提供已冻结的最佳模型、具名动量和逐项结构化状态。
@@ -169,25 +215,57 @@ impl DLinear {
                 velocity,
                 state,
             }),
+            None,
         )
     }
 
-    fn save_bundle(&self, directory: &Path, training: Option<Training<'_>>) -> Result<(), Error> {
+    fn save_bundle(
+        &self,
+        directory: &Path,
+        training: Option<Training<'_>>,
+        ctx: Option<&RunContext>,
+    ) -> Result<(), Error> {
+        ctx.map_or(Ok(()), RunContext::check)?;
         if directory.try_exists().map_err(io)? {
             return Err(invalid("directory", "不能覆盖已存在的包"));
         }
         let parent = directory
             .parent()
             .ok_or_else(|| invalid("directory", "缺少父目录"))?;
+        let package_id = identity(directory)?;
+        let encoding = ctx
+            .map(|ctx| ctx.reserve(encoding_bytes(self, package_id)?))
+            .transpose()?;
         let temporary = tempfile::tempdir_in(parent).map_err(io)?;
         let dir = temporary.path();
+        let (kind, partitions) = self.write_bundle(dir, package_id, training, ctx)?;
+        drop(encoding);
+        ctx.map_or(Ok(()), RunContext::check)?;
+        checked_manifest(dir, &expected(self.config(), kind, &partitions), ctx, None)?;
+        #[cfg(test)]
+        tests::cancel_before_publish();
+        ctx.map_or(Ok(()), RunContext::check)?;
+        fs::rename(dir, directory).map_err(io)
+    }
+
+    fn write_bundle(
+        &self,
+        dir: &Path,
+        package_id: &str,
+        training: Option<Training<'_>>,
+        ctx: Option<&RunContext>,
+    ) -> Result<(PackageKind, Vec<String>), Error> {
         let structure = write(dir, "structure.json", &encode("structure", self.config())?)?;
+        ctx.map_or(Ok(()), RunContext::check)?;
         let bytes = self
             .encode()
             .map_err(|_| invalid("weights", "无法编码模型权重"))?;
+        ctx.map_or(Ok(()), RunContext::check)?;
         let weights = write(dir, "weights.safetensors", &bytes)?;
+        drop(bytes);
+        ctx.map_or(Ok(()), RunContext::check)?;
         let mut manifest = json!({
-            "schema_version":1, "package_id":identity(directory)?, "kind":"inference",
+            "schema_version":1, "package_id":package_id, "kind":"inference",
             "id":ID, "task":"forecasting", "implementation_version":"1", "structure_version":1,
             "columns":self.config().channels, "structure":structure, "transforms":[],
             "partitions":[{"name":"weights", "file":weights}],
@@ -229,8 +307,7 @@ impl DLinear {
             manifest["training_state"] = files;
         }
         write(dir, MANIFEST, &encode(MANIFEST, &manifest)?)?;
-        check_package(dir, &expected(self.config(), kind, &partitions))?;
-        fs::rename(dir, directory).map_err(io)
+        Ok((kind, partitions))
     }
 
     /// 上下文限制包校验与解码工作区，模型在计算时按实际参数计入工作集。
@@ -239,6 +316,15 @@ impl DLinear {
         config: &Config,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        Self::load_reserved(directory, config, ctx).map(|(model, _)| model)
+    }
+
+    /// 将结构、权重和参数索引的加载许可一并移交给长期持有模型的调用方。
+    pub fn load_reserved(
+        directory: &Path,
+        config: &Config,
+        ctx: &RunContext,
+    ) -> Result<(Self, MemoryPermit), Error> {
         let bundle = Self::load_bundle(
             directory,
             &expected(config, PackageKind::Inference, &["weights".into()]),
@@ -246,7 +332,10 @@ impl DLinear {
             None,
             ctx,
         )?;
-        Ok(bundle.model)
+        let mut permit = bundle._structure;
+        permit.merge(bundle.weights._data)?;
+        permit.merge(bundle.weights._index)?;
+        Ok((bundle.model, permit))
     }
 
     /// 按发布记录核对清单原文和版本，保留常驻模型占用的加载许可。

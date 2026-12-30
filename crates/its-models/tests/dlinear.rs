@@ -56,6 +56,30 @@ fn replace_payload(
 }
 
 #[test]
+fn inference_save_budgets_weight_buffer_and_tensor_copy() -> Result<(), Box<dyn std::error::Error>>
+{
+    let model = shared_model([1.; 16_384])?;
+    let temp = tempfile::tempdir()?;
+    let package = temp.path().join("forecast");
+    // 两路权重约 128 KiB，编码期间另有一个 64 KiB 的连续张量副本。
+    let tight = RunContext::new(160 << 10, None);
+    let error = model
+        .save_inference_with_context(&package, &tight)
+        .unwrap_err();
+    assert_eq!(error.code, "resource_exhausted");
+    assert_eq!(tight.used_bytes(), 0);
+    assert!(fs::read_dir(temp.path())?.next().is_none());
+
+    let ctx = RunContext::new(256 << 10, None);
+    model.save_inference_with_context(&package, &ctx)?;
+    assert!(ctx.peak_bytes() >= 192 << 10);
+    assert_eq!(ctx.used_bytes(), 0);
+    let run = RunContext::new(1 << 20, None);
+    assert!(model.same_parameters(&DLinear::load_inference(&package, model.config(), &run)?));
+    Ok(())
+}
+
+#[test]
 fn inference_requires_named_structure_fields() -> Result<(), Box<dyn std::error::Error>> {
     let model = shared_model([1., 0.])?;
     let temporary = tempfile::tempdir()?;

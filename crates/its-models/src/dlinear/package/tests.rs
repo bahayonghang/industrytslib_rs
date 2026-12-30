@@ -13,6 +13,7 @@ use crate::PackagePin;
 // 只在调用线程的预验和加载之间替换真实文件，避免靠休眠猜测竞态窗口。
 thread_local! {
     static REPLACE: Cell<Option<(&'static str, Vec<u8>)>> = const { Cell::new(None) };
+    static CANCEL_BEFORE_PUBLISH: Cell<Option<RunContext>> = const { Cell::new(None) };
 }
 
 pub(super) fn replace_after_check(directory: &Path) {
@@ -21,13 +22,19 @@ pub(super) fn replace_after_check(directory: &Path) {
     }
 }
 
-fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
+pub(super) fn cancel_before_publish() {
+    if let Some(ctx) = CANCEL_BEFORE_PUBLISH.take() {
+        ctx.cancel();
+    }
+}
+
+fn shared_model(channel: String) -> candle_core::Result<DLinear> {
     let config = Config {
         seq_len: 1,
         pred_len: 1,
         moving_avg: 1,
         individual: false,
-        channels: vec!["a".into()],
+        channels: vec![channel],
     };
     let mut weights = Named::new();
     for branch in ["Linear_Trend", "Linear_Seasonal"] {
@@ -40,13 +47,65 @@ fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
             Tensor::new(&[1f32], &Device::Cpu)?,
         );
     }
-    let model = DLinear::from_named(config.clone(), weights)?;
+    DLinear::from_named(config, weights)
+}
+
+fn checkpoint(directory: &Path) -> Result<Config, Box<dyn std::error::Error>> {
+    let model = shared_model("a".into())?;
     let state = json!({
         "scheduler":{}, "scaler":{}, "rng":{}, "sampler":{}, "progress":{"epochs":1},
         "selection":{}, "snapshot":{}, "config":{},
     });
     model.save_training(directory, &model, &model.parameters, &state)?;
-    Ok(config)
+    Ok(model.config().clone())
+}
+
+#[test]
+fn inference_save_budgets_escaped_columns_and_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    let model = shared_model("\u{1}".repeat(4096) + "x")?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("forecast");
+    // 第一档连结构 JSON 都放不下，第二档能编码，但放不下清单校验工作区。
+    for limit in [8 << 10, 256 << 10] {
+        let ctx = RunContext::new(limit, None);
+        let error = model.save_inference_with_context(&dir, &ctx).unwrap_err();
+        assert_eq!(error.code, "resource_exhausted");
+        if limit == 8 << 10 {
+            assert_eq!(ctx.peak_bytes(), 0);
+        } else {
+            assert!(ctx.peak_bytes() >= 6 * 4096);
+        }
+        assert_eq!(ctx.used_bytes(), 0);
+        assert!(fs::read_dir(temp.path())?.next().is_none());
+    }
+
+    let ctx = RunContext::new(4 << 20, None);
+    model.save_inference_with_context(&dir, &ctx)?;
+    assert!(ctx.peak_bytes() > 256 << 10);
+    assert_eq!(ctx.used_bytes(), 0);
+    let (loaded, permit) = DLinear::load_reserved(&dir, model.config(), &ctx)?;
+    assert!(model.same_parameters(&loaded));
+    assert!(ctx.used_bytes() >= 4096 + 4 * size_of::<f32>());
+    drop(loaded);
+    drop(permit);
+    assert_eq!(ctx.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_verification_discards_staging_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let model = shared_model("a".into())?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("forecast");
+    let ctx = RunContext::new(1 << 20, None);
+    CANCEL_BEFORE_PUBLISH.set(Some(ctx.clone()));
+    let error = model.save_inference_with_context(&dir, &ctx).unwrap_err();
+    assert_eq!(error.code, "cancelled");
+    assert_eq!(ctx.used_bytes(), 0);
+    assert!(fs::read_dir(temp.path())?.next().is_none());
+    Ok(())
 }
 
 #[test]
