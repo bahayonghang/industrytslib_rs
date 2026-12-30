@@ -668,6 +668,86 @@ fn reused_values_return_spare_capacity_even_after_sharing_again() -> Result<()> 
 }
 
 #[test]
+fn retries_can_use_the_first_replies_reservation_at_handoff() -> Result<()> {
+    for native in [false, true] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let table = if native { size_of::<Reply>() } else { 0 };
+        let other = context.reserve(context.memory_limit() - context.used_bytes() - table)?;
+        let first = score(&batch[0]);
+        let retry = batch[0].reply(Values::objectives(vec![7.]));
+        drop(first);
+        if native {
+            let replies = ReplyBatch::try_collect(&context, [Ok(retry)].into_iter())?;
+            assert!(session.tell_batch(replies)?);
+        } else {
+            assert!(session.tell(vec![retry])?);
+        }
+        assert_eq!(session.report().archive[0].values.f, [7.]);
+        drop((other, session, batch));
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn either_release_order_reclaims_the_extra_retry_allocation() -> Result<()> {
+    for release_first in [true, false] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let before = context.used_bytes();
+        let make = || ReplyBatch::try_collect(&context, [Ok(score(&batch[0]))].into_iter());
+        let first = make()?;
+        let second = make()?;
+        let row = size_of::<Values>() + size_of::<f64>();
+        assert_eq!(context.used_bytes(), before + 2 * size_of::<Reply>() + row);
+        let (discard, keep) = if release_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        drop(discard);
+        let remaining = context.reserve(context.memory_limit() - before - size_of::<Reply>())?;
+        assert!(session.tell_batch(keep)?);
+        drop((batch, session, remaining));
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn reused_values_can_grow_into_the_destination_batches_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = ctx();
+    let mut wide = spec();
+    wide.objectives = (0..64)
+        .map(|i| Objective::new(&format!("目标{i}"), "", Direction::Min))
+        .collect();
+    let mut a = Nsga2::new(1).start(spec(), Config::new(1, 1), context.clone())?;
+    let mut b = Nsga2::new(1).start(wide, Config::new(1, 2), context.clone())?;
+    let first = a.ask()?.unwrap();
+    let second = b.ask()?.unwrap();
+    let original = ReplyBatch::try_collect(&context, [Ok(score(&first[0]))].into_iter())?;
+    let Outcome::Valid(values) = original[0].outcome.clone() else {
+        panic!()
+    };
+    drop(original);
+    let mut values = Arc::try_unwrap(values).unwrap();
+    values.f = vec![1.; 64];
+    let other =
+        context.reserve(context.memory_limit() - context.used_bytes() - size_of::<Reply>())?;
+    let wide = ReplyBatch::try_collect(&context, [Ok(second[0].reply(values))].into_iter())?;
+    assert!(b.tell_batch(wide)?);
+    assert_eq!(b.report().archive[0].values.f, [1.; 64]);
+    assert!(a.tell(vec![score(&first[0])])?);
+    drop((a, b, first, second, other));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn a_narrow_result_does_not_keep_a_wider_sessions_reservation() -> Result<()> {
     use std::sync::Arc;
     let context = RunContext::new(8 << 20, None);

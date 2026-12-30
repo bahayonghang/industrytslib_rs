@@ -247,8 +247,14 @@ impl Candidate {
         self.original.as_deref().unwrap_or(self.x())
     }
     pub fn reply(&self, mut values: Values) -> Reply {
-        if values.permit.is_none() {
-            values.permit = self.content.permit.take_row();
+        // 传入的是独占值。跨批重用时把旧份额还给原批次，按目标批次重新领取。
+        let slot = values.permit.get_mut().unwrap();
+        let target = &self.content.permit;
+        if slot
+            .as_ref()
+            .is_none_or(|row| row.pool.as_ptr() != Arc::as_ptr(target))
+        {
+            *slot = Some(target.take_row());
         }
         self.response(Outcome::Valid(Arc::new(values)))
     }
@@ -364,7 +370,7 @@ impl ReplyBuffer<'_> {
                 self.permit.merge(self.ctx.reserve(text)?)?;
             }
             if let Outcome::Valid(values) = &mut reply.outcome {
-                ValuePermit::retain(values, self.ctx)?;
+                ValuePermit::retain(values, self.ctx, None)?;
             }
             rows.push(reply);
         }
@@ -407,123 +413,143 @@ pub enum Work {
 #[derive(Debug)]
 pub(crate) struct BatchPermit {
     _events: MemoryPermit,
-    available: Mutex<MemoryPermit>,
+    rows: Mutex<RowPool>,
     row_bytes: usize,
+}
+
+// 定长部分由所有活着的回复共同占用，和领取、释放顺序无关。
+// available 与 excess 至多一个非零。每行超过规格宽度的容量始终由该行另付。
+#[derive(Debug)]
+struct RowPool {
+    available: MemoryPermit,
+    excess: usize,
+}
+
+impl RowPool {
+    fn release(&mut self, held: &mut MemoryPermit, bytes: usize) {
+        let excess = self.excess.min(bytes);
+        self.excess -= excess;
+        // 超出预留量的部分随 held 缩容或析构释放，其余部分恢复批次预留。
+        if bytes > excess {
+            self.available
+                .merge(held.split_off(bytes - excess).unwrap())
+                .unwrap();
+        }
+    }
 }
 
 impl BatchPermit {
     pub(crate) fn new(mut batch: MemoryPermit, count: usize, width: usize) -> Result<Arc<Self>> {
         let row_bytes = size_of::<Values>() + width * size_of::<f64>();
-        let available = Mutex::new(batch.split_off(count * row_bytes)?);
+        let available = batch.split_off(count * row_bytes)?;
         Ok(Arc::new(Self {
             _events: batch,
-            available,
+            rows: Mutex::new(RowPool {
+                available,
+                excess: 0,
+            }),
             row_bytes,
         }))
     }
 
-    fn take_row(self: &Arc<Self>) -> Option<ValuePermit> {
-        let mut available = self.available.lock().unwrap();
-        let prepaid = self.row_bytes.min(available.bytes());
-        if prepaid == 0 {
-            // 同一批再次求值时，额外的分配由接收它的回复表或会话另行准入。
-            return None;
-        }
-        Some(ValuePermit {
+    fn take_row(self: &Arc<Self>) -> ValuePermit {
+        let mut rows = self.rows.lock().unwrap();
+        let prepaid = self.row_bytes.min(rows.available.bytes());
+        // 即使预留暂时用完，也记住来源。接管重试结果时此前的回复可能已经释放。
+        ValuePermit {
             pool: Arc::downgrade(self),
-            allocation: Mutex::new(RowAllocation {
-                held: available.split_off(prepaid).unwrap(),
-                prepaid,
-            }),
-        })
+            held: rows.available.split_off(prepaid).unwrap(),
+        }
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct ValuePermit {
     pool: Weak<BatchPermit>,
-    allocation: Mutex<RowAllocation>,
-}
-
-// 只把从原批次领出的部分还给它。跨规格重用时，原行宽既不是新行宽，也不是容量下限。
-#[derive(Debug)]
-struct RowAllocation {
     held: MemoryPermit,
-    prepaid: usize,
 }
 
-impl RowAllocation {
-    fn refund(&mut self, pool: &BatchPermit, bytes: usize) -> Result<()> {
-        let returned = self.held.split_off(bytes)?;
-        pool.available.lock().unwrap().merge(returned)?;
-        self.prepaid -= bytes;
-        Ok(())
-    }
-
-    fn resize(&mut self, ctx: &RunContext, needed: usize, pool: &Weak<BatchPermit>) -> Result<()> {
-        if self.held.bytes() == needed {
+impl ValuePermit {
+    fn resize(&mut self, ctx: &RunContext, needed: usize) -> Result<()> {
+        let current = self.held.bytes();
+        if current == needed {
             return Ok(());
         }
-        if let Some(pool) = pool.upgrade() {
-            if needed < self.prepaid {
-                self.refund(&pool, self.prepaid - needed)?;
-            } else if needed > self.held.bytes() && self.prepaid < pool.row_bytes {
-                // 缩容归还的份额可能已被别的回复使用。只领取可用部分，先为差额准入。
-                let mut available = pool.available.lock().unwrap();
-                let take = (needed - self.held.bytes())
-                    .min(pool.row_bytes - self.prepaid)
-                    .min(available.bytes());
+        if let Some(pool) = self.pool.upgrade() {
+            let old = current.min(pool.row_bytes);
+            let new = needed.min(pool.row_bytes);
+            if new > old {
+                let mut rows = pool.rows.lock().unwrap();
+                let take = (new - old).min(rows.available.bytes());
+                // 先为缺口准入，失败时不改变共享池或原许可。
                 adjust_capacity(&mut self.held, ctx, needed - take)?;
-                self.held.merge(available.split_off(take)?)?;
-                self.prepaid += take;
+                self.held.merge(rows.available.split_off(take)?)?;
+                rows.excess += new - old - take;
                 return Ok(());
+            }
+            if old > new {
+                pool.rows.lock().unwrap().release(&mut self.held, old - new);
             }
         }
         adjust_capacity(&mut self.held, ctx, needed)
     }
-}
 
-impl ValuePermit {
-    fn retain(values: &mut Arc<Values>, ctx: &RunContext) -> Result<()> {
-        let columns = [&values.f, &values.g, &values.h];
+    fn acquire(ctx: &RunContext, target: Option<&Arc<BatchPermit>>, bytes: usize) -> Result<Self> {
+        if let Some(pool) = target {
+            let mut permit = pool.take_row();
+            permit.resize(ctx, bytes)?;
+            Ok(permit)
+        } else {
+            Ok(Self {
+                pool: Weak::new(),
+                held: ctx.reserve(bytes)?,
+            })
+        }
+    }
+
+    fn retain(
+        values: &mut Arc<Values>,
+        ctx: &RunContext,
+        target: Option<&Arc<BatchPermit>>,
+    ) -> Result<()> {
         let bytes = |n| size_of::<Values>() + n * size_of::<f64>();
-        let needed = bytes(columns.iter().map(|v| v.capacity()).sum::<usize>());
-        if let Some(permit) = &values.permit {
-            let mut allocation = permit.allocation.lock().unwrap();
-            if allocation.held.bytes_in(ctx) != 0 {
-                return allocation.resize(ctx, needed, &permit.pool);
+        let needed = bytes(values.f.capacity() + values.g.capacity() + values.h.capacity());
+        {
+            let mut slot = values.permit.lock().unwrap();
+            let Some(row) = slot.as_mut() else {
+                // 自行构造的有效行也只为同一 Arc 登记一次。
+                *slot = Some(Self::acquire(ctx, target, needed)?);
+                return Ok(());
+            };
+            if row.held.bytes_in(ctx) != 0
+                || row.held.bytes() == 0
+                    && row
+                        .pool
+                        .upgrade()
+                        .is_some_and(|p| p._events.bytes_in(ctx) != 0)
+            {
+                return row.resize(ctx, needed);
             }
         }
+        // 跨请求的数值不能抵扣。仍有其他引用时只复制有效元素，保留原请求的许可。
         if let Some(row) = Arc::get_mut(values) {
-            row.permit = Some(Self::owned(ctx.reserve(needed)?));
+            *row.permit.get_mut().unwrap() = Some(Self::acquire(ctx, target, needed)?);
         } else {
-            // 调用方仍持有未计费或跨请求的原件时，先为将复制的有效长度申请许可。
             let actual = bytes(values.f.len() + values.g.len() + values.h.len());
-            let permit = ctx.reserve(actual)?;
+            let permit = Self::acquire(ctx, target, actual)?;
             let mut row = values.as_ref().clone();
-            row.permit = Some(Self::owned(permit));
+            *row.permit.get_mut().unwrap() = Some(permit);
             *values = Arc::new(row);
         }
         Ok(())
-    }
-
-    fn owned(permit: MemoryPermit) -> Self {
-        Self {
-            pool: Weak::new(),
-            allocation: Mutex::new(RowAllocation {
-                held: permit,
-                prepaid: 0,
-            }),
-        }
     }
 }
 
 impl Drop for ValuePermit {
     fn drop(&mut self) {
-        // 仍有候选时，未提交或无效回复放弃的定长份额可重用。富余容量不回池。
         if let Some(pool) = self.pool.upgrade() {
-            let row = self.allocation.get_mut().unwrap();
-            row.refund(&pool, row.prepaid).unwrap();
+            let fixed = self.held.bytes().min(pool.row_bytes);
+            pool.rows.lock().unwrap().release(&mut self.held, fixed);
         }
     }
 }
@@ -561,7 +587,7 @@ impl Evaluation {
         if prepaid.is_none()
             && let Outcome::Valid(v) = &mut reply.outcome
         {
-            ValuePermit::retain(v, ctx)?;
+            ValuePermit::retain(v, ctx, Some(&content.permit))?;
         }
         let text = match (reply.text_bytes(), prepaid) {
             (0, _) => None,

@@ -1,4 +1,5 @@
 use crate::{Result, RunContext, error};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Domain {
@@ -107,7 +108,7 @@ pub struct Values {
     pub f: Vec<f64>,
     pub g: Vec<f64>,
     pub h: Vec<f64>,
-    pub(crate) permit: Option<crate::protocol::ValuePermit>,
+    pub(crate) permit: Mutex<Option<crate::protocol::ValuePermit>>,
 }
 impl Clone for Values {
     fn clone(&self) -> Self {
@@ -126,7 +127,7 @@ impl Values {
             f,
             g,
             h,
-            permit: None,
+            permit: Mutex::new(None),
         }
     }
     pub fn objectives(f: Vec<f64>) -> Self {
