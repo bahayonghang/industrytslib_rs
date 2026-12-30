@@ -14,7 +14,9 @@ class IndustryTSError(Exception):
     origin: str
     reason: str
     run_id: str | int | None
+    batch_id: int | None
     stage: str | None
+    stats: opt.Stats | None
 
 class ConfigurationError(IndustryTSError): ...
 class DataSourceError(IndustryTSError): ...

@@ -75,6 +75,8 @@ pub(crate) fn error(e: Error) -> PyErr {
         value.setattr("origin", &e.origin)?;
         value.setattr("reason", e.reason)?;
         value.setattr("run_id", e.run_id.as_deref())?;
+        value.setattr("batch_id", py.None())?;
+        value.setattr("stats", py.None())?;
         value.setattr("stage", e.stage)
     });
     match attach {

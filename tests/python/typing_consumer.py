@@ -4,7 +4,7 @@ from collections import UserList
 from typing import Any, assert_type
 
 import numpy as np
-from industrytslib_rs import CancelToken, Dataset, DatasetBatch, DLinear, Ridge, capabilities, opt, run
+from industrytslib_rs import CancelToken, Dataset, DatasetBatch, DLinear, IndustryTSError, Ridge, capabilities, opt, run
 from numpy.typing import NDArray
 
 
@@ -22,7 +22,15 @@ def consume(
         if (candidates := session.ask()) is not None:
             points = candidates.x
             assert isinstance(points, np.ndarray)
-            session.tell(opt.EvaluationBatch(ids=candidates.ids, F=points ** 2))
+            try:
+                session.tell(opt.EvaluationBatch(ids=candidates.ids, F=points ** 2))
+            except IndustryTSError as exc:
+                assert_type(exc.batch_id, int | None)
+                assert_type(exc.stage, str | None)
+                assert_type(exc.stats, opt.Stats | None)
+                if exc.stats is not None:
+                    assert_type(exc.stats.actual_rows, int)
+                raise
     data = Dataset.from_numpy(
         values, valid=valid, time=time, columns=["x"], step_ms=1000, token=token,
         features=("x",), targets=["x"], history=3, horizon=1,

@@ -218,6 +218,8 @@ input="windows.json"
         with self.assertRaises(its.TimeoutError) as expired:
             its.run(self.file, token=its.CancelToken(timeout_ms=0))
         self.assertEqual((expired.exception.stage, expired.exception.run_id), ('project', None))
+        self.assertIsNone(expired.exception.batch_id)
+        self.assertIsNone(expired.exception.stats)
 
     def test_cancel_during_delivery_retains_the_native_run_id(self):
         token = its.CancelToken()
