@@ -8,17 +8,18 @@ from numpy.typing import NDArray
 from . import CancelToken
 
 type _Values = NDArray[np.float64]
+type _Names = list[str] | tuple[str, ...]
 
 class Ridge:
-    def __new__(cls) -> Never: ...
+    def __new__(cls, _private: Never, /) -> Self: ...
     @classmethod
     def fit(
         cls,
         windows: _Values,
         targets: _Values,
         *,
-        columns: Sequence[str],
-        target_columns: Sequence[str],
+        columns: _Names,
+        target_columns: _Names,
         pred_len: int,
         mean: Sequence[float],
         scale: Sequence[float],
@@ -35,8 +36,8 @@ class Ridge:
         cls,
         path: str | PathLike[str],
         *,
-        columns: Sequence[str],
-        target_columns: Sequence[str],
+        columns: _Names,
+        target_columns: _Names,
         seq_len: int,
         pred_len: int,
         alpha: float = ...,

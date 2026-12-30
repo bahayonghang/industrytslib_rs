@@ -83,6 +83,12 @@ PY
         uv pip install --python "$client" 'numpy==2.5.5' "${wheels[0]}"
         "$client" -I -B -m unittest discover -s tests/python -p test_install.py
         "$client" -I -B -m unittest discover -s tests/python -p test_context.py
+        if [[ "$version" == 3.12.12 ]]; then
+            # 在构建环境运行检查器，只从干净的消费环境解析已安装的类型声明。
+            uv pip install --python "$build" 'mypy==2.5.0'
+            "$build" -I -B -m mypy --strict --python-executable "$client" \
+                --cache-dir "$envs/mypy" tests/python/typing_consumer.py
+        fi
         uv pip install --python "$client" 'pyarrow==27.0.0' 'polars==2.2.0'
         uv pip check --python "$client"
         uv pip list --python "$client" --format freeze > "$run/packages.txt"

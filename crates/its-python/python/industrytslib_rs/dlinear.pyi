@@ -1,4 +1,3 @@
-from collections.abc import Sequence
 from os import PathLike
 from typing import Self, TypedDict
 
@@ -8,6 +7,7 @@ from numpy.typing import NDArray
 from . import CancelToken
 
 type _Values = NDArray[np.float32]
+type _Names = list[str] | tuple[str, ...]
 type _Mask = NDArray[np.bool_]
 
 class _Step(TypedDict):
@@ -29,7 +29,7 @@ class DLinear:
         pred_len: int,
         moving_avg: int,
         individual: bool,
-        channels: Sequence[str],
+        channels: _Names,
         weights: dict[str, _Values],
         copy: bool = ...,
         token: CancelToken | None = ...,
@@ -43,7 +43,7 @@ class DLinear:
         pred_len: int,
         moving_avg: int,
         individual: bool,
-        channels: Sequence[str],
+        channels: _Names,
         token: CancelToken | None = ...,
     ) -> Self: ...
     def save_inference(
@@ -57,7 +57,7 @@ class DLinear:
         self,
         x: _Values,
         *,
-        channels: Sequence[str],
+        channels: _Names,
         valid: _Mask | None = ...,
         copy: bool = ...,
         token: CancelToken | None = ...,
@@ -67,7 +67,7 @@ class DLinear:
         x: _Values,
         target: _Values,
         *,
-        channels: Sequence[str],
+        channels: _Names,
         lr: float,
         valid: _Mask | None = ...,
         target_valid: _Mask | None = ...,
