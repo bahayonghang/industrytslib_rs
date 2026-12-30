@@ -7,6 +7,7 @@ mod preprocess;
 mod search;
 mod solver;
 
+use std::collections::{BTreeMap, btree_map};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -180,6 +181,19 @@ impl Snapshot {
     }
 }
 
+// 和 Serde 派生结构体一样，在读取第二个值之前拒绝重复键。动态键不能用 duplicate_field 的静态参数。
+fn vacant_field<T, E: serde::de::Error>(
+    fields: &mut BTreeMap<String, T>,
+    key: String,
+) -> Result<btree_map::VacantEntry<'_, String, T>, E> {
+    match fields.entry(key) {
+        btree_map::Entry::Vacant(entry) => Ok(entry),
+        btree_map::Entry::Occupied(entry) => {
+            Err(E::custom(format_args!("duplicate field `{}`", entry.key())))
+        }
+    }
+}
+
 fn decode<'a, T: Deserialize<'a>>(input: &'a [u8]) -> Result<T, Error> {
     let mut de = serde_json::Deserializer::from_slice(input);
     let Object(value) = serde_path_to_error::deserialize(&mut de).map_err(|err| {
@@ -189,6 +203,8 @@ fn decode<'a, T: Deserialize<'a>>(input: &'a [u8]) -> Result<T, Error> {
             "项目输入缺少必需字段"
         } else if message.starts_with("unknown field `") {
             "项目输入含不支持的字段"
+        } else if message.starts_with("duplicate field `") {
+            "项目输入字段重复"
         } else {
             "项目输入字段、类型或数值不符"
         };

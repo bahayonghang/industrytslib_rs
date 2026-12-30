@@ -27,10 +27,8 @@ where
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut values = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry()? {
-                if values.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("字段重复"));
-                }
+            while let Some(key) = map.next_key()? {
+                crate::project::vacant_field(&mut values, key)?.insert(map.next_value()?);
             }
             Ok(values)
         }

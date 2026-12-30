@@ -118,15 +118,25 @@ fn syntax_field(text: &str, error: &toml::de::Error) -> String {
     )
 }
 
-/// Serde 在父对象结束时才发现缺键。只提取诊断中的键名，不转发包含输入值的原文。
+/// 缺键和重复键的错误路径停在父对象。只提取键名，不转发包含输入值的原文。
 pub(crate) fn field_path(mut field: String, message: &str) -> String {
-    if (message.starts_with("missing field `") || message.starts_with("unknown field `"))
-        && let Some(key) = message.split('`').nth(1)
-    {
+    let duplicate = message.strip_prefix("duplicate field `");
+    let key = if let Some(rest) = duplicate {
+        // 动态列名中也可以有反引号。
+        rest.rsplit_once('`').map(|(key, _)| key)
+    } else if message.starts_with("missing field `") || message.starts_with("unknown field `") {
+        message.split('`').nth(1)
+    } else {
+        None
+    };
+    if let Some(key) = key {
         if field == "." || field == "?" {
             return key.to_owned();
         }
-        if message.starts_with("missing field") || field.rsplit('.').next() != Some(key) {
+        if duplicate.is_some()
+            || message.starts_with("missing field")
+            || field.rsplit('.').next() != Some(key)
+        {
             field.truncate(field.trim_end_matches(".?").len());
             field.push('.');
             field.push_str(key);

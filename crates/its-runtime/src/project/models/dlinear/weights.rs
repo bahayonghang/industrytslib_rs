@@ -29,16 +29,15 @@ impl<'de> Deserialize<'de> for Weights {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Weights, M::Error> {
                 let mut values = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    let parameter = if key.ends_with(".weight") {
+                    let entry = crate::project::vacant_field(&mut values, key)?;
+                    let parameter = if entry.key().ends_with(".weight") {
                         Parameter::Weight(map.next_value::<Checked<Vec<Vec<f32>>>>()?.0)
-                    } else if key.ends_with(".bias") {
+                    } else if entry.key().ends_with(".bias") {
                         Parameter::Bias(map.next_value::<Checked<Vec<f32>>>()?.0)
                     } else {
-                        return Err(M::Error::custom("未知投影参数"));
+                        return Err(M::Error::unknown_field(entry.key(), &[]));
                     };
-                    if values.insert(key, parameter).is_some() {
-                        return Err(M::Error::custom("投影参数重复"));
-                    }
+                    entry.insert(parameter);
                 }
                 Ok(Weights(values))
             }

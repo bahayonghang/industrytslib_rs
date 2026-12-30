@@ -95,7 +95,7 @@ input="windows.json"
             self.assertEqual((event['g'], event['h']), ([y - 2.], [y - 1.]))
             self.assertEqual(event['feasible'], y <= 2. and abs(y - 1.) <= .5)
 
-    def reject(self, code, limit=8 << 20, *, stage='configuration', run_id='回放', field=None):
+    def reject(self, code, limit=8 << 20, *, stage='configuration', run_id='回放', field=None, reason=None):
         token = its.CancelToken(memory_bytes=limit)
         with self.assertRaises(its.IndustryTSError) as error:
             its.run(str(self.file), token=token)
@@ -104,6 +104,8 @@ input="windows.json"
         self.assertEqual((error.exception.run_id, error.exception.stage), (run_id, stage))
         if field is not None:
             self.assertEqual(error.exception.field, field)
+        if reason is not None:
+            self.assertEqual(error.exception.reason, reason)
         for result in self.native(limit, 2):
             self.assertEqual(result, {k: v for k in ('code', 'field', 'origin', 'reason', 'stage', 'run_id')
                                       if (v := getattr(error.exception, k)) is not None})
@@ -137,6 +139,26 @@ input="windows.json"
         for task in ('vendor.test:solver:custom', 'direct:preprocess:unregistered'):
             self.file.write_bytes(self.project.replace(_RIDGE, task).encode())
             self.reject('unknown_algorithm')
+
+    def test_repeated_input_keys_identify_the_key_without_disclosing_either_value(self):
+        average = 'direct:preprocess:smooth_moving_average'
+        dlinear = 'time_series:forecasting:DLinear'
+        for model, stage, raw, field in [
+            (_RIDGE, 'train', '{"scale":1,"scale":2}', 'scale'),
+            (_RIDGE, 'train', '{"parameters":{"ml_params":{"alpha":1,"alpha":2}}}', 'parameters.ml_params.alpha'),
+            (average, 'transform', '{"parameters":{"window_size":2,"window_size":"private"}}', 'parameters.window_size'),
+            (average, 'transform', '{"values":{"a.b`c":[1],"a.b`c":[[]]}}', 'values.a.b`c'),
+            (average, 'transform', '{"missing":{"x":[],"x":[]}}', 'missing.x'),
+            (dlinear, 'train', '{"weights":{"a.bias":[0],"a.bias":"private"}}', 'weights.a.bias'),
+        ]:
+            with self.subTest(field=field):
+                project = self.project.replace(_RIDGE, model).replace('"train"', f'"{stage}"')
+                self.file.write_bytes(project.encode())
+                self.data.write_bytes(raw.encode())
+                self.reject('invalid_data', stage=stage, field=field, reason='项目输入字段重复')
+        self.file.write_bytes(self.project.replace(_RIDGE, dlinear).encode())
+        self.data.write_bytes(b'{"weights":{"not_a_projection":[]}}')
+        self.reject('invalid_data', stage='train', field='weights.not_a_projection')
 
     def test_solver_checks_integer_precision_and_exact_budget_before_workspaces(self):
         base = Path(__file__).resolve().parents[2] / 'evidence/references'
