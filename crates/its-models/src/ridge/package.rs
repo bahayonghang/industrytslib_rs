@@ -166,13 +166,13 @@ impl RidgeModel {
             .fitted(ctx, |n| transform_budget.split_off(n))
             .map_err(package_error)?;
         drop(transform_budget);
-        let plan = RidgePlan::build(
-            columns,
-            structure,
-            transform,
-            ctx,
-            Some((&mut manifest_budget, &mut plan_budget)),
-        )
+        // 列名来自清单，目标和索引来自结构，分别承接各自的解码许可。
+        let plan = RidgePlan::build(columns, structure, transform, ctx, |names, workspace| {
+            Ok((
+                manifest_budget.split_off(names)?,
+                plan_budget.split_off(workspace)?,
+            ))
+        })
         .map_err(package_error)?;
         drop(plan_budget);
         let regression = weights::load(

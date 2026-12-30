@@ -128,6 +128,112 @@ class RidgeTests(unittest.TestCase):
             its.Ridge.fit(x, y, token=tiny, **settings)
         self.assertEqual(tiny.used_bytes, 0)
 
+    def test_config_quota_and_dimensions_precede_value_extraction(self):
+        x = np.ones((1, 1, 1))
+        settings = dict(
+            columns=["x"],
+            target_columns=["x"],
+            pred_len=1,
+            mean=[0.0],
+            scale=[1.0],
+            fit_range=(0, 1),
+        )
+        # 长度已不匹配时不应触碰元素；长度正确时也须先取得快照许可。
+        long = [object()] * 100_000
+        for change, code in (
+            ({"columns": long}, "invalid_shape"),
+            ({"target_columns": long}, "invalid_shape"),
+            ({"mean": long}, "invalid_ridge"),
+            ({"scale": long}, "invalid_ridge"),
+            ({"mean": [object()]}, "resource_exhausted"),
+            ({"scale": [object()]}, "resource_exhausted"),
+        ):
+            token = its.CancelToken(memory_bytes=7)
+            with self.subTest(field=next(iter(change)), code=code):
+                with self.assertRaises(its.IndustryTSError) as exc:
+                    its.Ridge.fit(x, x, **(settings | change), token=token)
+                self.assertEqual(exc.exception.code, code)
+                self.assertEqual(token.used_bytes, 0)
+                self.assertFalse(token.copies)
+        for change, code in (
+            ({"mean": [object()]}, "invalid_config"),
+            ({"scale": {0: 1.0}}, "invalid_config"),
+            ({"columns": "wrong"}, "invalid_config"),
+            ({"target_columns": [None]}, "invalid_config"),
+            ({"scale": [float("inf")]}, "invalid_ridge"),
+            ({"mean": [float("nan")]}, "invalid_ridge"),
+            ({"scale": [0.0]}, "invalid_ridge"),
+        ):
+            token = its.CancelToken()
+            with self.subTest(change=change):
+                with self.assertRaises(its.IndustryTSError) as exc:
+                    its.Ridge.fit(x, x, **(settings | change), token=token)
+                self.assertEqual(exc.exception.code, code)
+                self.assertEqual(token.used_bytes, 0)
+
+    def test_config_quota_follows_owned_names_and_transform(self):
+        # 预算容纳各一份输入列名和目标列名，但不能再为它们重复收费。
+        name = "温" * 16384
+        columns = (name,)
+        x = np.ones((1, 1, 1))
+        token = its.CancelToken(memory_bytes=2 * len(name.encode()) + 8192)
+        model = its.Ridge.fit(
+            x,
+            x,
+            columns=columns,
+            target_columns=columns,
+            pred_len=1,
+            mean=(0.0,),
+            scale=np.ones(1),
+            fit_range=(0, 1),
+            token=token,
+        )
+        self.assertGreaterEqual(token.used_bytes, 2 * len(name.encode()) + 16)
+        self.assertEqual(token.copies["config_names"]["count"], 2)
+        self.assertEqual(token.copies["ridge_transform"]["bytes"], 16)
+        np.testing.assert_array_equal(model.predict(x, columns=columns), x, strict=True)
+        del model
+        self.assertEqual(token.used_bytes, 0)
+
+        budget = its.CancelToken(memory_bytes=64 << 10)
+        with self.assertRaises(its.ResourceError):
+            its.Ridge.load(
+                _REFERENCES / "ridge-v1",
+                columns=columns,
+                target_columns=columns,
+                seq_len=1,
+                pred_len=1,
+                token=budget,
+            )
+        self.assertEqual(budget.used_bytes, 0)
+
+    def test_config_cancelled_before_invalid_arguments(self):
+        stop = its.CancelToken()
+        stop.cancel()
+        spec = dict(columns=["x"], target_columns=["x"], pred_len=1)
+        x = np.ones((1, 1, 1))
+        with self.assertRaises(its.CancelledError):
+            its.Ridge.fit(
+                x, x, **spec, mean=[None], scale=[1.0], fit_range=(0, 1), token=stop
+            )
+        package = _REFERENCES / "ridge-v1"
+        with self.assertRaises(its.CancelledError):
+            its.Ridge.load(package, seq_len=-1, **spec, token=stop)
+        model = its.Ridge.load(package, columns=_COLUMNS, **_structure(_case()["inputs"]))
+        with self.assertRaises(its.CancelledError):
+            model.predict(x, columns=["wrong"], token=stop)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "unpublished"
+            with self.assertRaises(its.CancelledError):
+                model.save(path, package_id=None, token=stop)
+            tiny = its.CancelToken(memory_bytes=64 << 10)
+            with self.assertRaises(its.ResourceError):
+                model.save(path, package_id="\x01" * 65536, token=tiny)
+            self.assertEqual(tiny.used_bytes, 0)
+            self.assertFalse(path.exists())
+        self.assertEqual(stop.peak_bytes, 0)
+        self.assertFalse(stop.copies)
+
     def test_cold_sdk_export_wheel_load_and_converted_package(self):
         case = _case()
         inputs = case["inputs"]
@@ -140,6 +246,41 @@ class RidgeTests(unittest.TestCase):
                     model = its.Ridge.load(
                         directory, columns=_COLUMNS, **_structure(inputs)
                     )
+                    train = np.asarray(inputs["windows"], dtype=np.float64)
+                    targets = np.asarray(inputs["targets"], dtype=np.float64)
+                    outputs = case["outputs"]
+                    np.testing.assert_array_equal(
+                        model.design(train, columns=_COLUMNS, standardized=True),
+                        np.asarray(outputs["design"]),
+                        strict=True,
+                    )
+                    np.testing.assert_array_equal(
+                        model.labels(targets, target_columns=_COLUMNS, standardized=True),
+                        np.asarray(outputs["labels"]),
+                        strict=True,
+                    )
+                    standardized = model.predict(
+                        train, columns=_COLUMNS, standardized=True, original_units=False
+                    )
+                    expected = np.asarray(outputs["prediction"]).reshape(len(train), 2, 2)
+                    for actual, reference in (
+                        (standardized, expected),
+                        (model.coefficients, outputs["coefficients"]),
+                        (model.intercept, outputs["intercept"]),
+                    ):
+                        self.assertEqual(actual.dtype, np.float64)
+                        self.assertEqual(actual.shape, np.shape(reference))
+                        np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=1e-8)
+                    # 冻结样本第二列为 2*z；反变换的两列均值不同、缩放相同。
+                    means = [inputs["mean"], 2 * inputs["mean"]]
+                    original = model.predict(train, columns=_COLUMNS, standardized=True)
+                    self.assertEqual(original.dtype, np.float64)
+                    np.testing.assert_allclose(
+                        original, expected * inputs["scale"] + means, atol=1e-8, rtol=1e-9
+                    )
+                    with self.assertRaises(its.ModelError) as exc:
+                        model.predict(train, columns=_COLUMNS[::-1], standardized=True)
+                    self.assertEqual(exc.exception.field, "columns")
                     windows = np.asarray(inputs["holdout"], dtype=np.float64)
                     prediction = model.predict(
                         windows, columns=_COLUMNS, standardized=True
@@ -164,7 +305,10 @@ class RidgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "wheel"
             _run([sys.executable, "-I", "-B", "-c", _EXPORT, path], inputs)
-            prediction = json.loads(_run([_sdk(), "--predict", path], inference))
+            response = _run([_sdk(), "--predict", path], inference)
+            prediction = np.asarray(json.loads(response))
+        self.assertEqual(prediction.dtype, np.float64)
+        self.assertEqual(prediction.shape, (len(inputs["windows"]), 4))
         np.testing.assert_allclose(
             prediction, case["outputs"]["prediction"], atol=1e-10, rtol=1e-8
         )
@@ -245,7 +389,8 @@ class RidgeTests(unittest.TestCase):
         prediction = model.predict(
             windows, columns=_COLUMNS, standardized=True, original_units=False
         )
-        self.assertEqual(sum(v["bytes"] for v in token.copies.values()), windows.nbytes)
+        self.assertEqual(token.copies["numpy_strided"]["bytes"], windows.nbytes)
+        self.assertEqual(token.copies["config_names"]["count"], 2)
         retained = prediction[:, 1, :]
         nbytes = prediction.nbytes
         del model, windows, prediction

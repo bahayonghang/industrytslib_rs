@@ -197,7 +197,26 @@ impl RidgePlan {
         transform: FittedStandardize,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        Self::build(columns, structure, transform, ctx, None)
+        Self::build(columns, structure, transform, ctx, |names, workspace| {
+            let mut total = ctx.reserve(names.checked_add(workspace).ok_or_else(overflow)?)?;
+            Ok((total.split_off(names)?, total))
+        })
+    }
+
+    /// 接管输入列、目标列和标准化快照的许可，按实际容量补足索引与排序工作区。
+    pub fn from_snapshot(
+        (columns, column_permit): (Vec<String>, MemoryPermit),
+        (structure, target_permit): (Structure, MemoryPermit),
+        (transform, transform_permit): (Standardize, MemoryPermit),
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        let transform = transform.fitted(ctx, |n| ctx.resize(transform_permit, n))?;
+        Self::build(columns, structure, transform, ctx, |names, workspace| {
+            Ok((
+                ctx.resize(column_permit, names)?,
+                ctx.resize(target_permit, workspace)?,
+            ))
+        })
     }
 
     fn build(
@@ -205,7 +224,7 @@ impl RidgePlan {
         structure: Structure,
         transform: FittedStandardize,
         ctx: &RunContext,
-        decoded: Option<(&mut MemoryPermit, &mut MemoryPermit)>,
+        reserve: impl FnOnce(usize, usize) -> Result<(MemoryPermit, MemoryPermit), Error>,
     ) -> Result<Self, Error> {
         ctx.check()?;
         let allocated = |names: &Vec<String>| -> Result<usize, Error> {
@@ -228,18 +247,7 @@ impl RidgePlan {
             .ok_or_else(overflow)?;
         let scratch = columns.len().max(structure.target_columns.len()) * size_of::<&String>();
         let workspace = bytes.checked_add(scratch).ok_or_else(overflow)?;
-        // 加载时列名来自清单，目标和索引来自结构。两份分配直接承接各自的解码许可。
-        let (column_permit, mut permit) = match decoded {
-            Some((manifest, plan)) => (
-                manifest.split_off(column_bytes)?,
-                plan.split_off(workspace)?,
-            ),
-            None => {
-                let mut total =
-                    ctx.reserve(column_bytes.checked_add(workspace).ok_or_else(overflow)?)?;
-                (total.split_off(column_bytes)?, total)
-            }
-        };
+        let (column_permit, mut permit) = reserve(column_bytes, workspace)?;
         for (field, names, steps) in [
             ("columns", &columns, structure.seq_len),
             (

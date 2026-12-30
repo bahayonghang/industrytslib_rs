@@ -4,13 +4,13 @@ use std::num::Saturating as Count;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use its_core::Error;
+use its_core::{Error, MemoryPermit};
 use its_models::ridge::{ID, RidgeModel, RidgePlan, Solver, Space, Standardize, Structure};
-use numpy::{PyArrayDyn, PyUntypedArrayMethods};
+use numpy::{PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyString;
+use pyo3::types::{PyList, PySequence, PyString, PyTuple};
 
-use crate::buffer::{Snapshot, ridge_view, snapshot, view};
+use crate::buffer::{Snapshot, names, require_copy, ridge_view, snapshot, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f64>>;
@@ -29,36 +29,129 @@ fn batch<'a, 'py>(value: &'a Bound<'py, PyAny>, field: &str) -> PyResult<&'a Arr
     Ok(array)
 }
 
-fn config(settings: &Bound<'_, PyAny>, seq_len: usize) -> PyResult<(Vec<String>, Structure)> {
-    let (columns, target_columns, pred_len, alpha, fit_intercept, solver) = settings
-        .extract::<(Vec<String>, Vec<String>, usize, f64, bool, String)>()
-        .map_err(|_| {
-            error(Error::new(
+struct Settings<'py> {
+    columns: Bound<'py, PyAny>,
+    target_columns: Bound<'py, PyAny>,
+    pred_len: usize,
+    alpha: f64,
+    fit_intercept: bool,
+}
+
+struct Config {
+    columns: (Vec<String>, MemoryPermit),
+    structure: (Structure, MemoryPermit),
+}
+
+fn invalid_settings() -> PyErr {
+    error(Error::new(
+        "invalid_config",
+        "settings",
+        ID,
+        "列名、窗口或回归参数类型无效",
+    ))
+}
+
+impl<'py> Settings<'py> {
+    fn read(value: &Bound<'py, PyAny>) -> PyResult<Self> {
+        type Item<'a> = Bound<'a, PyAny>;
+        let (columns, target_columns, pred_len, alpha, fit_intercept, solver) = value
+            .extract::<(Item<'py>, Item<'py>, usize, f64, bool, Item<'py>)>()
+            .map_err(|_| invalid_settings())?;
+        for axis in [&columns, &target_columns] {
+            if !(axis.is_exact_instance_of::<PyList>() || axis.is_exact_instance_of::<PyTuple>()) {
+                return Err(invalid_settings());
+            }
+        }
+        if solver.extract::<&str>().map_err(|_| invalid_settings())? != "svd" {
+            return Err(error(Error::new(
                 "invalid_config",
-                "settings",
+                "solver",
                 ID,
-                "列名、窗口或回归参数类型无效",
-            ))
-        })?;
-    if solver != "svd" {
-        return Err(error(Error::new(
-            "invalid_config",
-            "solver",
-            ID,
-            "仅支持 svd",
-        )));
-    }
-    Ok((
-        columns,
-        Structure {
-            seq_len,
-            pred_len,
+                "仅支持 svd",
+            )));
+        }
+        Ok(Self {
+            columns,
             target_columns,
+            pred_len,
             alpha,
             fit_intercept,
+        })
+    }
+
+    fn snapshot(&self, seq_len: usize, token: &CancelToken) -> PyResult<Config> {
+        let columns = names(&self.columns, "columns", token)?;
+        let (target_columns, permit) = names(&self.target_columns, "target_columns", token)?;
+        let structure = Structure {
+            seq_len,
+            pred_len: self.pred_len,
+            target_columns,
+            alpha: self.alpha,
+            fit_intercept: self.fit_intercept,
             solver: Solver::Svd,
-        },
-    ))
+        };
+        Ok(Config {
+            columns,
+            structure: (structure, permit),
+        })
+    }
+}
+
+fn transform_snapshot(
+    value: &Bound<'_, PyAny>,
+    width: usize,
+    token: &CancelToken,
+) -> PyResult<(Standardize, MemoryPermit)> {
+    let invalid = || {
+        error(Error::new(
+            "invalid_config",
+            "transform",
+            ID,
+            "均值、缩放值或训练区间类型无效",
+        ))
+    };
+    let (mean, scale, fit_range) = value
+        .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, [usize; 2])>()
+        .map_err(|_| invalid())?;
+    for (field, values) in [("mean", &mean), ("scale", &scale)] {
+        if values.is_instance_of::<PyString>()
+            || (values.cast::<PySequence>().is_err() && values.cast::<PyUntypedArray>().is_err())
+        {
+            return Err(invalid());
+        }
+        if values.len().map_err(|_| invalid())? != width {
+            return Err(error(Error::new(
+                "invalid_ridge",
+                field,
+                ID,
+                "标准化参数数量与输入列数不同",
+            )));
+        }
+    }
+    let bytes = width
+        .checked_mul(2 * size_of::<f64>())
+        .ok_or_else(|| shape_error("transform", "标准化快照字节数溢出"))?;
+    let permit = token.ctx.reserve(bytes).map_err(error)?;
+    let start = Instant::now();
+    let copy = |values: &Bound<'_, PyAny>| -> PyResult<Vec<f64>> {
+        let mut result = Vec::with_capacity(width);
+        // 仅按已计费的维度读取，不采用外部迭代器声明的容量或额外元素。
+        for i in 0..width {
+            if i.is_multiple_of(4096) {
+                token.ctx.check().map_err(error)?;
+            }
+            let item = values.get_item(i).map_err(|_| invalid())?;
+            result.push(item.extract::<f64>().map_err(|_| invalid())?);
+        }
+        Ok(result)
+    };
+    let transform = Standardize {
+        mean: copy(&mean)?,
+        scale: copy(&scale)?,
+        fit_range,
+    };
+    token.record_copy("ridge_transform", bytes, start.elapsed());
+    Ok((transform, permit))
 }
 
 fn space(standardized: bool) -> Space {
@@ -102,6 +195,7 @@ impl PyRidge {
         copy: bool,
         token: &CancelToken,
     ) -> PyResult<Snapshot<f64>> {
+        token.ctx.check().map_err(error)?;
         let plan = self.model.plan();
         let spec = plan.structure();
         let (field, axis, expected) = if labels {
@@ -124,6 +218,9 @@ impl PyRidge {
             return Err(mismatch());
         }
         for (i, name) in expected.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                token.ctx.check().map_err(error)?;
+            }
             let item = columns.get_item(i).map_err(|_| mismatch())?;
             if item.extract::<&str>().map_err(|_| mismatch())? != name {
                 return Err(mismatch());
@@ -205,37 +302,26 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<Self> {
         let token = token.cloned().unwrap_or_default();
+        token.ctx.check().map_err(error)?;
+        require_copy(copy)?;
         let x = batch(windows, "windows")?;
         let y = batch(targets, "targets")?;
-        let (columns, structure) = config(settings, x.shape()[1])?;
-        if x.shape()[2] != columns.len() {
+        let settings = Settings::read(settings)?;
+        if x.shape()[2] != settings.columns.len()? {
             return Err(shape_error("windows", "输入通道与列名数量不同"));
         }
         if y.shape()[0] != x.shape()[0]
-            || y.shape()[1] < structure.pred_len
-            || y.shape()[2] != structure.target_columns.len()
+            || y.shape()[1] < settings.pred_len
+            || y.shape()[2] != settings.target_columns.len()?
         {
             return Err(shape_error("targets", "标签批次、预测步或目标列数不匹配"));
         }
-        let (mean, scale, fit_range) = transform
-            .extract::<(Vec<f64>, Vec<f64>, [usize; 2])>()
-            .map_err(|_| {
-                error(Error::new(
-                    "invalid_config",
-                    "transform",
-                    ID,
-                    "均值、缩放值或训练区间类型无效",
-                ))
-            })?;
-        let transform = Standardize {
-            mean,
-            scale,
-            fit_range,
-        };
+        let transform = transform_snapshot(transform, x.shape()[2], &token)?;
+        let config = settings.snapshot(x.shape()[1], &token)?;
         let mut design = snapshot(x, copy, &token)?;
         let mut target = snapshot(y, copy, &token)?;
         let model = compute(windows.py(), &token, |ctx| {
-            let plan = RidgePlan::new(columns, structure, transform.into_fitted(ctx)?, ctx)?;
+            let plan = RidgePlan::from_snapshot(config.columns, config.structure, transform, ctx)?;
             // 已标准化且无历史前缀时，fit 会校验矩阵的有限性，无需再扫描一次。
             if !standardized {
                 plan.design_in_place(&mut design.values, Space::Raw, ctx)?;
@@ -250,16 +336,22 @@ impl PyRidge {
 
     #[staticmethod]
     fn load(
-        path: PathBuf,
+        path: &Bound<'_, PyAny>,
         seq_len: &Bound<'_, PyAny>,
         settings: &Bound<'_, PyAny>,
         token: Option<&CancelToken>,
     ) -> PyResult<Self> {
+        let token = token.cloned().unwrap_or_default();
+        token.ctx.check().map_err(error)?;
         let seq_len = seq_len
             .extract::<usize>()
             .map_err(|_| shape_error("seq_len", "历史长度须为非负整数"))?;
-        let (columns, structure) = config(settings, seq_len)?;
-        let token = token.cloned().unwrap_or_default();
+        // 本次期望配置与包内解码的配置是不同分配，前者的许可保留到比对完成。
+        let Config {
+            columns: (columns, _columns),
+            structure: (structure, _targets),
+        } = Settings::read(settings)?.snapshot(seq_len, &token)?;
+        let path = path.extract::<PathBuf>()?;
         let model = compute(settings.py(), &token, |ctx| {
             RidgeModel::load(&path, columns, &structure, ctx)
         })?;
@@ -269,14 +361,17 @@ impl PyRidge {
     fn save(
         &self,
         py: Python<'_>,
-        path: PathBuf,
-        package_id: String,
+        path: &Bound<'_, PyAny>,
+        package_id: &Bound<'_, PyAny>,
         token: Option<&CancelToken>,
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
+        token.ctx.check().map_err(error)?;
+        let package_id = package_id.extract::<&str>()?;
+        let path = path.extract::<PathBuf>()?;
         crate::package::publish(py, token, &path, ID, |ctx, staged| {
-            let _writing = ctx.reserve(self.save_budget(&package_id))?;
-            self.model.save(staged, &package_id)
+            let _writing = ctx.reserve(self.save_budget(package_id))?;
+            self.model.save(staged, package_id)
         })
     }
 
