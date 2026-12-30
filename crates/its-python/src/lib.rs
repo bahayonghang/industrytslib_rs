@@ -1,6 +1,16 @@
 //! 只有显式启用 CPU 绑定时才链接解释器。原生工作区不需要 Python。
 #![cfg(feature = "cpu")]
 
+mod buffer;
+mod context;
+mod dataset;
+mod dlinear;
+mod errors;
+mod preprocess;
+mod ridge;
+
+use context::{CancelToken, compute};
+use errors::error;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -16,5 +26,10 @@ fn capabilities(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 #[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capabilities, m)?)?;
-    Ok(())
+    m.add_class::<CancelToken>()?;
+    errors::register(m)?;
+    dataset::register(m)?;
+    preprocess::register(m)?;
+    ridge::register(m)?;
+    dlinear::register(m)
 }
