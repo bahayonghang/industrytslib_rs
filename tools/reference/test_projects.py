@@ -96,7 +96,7 @@ class ProjectTests(unittest.TestCase):
                     summarize(actual, source, 5120, 'evaluations')
                 trial[field] = old
 
-    def test_changing_history_cannot_be_hidden_by_consistent_objectives_and_constraints(self):
+    def _ridge_search(self):
         from project_case import check_result
 
         row = next(r for r in load(ROOT_EVIDENCE / 'issues/16.json')['records']
@@ -105,13 +105,77 @@ class ProjectTests(unittest.TestCase):
         actual = load(ROOT_EVIDENCE / row['result'])['items'][row['id']][row['branch']]
         response = {k: actual[k] for k in ('manifest', 'outputs', 'search')}
         check_result(row, case['inputs'], response)
+        return row, case['inputs'], response
+
+    def test_changing_history_cannot_be_hidden_by_consistent_objectives_and_constraints(self):
+        from project_case import check_result
+
+        row, inputs, response = self._ridge_search()
         event = response['search']['events'][0]
         event['y'] = event['f'][0] = event['h'][0] = event['y'] + 1.
         event['g'][0] = event['y'] - .75
         event['cv'] = max(0., event['g'][0]) + max(0., abs(event['y']) - 1.)
         event['feasible'] = event['cv'] == 0.
         with self.assertRaisesRegex(ValueError, '响应'):
-            check_result(row, case['inputs'], response)
+            check_result(row, inputs, response)
+
+    def test_dominated_feasible_event_cannot_enter_archive_even_with_matching_counts(self):
+        from project_case import check_result
+
+        row, inputs, response = self._ridge_search()
+        search = response['search']
+        initial = [e for e in search['events'] if e['id']['stage'] == 'initial' and e['feasible']]
+        dominated = next(e['id'] for e in initial if any(
+            other['f'][0] < e['f'][0] and other['f'][1] < e['f'][1] for other in initial))
+        archive = search['archive']
+        self.assertNotIn(dominated, archive)
+        # 等量替换绕开数量检查；额外插入时再同步伪造每批截断前后的数量。
+        original = archive[0]
+        archive[0] = dominated
+        with self.assertRaisesRegex(ValueError, '档案'):
+            check_result(row, inputs, response)
+        archive[0] = original
+        archive.append(dominated)
+        for snapshot in search['snapshots']:
+            snapshot['archive_before'] += 1
+            snapshot['archive_after'] += 1
+        with self.assertRaisesRegex(ValueError, '档案'):
+            check_result(row, inputs, response)
+
+    def test_search_rejects_wrong_survivors_fronts_and_diagnostics(self):
+        from project_case import check_result
+
+        row, inputs, response = self._ridge_search()
+        search = response['search']
+        snapshot = search['snapshots'][1]
+        survivors = snapshot['survivors']
+        excluded = next(e['id'] for e in search['events'] if e['id']['batch'] == 1
+                        and e['feasible'] and e['id'] not in survivors)
+        archive, front = search['archive'], search['final_front']
+        diagnostics = search['infeasible']
+        for target, field, replacement, reason in (
+            (snapshot, 'survivors', survivors[:-1] + [excluded], '幸存者'),
+            (snapshot, 'archive_before', snapshot['archive_before'] + 1, '档案'),
+            (snapshot, 'archive_after', snapshot['archive_after'] - 1, '档案'),
+            (search, 'archive', front, '档案'),
+            (search, 'archive', archive + archive[:1], '档案'),
+            (search, 'final_front', front[:-1], '前沿'),
+            (search, 'final_front', front + front[:1], '前沿'),
+            (search, 'infeasible', diagnostics[::-1], '不可行'),
+            (search, 'infeasible', diagnostics[:-1] + front[:1], '不可行'),
+            (search, 'unique', search['unique'] - 1, '唯一'),
+            (search, 'stagnant_generations', search['stagnant_generations'] + 1, '停滞'),
+            (search['events'][1], 'id', search['events'][0]['id'], '身份'),
+            (search['events'][-1], 'parents', [excluded, excluded], '亲本'),
+        ):
+            with self.subTest(field=field, reason=reason):
+                original = target[field]
+                target[field] = replacement
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        check_result(row, inputs, response)
+                finally:
+                    target[field] = original
 
     def test_rehashing_an_altered_project_manifest_does_not_authorize_it(self):
         from projects import summarize, validate_run

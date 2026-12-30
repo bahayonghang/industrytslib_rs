@@ -44,6 +44,105 @@ def project(row, inputs):
     return ('\n'.join(lines) + '\n').encode()
 
 
+# 组合项目沿用 its-opt 的 Config::new：可行档案不限容量，不可行诊断只保留违规量最小的若干行。
+_INFEASIBLE_CAPACITY = 10
+
+
+def _front(rows):
+    # 响应和动作变化平方都最小化。直接逐对判断，等目标不构成严格支配。
+    feasible = [row for row in rows if row['feasible']]
+
+    def dominates(a, b):
+        return a[0] <= b[0] and a[1] <= b[1] and a != b
+
+    return [row for row in feasible if not any(dominates(other['f'], row['f']) for other in feasible)]
+
+
+def _crowded_first(layer):
+    # 只截断容量边界上的一层。两目标的平均距离与总距离同序；并列时联合池后行优先。
+    distances = {row['x']: 0. for row in layer}
+    for axis in range(2):
+        ordered = sorted(layer, key=lambda row: row['f'][axis])
+        span = ordered[-1]['f'][axis] - ordered[0]['f'][axis]
+        if not span:
+            continue
+        distances[ordered[0]['x']] = distances[ordered[-1]['x']] = math.inf
+        for i in range(1, len(ordered) - 1):
+            gap = ordered[i + 1]['f'][axis] - ordered[i - 1]['f'][axis]
+            distances[ordered[i]['x']] += gap / span
+    return sorted(reversed(layer), key=lambda row: distances[row['x']], reverse=True)
+
+
+def _survivors(pool, size):
+    # 默认算子对本批和上一代种群精确去重；更早淘汰的输入可以再次发出。
+    remaining = {row['x']: row for row in pool}
+    if len(remaining) != len(pool):
+        raise ValueError('联合种群含重复候选')
+    selected = []
+    while len(selected) < size:
+        layer = _front(remaining.values())
+        slots = size - len(selected)
+        if not layer:
+            selected.extend(sorted(remaining.values(), key=lambda row: row['cv'])[:slots])
+            break
+        if len(layer) > slots:
+            selected.extend(_crowded_first(layer)[:slots])
+            break
+        selected.extend(layer)
+        for row in layer:
+            del remaining[row['x']]
+    return selected
+
+
+def _ids(rows):
+    # 对完整有序身份逐项比对，不能用集合掩盖重复事件，也不能把布尔值当行号。
+    return encode([row['id'] for row in rows])
+
+
+def _check_generations(report, size):
+    events = report['events']
+    first = {}
+    population = []
+    archive = []
+    stagnant = 0
+    for batch, snapshot in enumerate(report['snapshots']):
+        added = events[batch * size:(batch + 1) * size]
+        parents = {encode(row['id']) for row in population}
+        for row in added:
+            pair = row['parents']
+            if (not batch and pair is not None) or (batch and (
+                    not isinstance(pair, list) or len(pair) != 2 or any(encode(p) not in parents for p in pair))):
+                raise ValueError('候选亲本与上一代幸存者不符')
+            # 同一冻结窗口内 F 是 X 的确定函数。内容标识区分正负零，同输入同目标只留最早事件。
+            first.setdefault(float(row['x']).hex(), row)
+        population = _survivors(population + added, size)
+        if encode(snapshot.get('survivors')) != _ids(population):
+            raise ValueError('快照幸存者与联合种群分层、拥挤截断不符')
+        front = _front(first.values())
+        if any(type(snapshot.get(k)) is not int or snapshot[k] != len(front)
+               for k in ('archive_before', 'archive_after')):
+            raise ValueError('快照档案数量与历代非支配事件不符')
+        stagnant = stagnant + 1 if archive == front else 0
+        archive = front
+
+    if type(report.get('unique')) is not int or report['unique'] != len(first):
+        raise ValueError('候选唯一输入数不符')
+    if type(report.get('stagnant_generations')) is not int or report['stagnant_generations'] != stagnant:
+        raise ValueError('档案停滞代数不符')
+    if encode(report.get('population')) != _ids(population):
+        raise ValueError('末代种群与快照不符')
+    if encode(report.get('archive')) != _ids(archive):
+        raise ValueError('跨代可行档案与非支配事件不符')
+    if encode(report.get('final_front')) != _ids(_front(population)):
+        raise ValueError('末代前沿与种群非支配事件不符')
+    # 诊断不按内容去重；稳定排序使同违规量的事件保持发出顺序。
+    invalid = sorted((row for row in events if not row['feasible']), key=lambda row: row['cv'])
+    if encode(report.get('infeasible')) != _ids(invalid[:_INFEASIBLE_CAPACITY]):
+        raise ValueError('不可行诊断与逐行违规量不符')
+    if report.get('no_solution') is not (not archive):
+        raise ValueError('无解标记与逐行可行性不符')
+
+
 def _check_search(config, report):
     budget, size = config['budget'], config['population']
     batches = budget // size
@@ -55,7 +154,6 @@ def _check_search(config, report):
             or any(type(report.get(k)) is not int or report[k] != v for k, v in counts.items())
             or len(report.get('events', [])) != budget or len(report.get('snapshots', [])) != batches):
         raise ValueError('候选事件、提交预算或实际预测行数不符')
-    by_id = {}
     for i, event in enumerate(report['events']):
         batch, row = divmod(i, size)
         expected = dict(batch=batch, row=row, stage='offspring' if batch else 'initial')
@@ -64,28 +162,14 @@ def _check_search(config, report):
         delta = x - current
         g, h = y - config['limit'], y - config['aim']
         cv = max(0., g) + max(0., abs(h) - config['tolerance'])
-        if (digest(event['id']) != digest(expected) or not config['lower'] <= x <= config['upper']
+        if (encode(event['id']) != encode(expected) or not config['lower'] <= x <= config['upper']
                 or not math.isfinite(y) or y != .5 * history + x
                 or event['f'] != [y, delta * delta] or event['g'] != [g]
                 or event['h'] != [h] or event['cv'] != cv or event['feasible'] is not (cv == 0)):
             raise ValueError('候选身份、响应、目标或可行性不符')
-        by_id[encode(expected)] = event
     if len({e['y'] for e in report['events'][:size]}) < 2:
         raise ValueError('只改变候选特征未能改变回归预测')
-    for batch, snapshot in enumerate(report['snapshots']):
-        survivors = snapshot['survivors']
-        if (len(survivors) != size or len(set(map(encode, survivors))) != size
-                or any(encode(i) not in by_id or i['batch'] > batch for i in survivors)):
-            raise ValueError('种群缺行、重复或引用了未来候选')
-    if report['population'] != report['snapshots'][-1]['survivors']:
-        raise ValueError('末代种群与快照不符')
-    for key in ('archive', 'final_front'):
-        for identity in report[key]:
-            event = by_id.get(encode(identity))
-            if (not event or not event['feasible'] or key == 'final_front' and identity not in report['population']):
-                raise ValueError('可行档案或末代前沿含无效事件')
-    if report['no_solution'] is not (not any(e['feasible'] for e in by_id.values())):
-        raise ValueError('无解标记与逐行可行性不符')
+    _check_generations(report, size)
 
 
 def check_result(row, inputs, response):
