@@ -56,6 +56,12 @@ impl CleanStep {
     }
 }
 
+pub(super) struct BatchBudget {
+    pub result: usize,
+    pub scratch: usize,
+    pub detectors: usize,
+}
+
 impl CleanPlan {
     pub(super) fn reserve_stream(&self, ctx: &RunContext) -> Result<MemoryPermit, Error> {
         let mut bytes = storage::<Stage>(self.steps.len());
@@ -66,14 +72,19 @@ impl CleanPlan {
         ctx.reserve(checked(bytes)?)
     }
 
-    pub(super) fn reserve_batch(
+    /// 按输入恰好容纳整列的情况返回（含原列的结果空间，步骤暂存空间）。
+    /// 依次处理多列时结果累加，暂存只取最大值；共享时间轴另计。
+    pub fn batch_bytes(&self, ctx: &RunContext, rows: usize) -> Result<(usize, usize), Error> {
+        let budget = self.batch_budget(ctx, rows, rows)?;
+        Ok((budget.result, budget.scratch))
+    }
+
+    pub(super) fn batch_budget(
         &self,
         ctx: &RunContext,
         rows: usize,
         capacity: usize,
-        times: Option<&[i64]>,
-        input: Option<MemoryPermit>,
-    ) -> Result<(MemoryPermit, usize), Error> {
+    ) -> Result<BatchBudget, Error> {
         let mut scratch = 0;
         let mut detectors = 0;
         for step in &self.steps {
@@ -83,12 +94,30 @@ impl CleanPlan {
                 detectors += 1;
             }
         }
-        let bytes = result_bytes(rows, capacity, detectors).saturating_add(scratch);
+        let result = result_bytes(rows, capacity, detectors);
+        checked(result.saturating_add(scratch))?;
+        Ok(BatchBudget {
+            result,
+            scratch,
+            detectors,
+        })
+    }
+
+    pub(super) fn reserve_batch(
+        &self,
+        ctx: &RunContext,
+        rows: usize,
+        capacity: usize,
+        times: Option<&[i64]>,
+        input: Option<MemoryPermit>,
+    ) -> Result<(MemoryPermit, usize), Error> {
+        let budget = self.batch_budget(ctx, rows, capacity)?;
+        let bytes = budget.result + budget.scratch;
         let permit = match input {
-            Some(permit) => ctx.resize(permit, checked(bytes)?)?,
+            Some(permit) => ctx.resize(permit, bytes)?,
             None => ctx.reserve(checked(bytes.saturating_add(times.map_or(0, size_of_val)))?)?,
         };
-        Ok((permit, detectors))
+        Ok((permit, budget.detectors))
     }
 }
 

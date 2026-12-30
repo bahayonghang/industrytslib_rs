@@ -287,27 +287,56 @@ impl CleanPlan {
         values: Vec<Option<f64>>,
         permit: MemoryPermit,
     ) -> Result<Cleaned, Error> {
-        if times.is_some_and(|(axis, held)| held.bytes_in(ctx) < size_of_val(axis)) {
-            return Err(invalid("times", "时间轴未在当前上下文中取得足额许可"));
-        }
-        self.run_batch(ctx, times.map(|(axis, _)| axis), values, Some(permit))
+        self.run_batch(ctx, reserved_axis(ctx, times)?, values, Some(permit))
+    }
+
+    /// 多列共用已计费的时间轴，只在读取首列观测前核对一次坐标。
+    /// 每列仅从整批许可转出实际结果，步骤暂存继续留给下一列。
+    pub fn prepare_columns<'a>(
+        &'a self,
+        ctx: &'a RunContext,
+        times: Option<(&'a [i64], &'a MemoryPermit)>,
+    ) -> Result<impl Fn(Vec<Option<f64>>, &mut MemoryPermit) -> Result<Cleaned, Error> + 'a, Error>
+    {
+        ctx.check()?;
+        let times = reserved_axis(ctx, times)?;
+        let coordinates = self.interpolation_axis(times)?;
+        Ok(move |values: Vec<Option<f64>>, permit: &mut MemoryPermit| {
+            let rows = values.len();
+            check_rows(rows, times)?;
+            let budget = self.batch_budget(ctx, rows, values.capacity())?;
+            if permit.bytes_in(ctx) < budget.result + budget.scratch {
+                return Err(invalid("memory_bytes", "整批许可不足以处理当前列"));
+            }
+            self.clean_column(ctx, coordinates, values, permit, budget.detectors)
+        })
     }
 
     fn run_batch(
         &self,
         ctx: &RunContext,
         times: Option<&[i64]>,
-        mut values: Vec<Option<f64>>,
+        values: Vec<Option<f64>>,
         input: Option<MemoryPermit>,
     ) -> Result<Cleaned, Error> {
         ctx.check()?;
         let rows = values.len();
-        if rows == 0 || times.is_some_and(|t| t.len() != rows) {
-            return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
-        }
+        check_rows(rows, times)?;
         let coordinates = self.interpolation_axis(times)?;
         let (mut permit, detectors) =
             self.reserve_batch(ctx, rows, values.capacity(), times, input)?;
+        self.clean_column(ctx, coordinates, values, &mut permit, detectors)
+    }
+
+    fn clean_column(
+        &self,
+        ctx: &RunContext,
+        coordinates: Option<&[i64]>,
+        mut values: Vec<Option<f64>>,
+        permit: &mut MemoryPermit,
+        detectors: usize,
+    ) -> Result<Cleaned, Error> {
+        let rows = values.len();
         let mut detections = Vec::with_capacity(detectors);
         let mut original_missing = Vec::with_capacity(rows);
         let mut filled = vec![false; rows];
@@ -421,6 +450,23 @@ impl CleanPlan {
             _permit: permit.split_off(held)?,
         })
     }
+}
+
+fn reserved_axis<'a>(
+    ctx: &RunContext,
+    times: Option<(&'a [i64], &MemoryPermit)>,
+) -> Result<Option<&'a [i64]>, Error> {
+    if times.is_some_and(|(axis, held)| held.bytes_in(ctx) < size_of_val(axis)) {
+        return Err(invalid("times", "时间轴未在当前上下文中取得足额许可"));
+    }
+    Ok(times.map(|(axis, _)| axis))
+}
+
+fn check_rows(rows: usize, times: Option<&[i64]>) -> Result<(), Error> {
+    if rows == 0 || times.is_some_and(|t| t.len() != rows) {
+        return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
+    }
+    Ok(())
 }
 
 /// 跨批次保留已验证计划的历史，不共享别的流的状态。
