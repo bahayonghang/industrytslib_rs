@@ -178,6 +178,7 @@ pub struct RidgePlan {
     structure: Structure,
     transform: FittedStandardize,
     targets: Vec<usize>,
+    _columns: MemoryPermit,
     _permit: MemoryPermit,
 }
 
@@ -192,7 +193,7 @@ impl RidgePlan {
         transform: FittedStandardize,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        Self::build(columns, structure, transform, ctx, |n| ctx.reserve(n))
+        Self::build(columns, structure, transform, ctx, None)
     }
 
     fn build(
@@ -200,27 +201,41 @@ impl RidgePlan {
         structure: Structure,
         transform: FittedStandardize,
         ctx: &RunContext,
-        reserve: impl FnOnce(usize) -> Result<MemoryPermit, Error>,
+        decoded: Option<(&mut MemoryPermit, &mut MemoryPermit)>,
     ) -> Result<Self, Error> {
         ctx.check()?;
-        let mut bytes = structure
-            .target_columns
-            .len()
-            .checked_mul(size_of::<usize>())
-            .ok_or_else(overflow)?;
-        for names in [&columns, &structure.target_columns] {
-            bytes = bytes
-                .checked_add(names.capacity() * size_of::<String>())
-                .ok_or_else(overflow)?;
+        let allocated = |names: &Vec<String>| -> Result<usize, Error> {
+            let mut bytes = names.capacity() * size_of::<String>();
             for (i, name) in names.iter().enumerate() {
                 if i.is_multiple_of(4096) {
                     ctx.check()?;
                 }
                 bytes = bytes.checked_add(name.capacity()).ok_or_else(overflow)?;
             }
-        }
+            Ok(bytes)
+        };
+        let column_bytes = allocated(&columns)?;
+        let target_bytes = allocated(&structure.target_columns)?;
+        let bytes = structure
+            .target_columns
+            .len()
+            .checked_mul(size_of::<usize>())
+            .and_then(|n| n.checked_add(target_bytes))
+            .ok_or_else(overflow)?;
         let scratch = columns.len().max(structure.target_columns.len()) * size_of::<&String>();
-        let mut permit = reserve(bytes.checked_add(scratch).ok_or_else(overflow)?)?;
+        let workspace = bytes.checked_add(scratch).ok_or_else(overflow)?;
+        // 加载时列名来自清单，目标和索引来自结构。两份分配直接承接各自的解码许可。
+        let (column_permit, mut permit) = match decoded {
+            Some((manifest, plan)) => (
+                manifest.split_off(column_bytes)?,
+                plan.split_off(workspace)?,
+            ),
+            None => {
+                let mut total =
+                    ctx.reserve(column_bytes.checked_add(workspace).ok_or_else(overflow)?)?;
+                (total.split_off(column_bytes)?, total)
+            }
+        };
         for (field, names, steps) in [
             ("columns", &columns, structure.seq_len),
             (
@@ -267,6 +282,7 @@ impl RidgePlan {
             structure,
             transform,
             targets,
+            _columns: column_permit,
             _permit: permit.split_off(bytes)?,
         })
     }

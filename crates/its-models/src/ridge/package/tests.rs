@@ -56,6 +56,28 @@ fn pin_checks_exact_manifest_bytes_and_not_just_directory_name() {
     let model = load(&bytes).unwrap();
     assert_eq!(&*model.predict_flat(&columns, &[1.], &ctx).unwrap(), &[3.]);
     drop(model);
+
+    // 清单已经预留列名及其数组，加载两份元数据时只需额外的排序引用。
+    let metadata = ["manifest.json", "structure.json", "transform.json"]
+        .map(|file| fs::metadata(dir.join(file)).unwrap().len() as usize)
+        .into_iter()
+        .sum::<usize>();
+    let limited = RunContext::new(
+        8192 + 2 * size_of::<String>() * metadata + size_of::<&String>(),
+        None,
+    );
+    let pin = PackagePin {
+        version: &version,
+        manifest: Sha256::digest(&bytes).into(),
+    };
+    let pinned = RidgeModel::load_pinned(&dir, &columns, &config(), pin, &limited).unwrap();
+    assert_eq!(
+        &*pinned.predict_flat(&columns, &[1.], &limited).unwrap(),
+        &[3.]
+    );
+    assert!(limited.used_bytes() >= size_of::<String>() + columns[0].len());
+    drop(pinned);
+    assert_eq!(limited.used_bytes(), 0);
     let mut changed = bytes.clone();
     changed.push(b'\n');
     fs::write(&path, changed).unwrap();

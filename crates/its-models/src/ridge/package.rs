@@ -117,7 +117,7 @@ impl RidgeModel {
         ctx: &RunContext,
     ) -> Result<Self, Error> {
         ctx.check()?;
-        let (manifest, _manifest_permit) = checked_manifest(
+        let (manifest, manifest_permit) = checked_manifest(
             directory,
             &Expected {
                 id: ID,
@@ -137,15 +137,10 @@ impl RidgeModel {
         let structure_path = &manifest.structure.0.path;
         let transform_path = &manifest.transforms[0].0.file.0.path;
         let weights_path = &manifest.partitions[0].0.file.0.path;
-        let columns_bytes = columns
-            .iter()
-            .try_fold(columns.capacity() * size_of::<String>(), |n, column| {
-                n.checked_add(column.capacity())
-            })
-            .and_then(|n| n.checked_add(columns.len() * size_of::<&String>()))
-            .ok_or_else(super::overflow)?;
+        let mut manifest_budget = manifest_permit.expect("指定上下文的清单必有解码许可");
+        let sort_bytes = columns.len() * size_of::<&String>();
         let (structure, mut plan_budget) =
-            read::<Structure>(directory, &manifest.structure.0, columns_bytes, ctx)?;
+            read::<Structure>(directory, &manifest.structure.0, sort_bytes, ctx)?;
         if &structure != expected {
             return Err(Error::new(
                 "invalid_package",
@@ -171,9 +166,13 @@ impl RidgeModel {
             .fitted(ctx, |n| transform_budget.split_off(n))
             .map_err(package_error)?;
         drop(transform_budget);
-        let plan = RidgePlan::build(columns, structure, transform, ctx, |n| {
-            plan_budget.split_off(n)
-        })
+        let plan = RidgePlan::build(
+            columns,
+            structure,
+            transform,
+            ctx,
+            Some((&mut manifest_budget, &mut plan_budget)),
+        )
         .map_err(package_error)?;
         drop(plan_budget);
         let regression = weights::load(
