@@ -9,6 +9,7 @@ use its_models::ridge::Values;
 use ndarray::{ArrayViewD, IxDyn};
 use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
 
 use crate::{CancelToken, error};
 
@@ -18,16 +19,65 @@ pub(crate) struct Snapshot<T> {
     pub(crate) permit: MemoryPermit,
 }
 
+pub(crate) fn valid_names<T>(items: &[T], name: impl Fn(&T) -> &str) -> bool {
+    !items.is_empty()
+        && items.iter().enumerate().all(|(i, item)| {
+            let text = name(item);
+            !text.is_empty() && !items[..i].iter().any(|other| name(other) == text)
+        })
+}
+
+/// 只从具体序列读取，防止自定义迭代器在计量和快照之间改变长度或内容。
+pub(crate) fn names_bytes(
+    value: &Bound<'_, PyAny>,
+    field: &'static str,
+    item_bytes: usize,
+) -> PyResult<usize> {
+    let invalid = || {
+        error(Error::new(
+            "invalid_config",
+            field,
+            "config",
+            "需要非空的列名列表或元组",
+        ))
+    };
+    if !(value.is_exact_instance_of::<PyList>() || value.is_exact_instance_of::<PyTuple>()) {
+        return Err(invalid());
+    }
+    let count = value.len()?;
+    if count == 0 {
+        return Err(invalid());
+    }
+    let mut bytes = count.saturating_mul(item_bytes);
+    for item in value.try_iter()? {
+        let text = item?;
+        bytes = bytes.saturating_add(text.extract::<&str>().map_err(|_| invalid())?.len());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn names(
+    value: &Bound<'_, PyAny>,
+    field: &'static str,
+    token: &CancelToken,
+) -> PyResult<(Vec<String>, MemoryPermit)> {
+    token.ctx.check().map_err(error)?;
+    let bytes = names_bytes(value, field, size_of::<String>())?;
+    let permit = token.ctx.reserve(bytes).map_err(error)?;
+    let start = Instant::now();
+    let mut result = Vec::with_capacity(value.len()?);
+    for item in value.try_iter()? {
+        result.push(item?.extract::<String>()?);
+    }
+    token.record_copy("config_names", bytes, start.elapsed());
+    Ok((result, permit))
+}
+
 fn invalid(reason: &str) -> PyErr {
     error(Error::new("invalid_shape", "array", "numpy", reason))
 }
 
-pub(crate) fn snapshot<T: Element + Copy + 'static>(
-    array: &Bound<'_, PyArrayDyn<T>>,
-    copy: bool,
-    token: &CancelToken,
-) -> PyResult<Snapshot<T>> {
-    token.ctx.check().map_err(error)?;
+pub(crate) fn require_copy(copy: bool) -> PyResult<()> {
     if !copy {
         return Err(error(Error::new(
             "copy_required",
@@ -36,6 +86,16 @@ pub(crate) fn snapshot<T: Element + Copy + 'static>(
             "不能排除底层数组存在可写别名",
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn snapshot<T: Element + Copy + 'static>(
+    array: &Bound<'_, PyArrayDyn<T>>,
+    copy: bool,
+    token: &CancelToken,
+) -> PyResult<Snapshot<T>> {
+    token.ctx.check().map_err(error)?;
+    require_copy(copy)?;
     let reason = if !array.is_c_contiguous() {
         "numpy_strided"
     } else if array.getattr("flags")?.getattr("writeable")?.is_truthy()? {
