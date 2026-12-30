@@ -151,6 +151,29 @@ input="windows.json"
                 self.data.write_bytes(json.dumps(data).encode())
                 self.reject('budget', stage='solve', field='budget')
 
+    def test_solver_errors_locate_the_actual_missing_or_invalid_field(self):
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        solver = 'optimization:solver:NSGA2'
+        project = self.project.replace(_RIDGE, solver)
+        self.file.write_bytes(project.replace('"train"', '"fixed_population"').encode())
+        fixed = json.loads((base / 'synthetic.json').read_bytes())['items'][solver]['fixed_population']['inputs']
+        for target, key, path in [(fixed, 'tol_h', 'tol_h'), (fixed['config'], 'seed', 'config.seed')]:
+            value = target.pop(key)
+            self.data.write_bytes(json.dumps(fixed).encode())
+            self.reject('invalid_data', stage='solve', field=path)
+            target[key] = value
+
+        self.file.write_bytes(project.replace('"train"', '"zdt1"').encode())
+        data = json.loads((base / 'zdt1.json').read_bytes())['items'][solver]['synthetic_zdt1_2d']['inputs']
+        for key in ('id', 'task', 'scope', 'device', 'precision', 'normalization', 'metric', 'direction', 'statistic'):
+            self.data.write_bytes(json.dumps(dict(data, **{key: 'wrong'})).encode())
+            self.reject('invalid_config', stage='solve', field=key)
+        self.data.write_bytes(json.dumps(dict(data, max_absolute_degradation=-1)).encode())
+        self.reject('invalid_config', stage='solve', field='max_absolute_degradation')
+        for i, point in enumerate(([0, 11], [1, -1])):
+            self.data.write_bytes(json.dumps(dict(data, reference_point=point)).encode())
+            self.reject('invalid_config', stage='solve', field=f'reference_point[{i}]')
+
     def test_action_configuration_refuses_rounded_integers_before_training(self):
         for old, new, field in [('tolerance = 0.5', 'tolerance = 9007199254740993', 'search.tolerance'),
                                 ('[[2.0, 1.0]]', '[[9007199254740993, 1]]', 'search.window[0][0]'),

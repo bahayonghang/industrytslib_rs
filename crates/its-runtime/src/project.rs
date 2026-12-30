@@ -179,11 +179,16 @@ impl Snapshot {
 fn decode<'a, T: Deserialize<'a>>(input: &'a [u8]) -> Result<T, Error> {
     let mut de = serde_json::Deserializer::from_slice(input);
     let Object(value) = serde_path_to_error::deserialize(&mut de).map_err(|err| {
-        invalid(
-            "invalid_data",
-            &err.path().to_string(),
-            "项目输入字段、类型或数值不符",
-        )
+        let message = err.inner().to_string();
+        let field = crate::config::field_path(err.path().to_string(), &message);
+        let reason = if message.starts_with("missing field `") {
+            "项目输入缺少必需字段"
+        } else if message.starts_with("unknown field `") {
+            "项目输入含不支持的字段"
+        } else {
+            "项目输入字段、类型或数值不符"
+        };
+        invalid("invalid_data", &field, reason)
     })?;
     de.end()
         .map_err(|_| invalid("invalid_data", "input", "项目输入末尾存在多余内容"))?;

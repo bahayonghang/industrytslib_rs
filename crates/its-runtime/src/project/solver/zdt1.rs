@@ -31,14 +31,24 @@ pub(super) struct Experiment {
 
 impl Experiment {
     fn problem(&self) -> Result<Zdt1, Error> {
-        if self.id != "optimization:solver:NSGA2"
-            || self.task != "solver"
-            || self.scope != "synthetic_zdt1_2d"
-        {
-            return Err(invalid("scope", "须为 NSGA2 二维 ZDT1 求解协议"));
-        }
-        if self.device != "cpu" || self.precision != "float64" {
-            return Err(invalid("device", "ZDT1 仅支持 CPU 双精度"));
+        for (field, actual, expected) in [
+            ("id", &self.id, crate::project::NSGA),
+            ("task", &self.task, "solver"),
+            ("scope", &self.scope, "synthetic_zdt1_2d"),
+            ("device", &self.device, "cpu"),
+            ("precision", &self.precision, "float64"),
+            ("normalization", &self.normalization, "none"),
+            ("metric", &self.metric, "hypervolume"),
+            ("direction", &self.direction, "maximize"),
+            (
+                "statistic",
+                &self.statistic,
+                "median(candidate - reference)",
+            ),
+        ] {
+            if actual != expected {
+                return Err(invalid(field, &format!("ZDT1 协议要求该字段为 {expected}")));
+            }
         }
         if self.objectives != ["min", "min"] {
             return Err(invalid("objectives", "ZDT1 两个目标均须最小化"));
@@ -53,14 +63,17 @@ impl Experiment {
             return Err(invalid("seeds", "五个种子不能重复"));
         }
         // 降幅由独立验收端与参考结果配对计算；求解端不读取基线，也不据此提前停机。
-        if self.normalization != "none"
-            || self.metric != "hypervolume"
-            || self.direction != "maximize"
-            || self.statistic != "median(candidate - reference)"
-            || self.max_absolute_degradation < 0.
-            || self.reference_point.iter().any(|&v| v <= 0.)
-        {
-            return Err(invalid("metric", "超体积的方向、统计量、容差或参考点无效"));
+        if self.max_absolute_degradation < 0. {
+            return Err(invalid(
+                "max_absolute_degradation",
+                "允许的超体积降幅须非负",
+            ));
+        }
+        if let Some(i) = self.reference_point.iter().position(|&v| v <= 0.) {
+            return Err(invalid(
+                &format!("reference_point[{i}]"),
+                "超体积参考点坐标须为正",
+            ));
         }
         for rule in [
             "missing_seed",

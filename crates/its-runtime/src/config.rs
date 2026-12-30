@@ -118,6 +118,23 @@ fn syntax_field(text: &str, error: &toml::de::Error) -> String {
     )
 }
 
+/// Serde 在父对象结束时才发现缺键。只提取诊断中的键名，不转发包含输入值的原文。
+pub(crate) fn field_path(mut field: String, message: &str) -> String {
+    if (message.starts_with("missing field `") || message.starts_with("unknown field `"))
+        && let Some(key) = message.split('`').nth(1)
+    {
+        if field == "." || field == "?" {
+            return key.to_owned();
+        }
+        if message.starts_with("missing field") || field.rsplit('.').next() != Some(key) {
+            field.truncate(field.trim_end_matches(".?").len());
+            field.push('.');
+            field.push_str(key);
+        }
+    }
+    field
+}
+
 pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, origin: &Path) -> Result<T, Error> {
     let de = toml::de::Deserializer::parse(text).map_err(|error| {
         Error::new(
@@ -128,9 +145,8 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, origin: &Path) -
         )
     })?;
     serde_path_to_error::deserialize(de).map_err(|error| {
-        // 缺失或未识别的键不会总是进入反序列化路径。只提取键名，不暴露配置值。
         let message = error.inner().message();
-        let mut field = error.path().to_string();
+        let field = field_path(error.path().to_string(), message);
         let (code, reason) = if message.starts_with("unknown field") {
             ("unknown_field", "不支持此字段")
         } else if message.starts_with("missing field") {
@@ -138,15 +154,6 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, origin: &Path) -
         } else {
             ("invalid_type", "字段类型或取值不符")
         };
-        if code != "invalid_type"
-            && let Some(key) = message.split('`').nth(1)
-        {
-            if field == "." || field == "?" {
-                field = key.to_owned();
-            } else if field.rsplit('.').next() != Some(key) {
-                field = format!("{}.{key}", field.trim_end_matches(".?"));
-            }
-        }
         Error::new(code, field, origin.display().to_string(), reason)
     })
 }
