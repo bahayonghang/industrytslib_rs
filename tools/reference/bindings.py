@@ -1,5 +1,6 @@
 """用标准库复核已安装 wheel 的分支、构建来源和三个独立进程的回执。"""
 
+import hashlib
 import re
 import subprocess
 import tomllib
@@ -16,6 +17,13 @@ ISSUE = 15
 NATIVE_ISSUES = (4, 5, 10, 11)
 CLIENT = 'pyo3'
 FEATURES = ['cpu']
+MEASUREMENT_PATH = 'tools/reference'
+
+
+def measurement_digest(commit):
+    # 父进程、冷进程和两者导入的本地模块都在同一棵树中，不改变原生源码摘要口径。
+    tree = git('ls-tree', '-r', commit, '--', MEASUREMENT_PATH)
+    return hashlib.sha256(tree).hexdigest()
 
 
 def key(row):
@@ -145,6 +153,8 @@ def validate_environment(environment, host):
     if committed(build['commit']) != (build.get('source_sha256'), build.get('lock_sha256')):
         raise ValueError('绑定源码或锁文件与声明的提交不符')
     _check_project(build['commit'])
+    if environment.get('measurement_sha256') != measurement_digest(build['commit']):
+        raise ValueError('绑定测量脚本与登记提交不符')
 
 
 def _positive(value):
@@ -278,7 +288,9 @@ def validate_bindings(root, ids, records, book, *, partial):
             or (row['status'] == 'passed') != (row['error'].get('first_difference') is None)
         ):
             raise ValueError(f'绑定实测、原生摘要或异常不符：{name}/{branch}')
-        current = {k: perf.get(k) for k in ('build', 'binary_sha256', 'os', 'cpu', 'python', 'numpy')}
+        current = {k: perf.get(k) for k in (
+            'build', 'binary_sha256', 'measurement_sha256', 'os', 'cpu', 'python', 'numpy'
+        )}
         if environment is None:
             validate_environment(current, host)
             environment = current

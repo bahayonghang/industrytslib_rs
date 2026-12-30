@@ -13,10 +13,14 @@ from importlib.metadata import distribution, version
 from pathlib import Path
 from zipfile import ZipFile
 
-from bindings import CLIENT, FEATURES, ISSUE, command, exception_code, mask_digest, sources, summarize, validate_environment
+from bindings import (
+    CLIENT, FEATURES, ISSUE, MEASUREMENT_PATH, command, exception_code, mask_digest,
+    measurement_digest, sources, summarize, validate_environment,
+)
 from build import sha256, source, toolchain
 from measure import HOST, PLATFORMS, describe, run
 from native import SDK_VERSION, evaluate, workload
+from provenance import git
 from ridge_import import IMPORT, PACKAGE
 from rules import VERSION
 
@@ -40,6 +44,12 @@ MODULE = 'industrytslib_rs'
 DIST = 'industrytslib-rs'
 
 
+def measurement_source():
+    if git('status', '--porcelain', '-uall', '--', MEASUREMENT_PATH):
+        raise ValueError('绑定测量脚本或本地依赖尚未提交，不能登记正式对照')
+    return source()
+
+
 def installed(wheel):
     """不能只信构建回执：同一扩展与 Python 源码须实际来自此次 wheel。"""
     if (
@@ -53,7 +63,7 @@ def installed(wheel):
     if not receipt.is_file():
         raise ValueError('缺少 wheel 构建回执，请先运行 tools/reference/build_wheel.py')
     build = load(receipt)
-    identity = dict(**source(), **toolchain(), wheel_sha256=sha256(wheel))
+    identity = dict(**measurement_source(), **toolchain(), wheel_sha256=sha256(wheel))
     if any(build.get(k) != v for k, v in identity.items()):
         raise ValueError('wheel 与当前提交、工具链、锁文件或构建摘要不符')
     dist = distribution(DIST)
@@ -112,7 +122,8 @@ def installed(wheel):
     hardware = describe(package / extension)
     if checksum != hardware['binary_sha256']:
         raise ValueError('wheel 与已安装的扩展摘要不一致')
-    hardware.update(build=build, python=f'CPython {platform.python_version()}', numpy=version('numpy'))
+    hardware.update(build=build, python=f'CPython {platform.python_version()}', numpy=version('numpy'),
+                    measurement_sha256=measurement_digest(build['commit']))
     validate_environment(hardware, PLATFORMS[HOST])
     import industrytslib_rs as its
     from industrytslib_rs import _native
@@ -219,6 +230,9 @@ def collect(root, public, private, hardware, ids):
             )
         records.append(row)
         print(ISSUE, scenario, name, branch, row['status'], row['reason'] or '')
+    # 脚本从工作树启动，不能在采集中途切换版本后把计量归给原提交。
+    if any(hardware['build'][k] != v for k, v in measurement_source().items()):
+        raise ValueError('绑定采集期间源码、锁文件或测量脚本版本发生变化')
     if 'synthetic' in results:
         save(public / 'runs/15.json', {'items': results['synthetic']})
     if 'yangquan' in results:

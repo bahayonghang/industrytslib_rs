@@ -48,6 +48,19 @@ class BindingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     verify(path, ids, frozen=root)
 
+    def test_binding_costs_require_the_measurement_sources_at_the_recorded_commit(self):
+        from bindings import validate_environment
+        from measure import PLATFORMS
+
+        row = load(ROOT / 'evidence/issues/15.json')['records'][0]
+        env = row['performance']
+        host = PLATFORMS[row['platform']]
+        for substitute in (None, env['build']['source_sha256']):
+            with self.subTest(substitute=substitute):
+                env['measurement_sha256'] = substitute
+                with self.assertRaisesRegex(ValueError, '测量脚本'):
+                    validate_environment(env, host)
+
     def test_archived_receipts_reject_substituted_extension_exception_or_output(self):
         root = ROOT / 'evidence'
         ids = set(inventory())
