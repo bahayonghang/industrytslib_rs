@@ -15,7 +15,8 @@ cpu = [
     "dep:pyo3", "dep:numpy", "dep:ndarray", "dep:self_cell",
     "dep:its-core", "dep:its-data", "dep:its-dataset", "dep:its-preprocess",
     "dep:its-models", "dep:its-train", "dep:candle-core",
-    "dep:serde", "dep:serde_json", "dep:chrono", "dep:tempfile", "dep:sha2",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+    "dep:rustix", "dep:windows-sys",
 ]
 
 [dependencies]
@@ -32,6 +33,11 @@ its-train = { path = "../its-train", default-features = false, features = ["dlin
 candle-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
-chrono = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.7", default-features = false, features = ["fs", "std"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"], optional = true }

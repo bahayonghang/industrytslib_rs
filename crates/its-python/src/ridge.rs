@@ -274,30 +274,10 @@ impl PyRidge {
         token: Option<&CancelToken>,
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
-        let invalid = || {
-            Error::new(
-                "invalid_package",
-                "directory",
-                ID,
-                "不能创建或覆盖推理包目录",
-            )
-        };
-        // 在同一文件系统暂存；取消、超时或写入失败时不发布半包。
-        let (temporary, staged) = compute(py, token, |ctx| {
+        crate::package::publish(py, token, &path, ID, |ctx, staged| {
             let _writing = ctx.reserve(self.save_budget(&package_id))?;
-            let temporary =
-                tempfile::tempdir_in(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
-            let staged = temporary.path().join("ridge");
-            self.model.save(&staged, &package_id)?;
-            Ok((temporary, staged))
-        })?;
-        if path.try_exists().map_err(|_| error(invalid()))? {
-            return Err(error(invalid()));
-        }
-        token.ctx.check().map_err(error)?;
-        std::fs::rename(staged, path).map_err(|_| error(invalid()))?;
-        drop(temporary);
-        Ok(())
+            self.model.save(staged, &package_id)
+        })
     }
 
     fn predict<'py>(

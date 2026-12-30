@@ -193,6 +193,11 @@ class RidgeTests(unittest.TestCase):
             model.save(package, package_id="saved")
             with self.assertRaises(its.IndustryTSError):
                 model.save(package, package_id="saved")
+            empty = Path(root) / "existing"
+            empty.mkdir()
+            with self.assertRaises(its.ModelError):
+                model.save(empty, package_id="existing")
+            self.assertEqual(list(empty.iterdir()), [])
             with (package / "weights.json").open("ab") as file:
                 file.write(b" ")
             with self.assertRaises(its.IndustryTSError) as exc:

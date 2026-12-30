@@ -301,32 +301,10 @@ impl PyDLinear {
     ) -> PyResult<()> {
         let token = token.unwrap_or(&self.token);
         let model = &self.model;
-        // 先按最终目录名生成完整包；计算或取消检查失败时，不发布暂存版本。
-        let invalid = || {
-            Error::new(
-                "invalid_package",
-                "directory",
-                ID,
-                "不能创建或覆盖推理包目录",
-            )
-        };
-        let (temporary, staged) = compute(py, token, |ctx| {
+        crate::package::publish(py, token, &directory, ID, |ctx, staged| {
             let _writing = model_permit(model.config(), ctx)?;
-            let parent = directory.parent().ok_or_else(invalid)?;
-            let temporary = tempfile::tempdir_in(parent).map_err(|_| invalid())?;
-            let staged = temporary
-                .path()
-                .join(directory.file_name().ok_or_else(invalid)?);
-            model.save_inference(&staged)?;
-            Ok((temporary, staged))
-        })?;
-        if directory.try_exists().map_err(|_| error(invalid()))? {
-            return Err(error(invalid()));
-        }
-        token.ctx.check().map_err(error)?;
-        std::fs::rename(staged, directory).map_err(|_| error(invalid()))?;
-        drop(temporary);
-        Ok(())
+            model.save_inference(staged)
+        })
     }
 
     fn parameters<'py>(

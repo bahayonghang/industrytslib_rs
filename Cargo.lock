@@ -1857,7 +1857,6 @@ name = "its-python"
 version = "0.1.0"
 dependencies = [
  "candle-core",
- "chrono",
  "its-core",
  "its-data",
  "its-dataset",
@@ -1867,11 +1866,13 @@ dependencies = [
  "ndarray",
  "numpy",
  "pyo3",
+ "rustix",
  "self_cell",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

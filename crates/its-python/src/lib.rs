@@ -6,6 +6,7 @@ mod context;
 mod dataset;
 mod dlinear;
 mod errors;
+mod package;
 mod preprocess;
 mod ridge;
 
