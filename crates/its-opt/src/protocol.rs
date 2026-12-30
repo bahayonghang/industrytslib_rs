@@ -143,11 +143,7 @@ impl Columns {
         }
         if let Some(held) = slot.as_mut() {
             check_request(held, ctx)?;
-            if bytes > held.bytes() {
-                held.merge(ctx.reserve(bytes - held.bytes())?)?;
-            } else if bytes < held.bytes() {
-                drop(held.split_off(held.bytes() - bytes)?);
-            }
+            adjust_capacity(held, ctx, bytes)?;
         } else {
             *slot = Some(ctx.reserve(bytes)?);
         }
@@ -303,6 +299,16 @@ pub(crate) fn check_request(permit: &MemoryPermit, ctx: &RunContext) -> Result<(
     Ok(())
 }
 
+// 调用方取得独占所有权后可能换过缓冲区。先拿到增量再合并，失败不影响已有引用。
+fn adjust_capacity(held: &mut MemoryPermit, ctx: &RunContext, bytes: usize) -> Result<()> {
+    if bytes > held.bytes() {
+        held.merge(ctx.reserve(bytes - held.bytes())?)?;
+    } else if bytes < held.bytes() {
+        drop(held.split_off(held.bytes() - bytes)?);
+    }
+    Ok(())
+}
+
 /// 一次评价的连续回复表。许可跟随表而不是单行，直到求解器接管或整表丢弃。
 #[derive(Debug)]
 pub struct ReplyBatch {
@@ -424,7 +430,7 @@ impl BatchPermit {
         }
         Some(ValuePermit {
             pool: Arc::downgrade(self),
-            allocation: available.split_off(self.row_bytes).unwrap(),
+            allocation: Mutex::new(available.split_off(self.row_bytes).unwrap()),
         })
     }
 }
@@ -432,7 +438,7 @@ impl BatchPermit {
 #[derive(Debug)]
 pub(crate) struct ValuePermit {
     pool: Weak<BatchPermit>,
-    allocation: MemoryPermit,
+    allocation: Mutex<MemoryPermit>,
 }
 
 impl ValuePermit {
@@ -440,20 +446,19 @@ impl ValuePermit {
         let columns = [&values.f, &values.g, &values.h];
         let bytes = |n| size_of::<Values>() + n * size_of::<f64>();
         let needed = bytes(columns.iter().map(|v| v.capacity()).sum::<usize>());
-        let credit = values
-            .permit
-            .as_ref()
-            .map_or(0, |p| p.allocation.bytes_in(ctx));
-        if credit >= needed {
-            return Ok(());
+        if let Some(permit) = &values.permit {
+            let mut held = permit.allocation.lock().unwrap();
+            if held.bytes_in(ctx) != 0 {
+                if held.bytes() == needed {
+                    return Ok(());
+                }
+                // 即使缩容后列宽不合法，丢弃该行仍须向存活的候选池归还完整定长份额。
+                let floor = permit.pool.upgrade().map_or(0, |pool| pool.row_bytes);
+                return adjust_capacity(&mut held, ctx, needed.max(floor));
+            }
         }
         if let Some(row) = Arc::get_mut(values) {
-            let extra = ctx.reserve(needed - credit)?;
-            if credit == 0 {
-                row.permit = Some(Self::owned(extra));
-            } else {
-                row.permit.as_mut().unwrap().allocation.merge(extra)?;
-            }
+            row.permit = Some(Self::owned(ctx.reserve(needed)?));
         } else {
             // 调用方仍持有未计费或跨请求的原件时，先为将复制的有效长度申请许可。
             let actual = bytes(values.f.len() + values.g.len() + values.h.len());
@@ -468,7 +473,7 @@ impl ValuePermit {
     fn owned(permit: MemoryPermit) -> Self {
         Self {
             pool: Weak::new(),
-            allocation: permit,
+            allocation: Mutex::new(permit),
         }
     }
 }
@@ -477,7 +482,12 @@ impl Drop for ValuePermit {
     fn drop(&mut self) {
         // 仍有候选时，未提交或无效回复放弃的定长份额可重用。富余容量不回池。
         if let Some(pool) = self.pool.upgrade() {
-            let fixed = self.allocation.split_off(pool.row_bytes).unwrap();
+            let fixed = self
+                .allocation
+                .get_mut()
+                .unwrap()
+                .split_off(pool.row_bytes)
+                .unwrap();
             pool.available.lock().unwrap().merge(fixed).unwrap();
         }
     }

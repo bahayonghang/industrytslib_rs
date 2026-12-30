@@ -624,6 +624,65 @@ fn cache_eviction_and_full_cache_hits_preserve_event_budgets() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn reused_values_return_spare_capacity_even_after_sharing_again() -> Result<()> {
+    use std::sync::Arc;
+    for separate in [false, true] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let before = context.used_bytes();
+        // 保留首次评价时，再次评价要为独立的缓冲区付费，不能复用定长份额。
+        let earlier = separate.then(|| score(&batch[0]));
+        let mut f = Vec::with_capacity(4096);
+        f.push(1.);
+        let make =
+            |values| ReplyBatch::try_collect(&context, [Ok(batch[0].reply(values))].into_iter());
+        let first = make(Values::objectives(f))?;
+        let Outcome::Valid(values) = first[0].outcome.clone() else {
+            panic!()
+        };
+        drop(first);
+        let mut compact = Arc::try_unwrap(values).unwrap();
+        compact.f = vec![1.];
+        let reply = batch[0].reply(compact);
+        let Outcome::Valid(shared) = reply.outcome.clone() else {
+            panic!()
+        };
+        let second = ReplyBatch::try_collect(&context, [Ok(reply)].into_iter())?;
+        let one = size_of::<Values>() + size_of::<f64>();
+        let retained = before + usize::from(separate) * one + size_of::<Reply>();
+        let rest = context.reserve(context.memory_limit() - retained)?;
+        assert!(session.tell_batch(second)?);
+        let evaluation = session.report().events[0].evaluation.as_ref().unwrap();
+        let Outcome::Valid(committed) = &evaluation.outcome else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(committed, &shared));
+        drop((rest, earlier, batch, session));
+        assert_eq!(context.used_bytes(), one);
+        drop(shared);
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_short_row_returns_the_whole_fixed_reservation() -> Result<()> {
+    let context = ctx();
+    let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let short = batch[0].reply(Values::objectives(vec![]));
+    let bad = ReplyBatch::try_collect(&context, [Ok(short)].into_iter())?;
+    assert_eq!(session.tell_batch(bad).unwrap_err().code, "shape");
+    let other = context.reserve(context.memory_limit() - before)?;
+    assert!(session.tell(vec![score(&batch[0])])?);
+    drop((other, session, batch));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
 fn reserved_text(bytes: usize) -> String {
     let mut text = String::with_capacity(bytes);
     text.push('x');
