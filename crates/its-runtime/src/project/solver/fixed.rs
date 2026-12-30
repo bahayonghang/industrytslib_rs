@@ -48,13 +48,14 @@ impl Fixed {
         if self.generations != 1 {
             return Err(invalid("generations", "固定初代没有后代评价表"));
         }
-        if pop_size == 0
-            || [self.x.len(), self.f.len(), self.g.len(), self.h.len()] != [pop_size; 4]
-        {
-            return Err(invalid(
-                "config.pop_size",
-                "初代不能为空，X/F/G/H 须与种群逐行对应",
-            ));
+        let sizes = [self.x.len(), self.f.len(), self.g.len(), self.h.len()];
+        if pop_size == 0 || (sizes == [sizes[0]; 4] && sizes[0] != pop_size) {
+            return Err(invalid("config.pop_size", "初代须非空，数量须与评价表一致"));
+        }
+        for (name, size) in ["X", "F", "G", "H"].into_iter().zip(sizes) {
+            if size != pop_size {
+                return Err(invalid(name, "评价表行数须与 config.pop_size 一致"));
+            }
         }
         if !(1..=pop_size).contains(&self.survivor_count) {
             return Err(invalid("survivor_count", "生存数量须在原始初代范围内"));
@@ -80,7 +81,17 @@ impl Fixed {
         let mut spec = problem("fixed_population", bounds, &self.directions)?;
         spec.g.push(Constraint::new("G", "", self.tol_g, 1.));
         spec.h.push(Constraint::new("H", "", self.tol_h, 1.));
-        spec.validate()?;
+        spec.validate().map_err(|mut e| {
+            // 约束名称标记的是评价列，容差来自单独的输入字段。
+            if e.code == "invalid_constraint" {
+                match e.field.as_str() {
+                    "G" => e.field = "tol_g".into(),
+                    "H" => e.field = "tol_h".into(),
+                    _ => {}
+                }
+            }
+            e
+        })?;
 
         let _sources = reserve_rows(ctx, pop_size, size_of::<usize>())?;
         let proposals = reserve_rows(

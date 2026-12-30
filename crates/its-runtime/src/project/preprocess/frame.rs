@@ -165,17 +165,26 @@ impl<'a> Frame<'a> {
         let rows = self
             .values
             .get(time)
-            .ok_or_else(|| invalid("time_column", "缺少时间列"))?
+            .ok_or_else(|| invalid("constructor.time_column", "缺少时间列"))?
             .len();
         let n = self.columns.len();
-        if rows == 0
-            || n != self.dtypes.len()
-            || n != self.values.len()
-            || n != self.missing.len()
-            || names.is_empty()
-            || names.len() >= n
-        {
-            return Err(invalid("columns", "快照为空、列数不一致或选择无效"));
+        if rows == 0 {
+            return Err(invalid("values", "快照没有数据行"));
+        }
+        for (field, len) in [
+            ("dtypes", self.dtypes.len()),
+            ("values", self.values.len()),
+            ("missing", self.missing.len()),
+        ] {
+            if len != n {
+                return Err(invalid(field, "列数与 columns 不一致"));
+            }
+        }
+        if names.is_empty() || names.len() >= n {
+            return Err(invalid(
+                "parameters.columns",
+                "需选择非空观测列，且不能包含时间列",
+            ));
         }
         let index = ctx.reserve(n.saturating_mul(2 * size_of::<usize>() + size_of::<bool>()))?;
         let mut sorted: Vec<_> = (0..n).collect();
@@ -183,22 +192,28 @@ impl<'a> Frame<'a> {
         if sorted
             .windows(2)
             .any(|pair| self.columns[pair[0]] == self.columns[pair[1]])
-            || self
-                .nan_indices
-                .keys()
-                .any(|k| !self.values.contains_key(k))
         {
-            return Err(invalid("columns", "列名重复或 NaN 行号引用未知列"));
+            return Err(invalid("columns", "列名重复"));
+        }
+        if self
+            .nan_indices
+            .keys()
+            .any(|k| !self.values.contains_key(k))
+        {
+            return Err(invalid("nan_indices", "NaN 行号引用未知列"));
         }
         let mut selected = vec![false; n];
         let mut indices = Vec::with_capacity(names.len());
         for name in names {
             let pos = sorted
                 .binary_search_by_key(&name, |&i| &self.columns[i])
-                .map_err(|_| invalid("columns", "所选列不存在"))?;
+                .map_err(|_| invalid("parameters.columns", "所选列不存在"))?;
             let i = sorted[pos];
             if selected[i] || name == time || self.dtypes[i] != "Float64" {
-                return Err(invalid("columns", "只允许选择不重复的 Float64 观测列"));
+                return Err(invalid(
+                    "parameters.columns",
+                    "只允许选择不重复的 Float64 观测列",
+                ));
             }
             selected[i] = true;
             indices.push(i);
@@ -223,8 +238,14 @@ impl<'a> Frame<'a> {
                 .missing
                 .get(name)
                 .ok_or_else(|| invalid("missing", "缺少掩码列"))?;
-            if name.trim().is_empty() || values.len() != rows || mask.len() != rows {
-                return Err(invalid("columns", "列名为空或同一快照内行数不一致"));
+            if name.trim().is_empty() {
+                return Err(invalid("columns", "列名不能为空"));
+            }
+            if values.len() != rows {
+                return Err(invalid("values", "观测行数与时间轴不一致"));
+            }
+            if mask.len() != rows {
+                return Err(invalid("missing", "掩码行数与时间轴不一致"));
             }
             if !matches!(
                 dtype,

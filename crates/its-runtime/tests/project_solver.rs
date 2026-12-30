@@ -204,8 +204,8 @@ fn duplicate_proposals_transfer_their_reservation_to_the_session() {
     assert_eq!(err.code, "resource_exhausted");
     // 额度能解码但不足以构造提议。已知非法的配置不能被后续工作区错误遮蔽。
     for (name, value, code, field) in [
-        ("tol_g", -1, "invalid_constraint", "G"),
-        ("tol_h", -1, "invalid_constraint", "H"),
+        ("tol_g", -1, "invalid_constraint", "tol_g"),
+        ("tol_h", -1, "invalid_constraint", "tol_h"),
         ("survivor_count", 0, "invalid_config", "survivor_count"),
         ("survivor_count", 1025, "invalid_config", "survivor_count"),
     ] {

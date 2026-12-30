@@ -69,6 +69,21 @@ struct Optimizer {
     lr: f32,
 }
 
+// SDK 的导入阶段把结构和权重合并报告；项目可在访问权重前定位到原始配置。
+fn check_window(cfg: &Config) -> Result<(), Error> {
+    if !cfg.valid_window() {
+        let (field, reason) = if cfg.seq_len == 0 {
+            ("config.seq_len", "历史长度须为正")
+        } else if cfg.pred_len == 0 {
+            ("config.pred_len", "预测长度须为正")
+        } else {
+            ("config.moving_avg", "滑动窗口须为正奇数")
+        };
+        return Err(Error::new("invalid_model", field, ID, reason));
+    }
+    Ok(())
+}
+
 fn shape_error(field: &str) -> Error {
     Error::new("invalid_shape", field, ID, "批次、时间步和通道必须逐轴匹配")
 }
@@ -143,6 +158,7 @@ pub(super) fn load(
         config: Object(cfg),
         x,
     } = decode(input)?;
+    check_window(&cfg)?;
     let channels = cfg.channels.len();
     validate(
         &x,
@@ -178,34 +194,63 @@ pub(super) fn train(
     let cfg = data.config.0;
     let optimizer = data.optimizer.0;
     let ((), (), (), ()) = (data.x_mark_enc, data.x_dec, data.x_mark_dec, data.mask);
-    if data.device != "cpu" || data.dtype != "float32" || cfg.task_name != "short_term_forecast" {
-        return Err(Error::new(
-            "invalid_config",
-            "config",
-            ID,
-            "需要 CPU float32 短期预测配置",
-        ));
+    for (field, actual, expected) in [
+        ("device", &data.device, "cpu"),
+        ("dtype", &data.dtype, "float32"),
+        ("config.task_name", &cfg.task_name, "short_term_forecast"),
+    ] {
+        if actual != expected {
+            return Err(Error::new(
+                "invalid_config",
+                field,
+                ID,
+                format!("DLinear 要求该字段为 {expected}"),
+            ));
+        }
     }
-    if data.loss != "mse_mean" || optimizer.name != "SGD" {
+    if data.loss != "mse_mean" {
         return Err(Error::new(
             "invalid_training",
-            "optimizer",
+            "loss",
             ID,
-            "仅支持均方误差与无动量 SGD",
+            "仅支持 mse_mean",
+        ));
+    }
+    if optimizer.name != "SGD" {
+        return Err(Error::new(
+            "invalid_training",
+            "optimizer.name",
+            ID,
+            "仅支持无动量 SGD",
         ));
     }
     if cfg.enc_in != data.channels.len() {
-        return Err(shape_error("channels"));
+        return Err(Error::new(
+            "invalid_shape",
+            "config.enc_in",
+            ID,
+            "输入宽度须与 channels 的列数一致",
+        ));
     }
-    let mut optimizer = Sgd::new(optimizer.lr, 0.)?;
-    let plan = Config {
+    let mut optimizer = Sgd::new(optimizer.lr, 0.).map_err(|mut e| {
+        e.field = "optimizer.lr".into();
+        e
+    })?;
+    let config = Config {
         seq_len: cfg.seq_len,
         pred_len: cfg.pred_len,
         moving_avg: cfg.moving_avg,
         individual: data.individual,
         channels: data.channels,
-    }
-    .prepare(ctx)?;
+    };
+    check_window(&config)?;
+    let plan = config.prepare(ctx).map_err(|mut e| {
+        if e.code == "invalid_model" {
+            e.field = "channels".into();
+            e.reason = "通道名不能为空或重复".into();
+        }
+        e
+    })?;
     let batch = data.x.len();
     let history = [batch, cfg.seq_len, cfg.enc_in];
     let future = [batch, cfg.pred_len, cfg.enc_in];

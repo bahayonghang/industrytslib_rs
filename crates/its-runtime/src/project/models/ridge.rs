@@ -63,10 +63,16 @@ impl Inputs {
         let ml = &cfg.ml_params.0;
         let seq_len = self.windows.first().map_or(0, Vec::len);
         let target_len = self.targets.first().map_or(0, Vec::len);
-        if self.windows.len() != self.targets.len()
-            || cfg.pred_len == 0
-            || target_len < cfg.pred_len
-        {
+        if cfg.pred_len == 0 {
+            return Err(invalid("parameters.pred_len", "预测长度须为正"));
+        }
+        if ml.alpha < 0. {
+            return Err(invalid(
+                "parameters.ml_params.alpha",
+                "正则系数须为非负有限数",
+            ));
+        }
+        if self.windows.len() != self.targets.len() || target_len < cfg.pred_len {
             return Err(invalid("targets", "监督批次须与历史一致且包含完整预测区"));
         }
         // 监督可有历史前缀。即使前缀不参与拟合，也要核对列序，不能只验展平后的宽度。
@@ -165,8 +171,11 @@ pub(super) fn run(
         if data.fit_range[0] >= data.fit_range[1] {
             return Err(invalid("fit_range", "拟合区间必须非空且有序"));
         }
-        if data.scale <= 0. || !(2. * data.mean).is_finite() {
-            return Err(invalid("parameters", "均值必须有限，缩放值必须为正"));
+        if data.scale <= 0. {
+            return Err(invalid("scale", "缩放值必须为正"));
+        }
+        if !(2. * data.mean).is_finite() {
+            return Err(invalid("mean", "两列均值必须有限"));
         }
         None
     };

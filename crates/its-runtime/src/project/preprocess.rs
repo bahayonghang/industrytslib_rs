@@ -32,7 +32,7 @@ pub(super) fn run(id: &str, input: &[u8], ctx: &RunContext, out: &mut Output) ->
     let mut settings = ctx.reserve(size_of::<CleanStep>())?;
     let (names, step) = config::parse(id, &mut frame, ctx, &mut settings)?;
     // 先拒绝非因果组合和非法配置，再读取任何一列的观测和坐标。
-    let plan = CleanPlan::new(frame.mode, vec![step])?;
+    let plan = CleanPlan::new(frame.mode, vec![step]).map_err(config::parameter_path)?;
     let step = &plan.steps()[0];
     let selected = frame.validate(&names, step, ctx)?;
     let _outputs = frame.reserve_outputs(step, &selected, ctx)?;

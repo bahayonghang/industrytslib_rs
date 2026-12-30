@@ -174,6 +174,59 @@ input="windows.json"
             self.data.write_bytes(json.dumps(dict(data, reference_point=point)).encode())
             self.reject('invalid_config', stage='solve', field=f'reference_point[{i}]')
 
+    def test_project_diagnostics_name_input_keys_not_internal_components(self):
+        base = Path(__file__).resolve().parents[2] / 'evidence/references'
+        cases = json.loads((base / 'synthetic.json').read_bytes())['items']
+
+        def reject_changes(model, branch, operation, changes):
+            project = self.project.replace(_RIDGE, model).replace('"train"', f'"{operation}"')
+            if operation == 'load':
+                project += 'package="unopened"\n'
+            self.file.write_bytes(project.encode())
+            data = cases[model][branch]['inputs']
+            for path, bad, code in changes:
+                with self.subTest(operation=operation, field=path):
+                    target = data
+                    *parents, key = path.split('.')
+                    for name in parents:
+                        target = target[name]
+                    existed = key in target
+                    saved = target.get(key)
+                    target[key] = bad
+                    self.data.write_bytes(json.dumps(data).encode())
+                    if existed:
+                        target[key] = saved
+                    else:
+                        del target[key]
+                    stage = 'solve' if operation == 'fixed_population' else operation
+                    self.reject(code, stage=stage, field=path)
+
+        reject_changes('time_series:forecasting:DLinear', 'shared_7', 'train', [
+            ('device', 'gpu', 'invalid_config'), ('dtype', 'float64', 'invalid_config'),
+            ('config.task_name', 'unknown', 'invalid_config'), ('loss', 'mae', 'invalid_training'),
+            ('optimizer.name', 'adam', 'invalid_training'), ('optimizer.lr', -1, 'invalid_training'),
+            ('config.enc_in', 3, 'invalid_shape'), ('config.seq_len', 0, 'invalid_model'),
+            ('config.pred_len', 0, 'invalid_model'), ('config.moving_avg', 2, 'invalid_model'),
+            ('channels', ['a', 'a'], 'invalid_model'),
+        ])
+        for operation in ('load', 'train'):
+            reject_changes(_RIDGE, 'rank_deficient', operation, [
+                ('parameters.pred_len', 0, 'invalid_ridge'), ('scale', -1, 'invalid_ridge'),
+                ('mean', 1e308, 'invalid_ridge'), ('parameters.ml_params.alpha', -1, 'invalid_ridge'),
+            ])
+        reject_changes('direct:preprocess:smooth_moving_average', 'simple', 'transform', [
+            ('parameters.center', True, 'invalid_preprocess'),
+            ('parameters.min_periods', 1, 'invalid_preprocess'),
+            ('parameters.weights', [1], 'invalid_preprocess'),
+            ('parameters.window_size', 0, 'invalid_preprocess'),
+            ('parameters.unknown', 1, 'invalid_preprocess'),
+        ])
+        reject_changes('optimization:solver:NSGA2', 'fixed_population', 'fixed_population', [
+            ('tol_g', -1, 'invalid_constraint'), ('tol_h', -1, 'invalid_constraint'),
+            ('config.pop_size', 0, 'invalid_config'), ('X', [], 'invalid_config'),
+            ('F', [], 'invalid_config'), ('G', [], 'invalid_config'), ('H', [], 'invalid_config'),
+        ])
+
     def test_action_configuration_refuses_rounded_integers_before_training(self):
         for old, new, field in [('tolerance = 0.5', 'tolerance = 9007199254740993', 'search.tolerance'),
                                 ('[[2.0, 1.0]]', '[[9007199254740993, 1]]', 'search.window[0][0]'),

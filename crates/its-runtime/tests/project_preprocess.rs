@@ -190,11 +190,15 @@ fn reject_inconsistent_masks_and_inexact_observations_before_filling() {
         ("/nan_indices/other", json!([1, 1]), "nan_indices"),
         ("/nan_indices", json!({"x":[2]}), "nan_indices"),
         ("/values/x/0", json!(9007199254740993_u64), "value"),
-        ("/parameters/columns", json!(["x", "x"]), "columns"),
+        (
+            "/parameters/columns",
+            json!(["x", "x"]),
+            "parameters.columns",
+        ),
         (
             "/parameters",
             json!({"columns":["x"],"limit":1,"center":false}),
-            "parameters",
+            "parameters.center",
         ),
     ] {
         let mut input = frame();
@@ -276,7 +280,7 @@ fn floating_parameters_keep_integer_precision_through_window_and_detector_dispat
     let err = run("impute_forward_fill", &input, &ctx).unwrap_err();
     assert_eq!(
         (err.code, err.field.as_str()),
-        ("invalid_preprocess", "missing_threshold")
+        ("invalid_preprocess", "constructor.missing_threshold")
     );
     input["constructor"] = json!({"time_column":"ts"});
     input["entrypoint"] =
@@ -293,7 +297,7 @@ fn floating_parameters_keep_integer_precision_through_window_and_detector_dispat
     let err = run_raw("smooth_moving_average", bad.as_bytes(), &ctx).unwrap_err();
     assert_eq!(
         (err.code, err.field.as_str()),
-        ("invalid_preprocess", "weights")
+        ("invalid_preprocess", "parameters.weights")
     );
     input["mode"] = json!("offline");
     input["entrypoint"] =
@@ -302,7 +306,7 @@ fn floating_parameters_keep_integer_precision_through_window_and_detector_dispat
     let err = run("outlier_zscore", &input, &ctx).unwrap_err();
     assert_eq!(
         (err.code, err.field.as_str()),
-        ("invalid_preprocess", "threshold")
+        ("invalid_preprocess", "parameters.threshold")
     );
     assert_eq!(ctx.used_bytes(), 0);
 }
