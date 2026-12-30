@@ -55,6 +55,19 @@ impl Store {
         self.index.borrow_dependent()
     }
 
+    fn names<'py, 'a>(
+        &self,
+        py: Python<'py>,
+        names: impl Iterator<Item = &'a str>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for name in names {
+            self.token.ctx.check().map_err(error)?;
+            list.append(name)?;
+        }
+        self.token.deliver(list)
+    }
+
     fn features(&self) -> impl ExactSizeIterator<Item = &str> {
         self.data()
             .config()
@@ -428,25 +441,29 @@ impl PyDataset {
 
     #[getter]
     fn features<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, self.store.features())
+        self.store.names(py, self.store.features())
     }
 
     #[getter]
     fn targets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        PyList::new(py, self.store.targets())
+        self.store.names(py, self.store.targets())
     }
 
     /// 按声明列序返回冻结训练统计量，不含验证或测试数据。
     #[getter]
     fn fit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let token = &self.store.token;
+        token.ctx.check().map_err(error)?;
         let fit = self.store.data().fit();
         fn group<'py, 'a>(
             py: Python<'py>,
             names: impl Iterator<Item = &'a str>,
             stats: &[Stats],
+            token: &CancelToken,
         ) -> PyResult<Bound<'py, PyDict>> {
             let columns = PyDict::new(py);
             for (name, stat) in names.zip(stats) {
+                token.ctx.check().map_err(error)?;
                 let values = PyDict::new(py);
                 values.set_item("count", stat.count)?;
                 values.set_item("mean", stat.mean)?;
@@ -456,9 +473,15 @@ impl PyDataset {
             Ok(columns)
         }
         let result = PyDict::new(py);
-        result.set_item("features", group(py, self.store.features(), &fit.features)?)?;
-        result.set_item("targets", group(py, self.store.targets(), &fit.targets)?)?;
-        Ok(result)
+        result.set_item(
+            "features",
+            group(py, self.store.features(), &fit.features, token)?,
+        )?;
+        result.set_item(
+            "targets",
+            group(py, self.store.targets(), &fit.targets, token)?,
+        )?;
+        token.deliver(result)
     }
 
     /// 保存 SDK 状态。重载时在原入口传 columns、step_ms、state，SDK 核验冻结来源。

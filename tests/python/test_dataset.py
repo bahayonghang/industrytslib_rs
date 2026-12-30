@@ -162,6 +162,18 @@ class DatasetTest(unittest.TestCase):
         self.assertEqual(restored.features, [name])
         self.assertEqual(restored.save(), state)
 
+    def test_cancelled_dataset_will_not_export_names_or_fit(self):
+        token = its.CancelToken()
+        data = its.Dataset.from_numpy(**sample(), **PLAN, token=token)
+        names = data.features
+        fit = data.fit
+        token.cancel()
+        for attr in ("features", "targets", "fit"):
+            with self.subTest(attr=attr), self.assertRaises(its.CancelledError):
+                getattr(data, attr)
+        self.assertEqual(names, ["b", "a"])
+        self.assertEqual(fit["features"]["a"]["mean"], 3)
+
     def test_as_of_history_train_only_fit_and_sdk_reload(self):
         args = sample()
         args["available_at"] = args["time"].copy()
