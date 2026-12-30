@@ -1,0 +1,330 @@
+"""已安装 wheel 的列式预处理与跨块重载。"""
+
+import json
+import math
+import unittest
+
+import industrytslib_rs as its
+
+
+class PreprocessTests(unittest.TestCase):
+    def test_forward_fill_resumes_limit_and_independent_columns(self):
+        stream = its.Preprocessor("impute_forward_fill", columns=["b", "a"], limit=2)
+        first = stream.transform({"a": [3.0, None], "b": [None, 4.0]})
+        self.assertEqual(first["values"], {"a": [3.0, 3.0], "b": [None, 4.0]})
+        self.assertEqual(first["original_missing"]["a"], [False, True])
+        self.assertEqual(first["filled"]["a"], [False, True])
+        restored = its.Preprocessor.loads(stream.dumps())
+        tail = restored.transform({"a": [None, None], "b": [None, None]})
+        self.assertEqual(tail["values"], {"a": [3.0, None], "b": [4.0, 4.0]})
+        self.assertEqual(tail["missing"]["a"], [False, True])
+        self.assertEqual(list(tail["values"]), ["a", "b"])
+
+    def test_fixed_and_seasonal_difference_keep_sources_and_cumulative_counts(self):
+        data = [1.0, 2.0, 5.0, 10.0, 19.0, 21.0, 34.0]
+        for order, period, suffix, expected in (
+            (1, None, "_diff_1", [None, 1.0, 3.0, 5.0, 9.0, 2.0, 13.0]),
+            (2, None, "_diff_2", [None, None, 2.0, 2.0, 4.0, -7.0, 11.0]),
+            (2, 1, "_diff_2_seasonal_1", [None, None, 2.0, 2.0, 4.0, -7.0, 11.0]),
+            (2, 3, "_diff_2_seasonal_3", [None] * 5 + [-9.0, 9.0]),
+        ):
+            with self.subTest(order=order, period=period):
+                stream = its.Preprocessor(
+                    "series_difference", columns=["b", "a"], order=order, seasonal_periods=period
+                )
+                first = stream.transform({"a": data[:4], "b": [2.0] * 4})
+                tail = its.Preprocessor.loads(stream.dumps()).transform({"a": data[4:], "b": [2.0] * 3})
+                self.assertEqual(list(tail["values"]), ["a", "b", "b" + suffix, "a" + suffix])
+                self.assertEqual(first["values"]["a"], data[:4])
+                self.assertEqual(first["values"]["a" + suffix] + tail["values"]["a" + suffix], expected)
+                self.assertEqual(tail["values"]["b" + suffix][-1], 0.0)
+                self.assertEqual(tail["info"]["columns"]["a"]["original_length"], 7)
+                self.assertEqual(tail["info"]["columns"]["a"]["lost_observations"], expected.count(None))
+                self.assertEqual(tail["info"]["summary"]["seasonal_periods"], period)
+        gaps = its.preprocess("series_difference", {"x": [1.0, None, 3.0, 5.0]}, order=1)
+        self.assertEqual(gaps["missing"]["x_diff_1"], [True, True, True, False])
+        self.assertEqual(gaps["info"]["columns"]["x"]["differenced_length"], 1)
+        # 拼接分块结果时，不能让输出掩码修改原始观测的缺失历史。
+        gaps["missing"]["x"].extend([False, True])
+        self.assertEqual(gaps["original_missing"]["x"], [False, True, False, False])
+
+    def test_online_windows_do_not_read_future_and_resume_across_missing_values(self):
+        readings = [1.0, 2.0, 6.0, 4.0, None, 2.0, 1.0, 0.0]
+        for name, params, expected in (
+            (
+                "smooth_moving_average",
+                {"method": "simple", "window_size": 3},
+                [None, None, 3.0, 4.0, None, None, None, 1.0],
+            ),
+            (
+                "smooth_moving_average",
+                {"method": "weighted", "window_size": 3, "weights": [1.0, 1.0, 2.0]},
+                [None, None, 3.75, 4.0, None, None, None, 0.75],
+            ),
+            (
+                "smooth_median",
+                {"window_size": 3, "center": False},
+                [None, None, 2.0, 4.0, None, None, None, 1.0],
+            ),
+            (
+                "smooth_median",
+                {"window_size": 4, "center": False},
+                [None, None, None, 3.0, None, None, None, None],
+            ),
+            (
+                "smooth_quantile",
+                {
+                    "window_size": 4,
+                    "quantile": 0.25,
+                    "interpolation": "linear",
+                    "min_periods": 2,
+                    "center": False,
+                },
+                [None, None, None, 1.75, None, None, None, None],
+            ),
+            ("impute_forward_fill", {}, [1.0, 2.0, 6.0, 4.0, 4.0, 2.0, 1.0, 0.0]),
+            (
+                "impute_linear",
+                {
+                    "missing_threshold": 1.0,
+                    "consider_trend": False,
+                    "limit_direction": "forward",
+                    "limit": 1,
+                },
+                [1.0, 2.0, 6.0, 4.0, 4.0, 2.0, 1.0, 0.0],
+            ),
+        ):
+            with self.subTest(name=name, options=params):
+                stream = its.Preprocessor(name, columns=["x"], **params)
+                prefix = stream.transform({"x": readings[:2]})
+                rest = its.Preprocessor.loads(stream.dumps()).transform({"x": readings[2:]})
+                self.assertEqual(prefix["values"]["x"] + rest["values"]["x"], expected)
+                self.assertEqual(rest["missing"]["x"], [x is None for x in expected[2:]])
+                changed = its.preprocess(name, {"x": readings[:4] + [1e6] * 4}, **params)
+                self.assertEqual(changed["values"]["x"][:4], expected[:4])
+        for adjust, second, last in ((True, 14 / 3, 94 / 11), (False, 4.0, 8.0)):
+            stream = its.Preprocessor(
+                "smooth_moving_average", columns=["x"], method="exponential", alpha=0.5, adjust=adjust
+            )
+            first = stream.transform({"x": [None, 2.0, 6.0, None]})
+            self.assertEqual(first["values"]["x"], [None, 2.0, second, None])
+            tail = its.Preprocessor.loads(stream.dumps()).transform({"x": [10.0]})
+            self.assertAlmostEqual(tail["values"]["x"][0], last)
+
+    def test_nan_is_a_distinct_window_member_and_survives_checkpoint(self):
+        stream = its.Preprocessor("smooth_median", columns=["x"], window_size=3, center=False)
+        stream.transform({"x": [math.nan, 1.0]})
+        result = its.Preprocessor.loads(stream.dumps()).transform({"x": [2.0, None]})
+        self.assertEqual(result["values"]["x"], [2.0, None])
+        self.assertEqual(result["original_missing"]["x"], [False, True])
+        for width in (1, 10000):
+            for name, params in (
+                ("smooth_moving_average", {"method": "simple"}),
+                ("smooth_median", {"center": False}),
+            ):
+                actual = its.preprocess(name, {"x": [4.0, None]}, window_size=width, **params)
+                self.assertEqual(actual["values"]["x"], [4.0 if width == 1 else None, None])
+
+    def test_time_axis_is_not_row_number_and_null_is_not_nan(self):
+        params = {"missing_threshold": 1.0, "limit_direction": "both"}
+        data = {"x": [0.0, None, 9.0, None], "other": [None, math.nan, 7.0, 9.0]}
+        row = its.preprocess(
+            "impute_linear", data, columns=["x"], online=False, consider_trend=False, **params
+        )
+        self.assertEqual(row["values"]["x"], [0.0, 4.5, 9.0, None])
+        stream = its.Preprocessor(
+            "impute_linear", columns=["x"], online=False, consider_trend=True, **params
+        )
+        result = stream.transform(data, times=[0, 1, 3, 7])
+        self.assertEqual(result["values"]["x"][:3], [0.0, 3.0, 9.0])
+        self.assertTrue(math.isnan(result["values"]["x"][3]))
+        self.assertEqual(result["filled"]["x"], [False, True, False, False])
+        self.assertIsNone(result["values"]["other"][0])
+        self.assertTrue(math.isnan(result["values"]["other"][1]))
+        self.assertEqual(result["missing"]["other"], [True, True, False, False])
+        for times in (None, [0, 2, 2, 7], [0, 1]):
+            with self.assertRaises(its.IndustryTSError):
+                stream.transform(data, times=times)
+
+    def test_detection_preserves_frame_order_and_never_replaces_readings(self):
+        source = {"b": [0.0, 1.0, 2.0, 3.0, 10.0, None], "unused": [7.0] * 6, "a": [4.0] * 6}
+        for name, options in (
+            ("outlier_iqr", {"iqr_factor": 1.5}),
+            ("outlier_zscore", {"threshold": 1.5}),
+        ):
+            plan = its.Preprocessor(name, columns=["a", "b"], online=False, **options)
+            result = its.Preprocessor.loads(plan.dumps()).transform(source)
+            values = result["values"]
+            self.assertEqual(
+                list(values),
+                [
+                    "b",
+                    "unused",
+                    "a",
+                    "b_outlier_flag",
+                    "b_outlier_score",
+                    "a_outlier_flag",
+                    "a_outlier_score",
+                ],
+            )
+            self.assertEqual(values["b"], source["b"])
+            self.assertEqual(values["b_outlier_flag"], [False] * 4 + [True, False])
+            self.assertIs(type(values["b_outlier_flag"][0]), bool)
+            self.assertEqual(values["a_outlier_score"], [0.0] * 6)
+            if name == "outlier_iqr":
+                self.assertEqual(values["b_outlier_score"], [0.0] * 4 + [2.0, 0.0])
+            else:
+                self.assertTrue(math.isnan(values["b_outlier_score"][-1]))
+                self.assertTrue(result["missing"]["b_outlier_score"][-1])
+            with self.assertRaises(its.IndustryTSError):
+                plan.transform({**source, "a_outlier_score": [5.0] * 6})
+
+    def test_offline_kernels_short_and_full_segments(self):
+        for name, options, data, expected in (
+            (
+                "impute_spline",
+                {"degree": 3, "smoothing_factor": 0.0, "consider_trend": False, "missing_threshold": 1.0},
+                [0.0, 1.0, None, 9.0, 16.0],
+                [0.0, 1.0, 4.0, 9.0, 16.0],
+            ),
+            (
+                "impute_spline",
+                {"degree": 3, "consider_trend": False, "missing_threshold": 1.0},
+                [1.0, None, 3.0],
+                [1.0, None, 3.0],
+            ),
+            (
+                "smooth_spline",
+                {"degree": 3, "smoothing_factor": 4.0},
+                [5.0, 5.0, None, 5.0, 5.0],
+                [5.0, 5.0, math.nan, 5.0, 5.0],
+            ),
+            ("smooth_loess", {"frac": 0.5, "it": 3, "delta": 0.0}, [2.0, 2.0, None, 2.0, 2.0], [2.0] * 5),
+            (
+                "smooth_gaussian_kernel",
+                {"bandwidth": 1.0},
+                [0.0, 1.0, 0.0],
+                [0.3482074278837349, 0.45186276187760605, 0.3482074278837349],
+            ),
+            ("smooth_gaussian_kernel", {"bandwidth": 1.5}, [1.0, None, 3.0], [1.0, math.nan, 3.0]),
+            (
+                "smooth_savgol",
+                {"window_length": 5, "polyorder": 2, "mode": "interp"},
+                [1.0, None, 4.0],
+                [1.0, math.nan, 4.0],
+            ),
+            (
+                "smooth_savgol",
+                {"window_length": 3, "polyorder": 1, "mode": "interp"},
+                [1.0, 2.0, 3.0, None, 5.0],
+                [1.0, 2.0, 3.0, math.nan, math.nan],
+            ),
+            (
+                "smooth_median",
+                {"window_size": 3, "center": True},
+                [1.0, 9.0, 4.0, 8.0],
+                [None, 4.0, 8.0, None],
+            ),
+            (
+                "smooth_quantile",
+                {"window_size": 3, "center": True, "quantile": 0.25, "interpolation": "higher"},
+                [1.0, 9.0, 4.0, 8.0],
+                [None, 4.0, 8.0, None],
+            ),
+        ):
+            with self.subTest(name=name, options=options):
+                plan = its.Preprocessor(name, columns=["a", "b"], online=False, **options)
+                result = its.Preprocessor.loads(plan.dumps()).transform({"b": data, "a": data})
+                self.assertEqual(list(result["values"]), ["b", "a"])
+                for key in ("a", "b"):
+                    for value, mask, want in zip(
+                        result["values"][key], result["missing"][key], expected, strict=True
+                    ):
+                        self.assertEqual(mask, want is None or math.isnan(want))
+                        if want is None:
+                            self.assertIsNone(value)
+                        elif math.isnan(want):
+                            self.assertTrue(math.isnan(value))
+                        else:
+                            self.assertAlmostEqual(value, want, places=12)
+                with self.assertRaises(its.IndustryTSError) as err:
+                    its.Preprocessor(name, columns=["a"], online=True, **options)
+                self.assertEqual(err.exception.field, "mode")
+
+    def test_rejects_noncausal_or_unsupported_steps_before_accepting_rows(self):
+        for name, params in (
+            ("outlier_iqr", {"iqr_factor": 1.5}),
+            ("outlier_zscore", {"threshold": 2.0}),
+            (
+                "impute_linear",
+                {"limit_direction": "forward", "missing_threshold": 0.5, "consider_trend": False},
+            ),
+            (
+                "impute_linear",
+                {"limit_direction": "both", "missing_threshold": 1.0, "consider_trend": False},
+            ),
+            (
+                "impute_linear",
+                {"limit_direction": "forward", "missing_threshold": 1.0, "consider_trend": True},
+            ),
+        ):
+            with self.assertRaises(its.IndustryTSError) as err:
+                its.Preprocessor(name, columns=["x"], **params)
+            self.assertEqual((err.exception.code, err.exception.field), ("invalid_preprocess", "mode"))
+        with self.assertRaises(its.IndustryTSError) as err:
+            its.Preprocessor("series_difference", columns=["x"], order="auto")
+        self.assertEqual(err.exception.code, "unsupported_preprocess")
+        for name, params in (
+            ("impute_forward_fill", {"future": True}),
+            ("series_difference", {"order": 1, "seasonal_periods": 0}),
+            ("smooth_moving_average", {"window_size": 3, "method": "weighted", "weights": [1.0]}),
+            ("smooth_moving_average", {"window_size": 3, "method": "simple", "center": True}),
+            ("smooth_moving_average", {"method": "exponential", "alpha": 0.0, "adjust": True}),
+            ("smooth_median", {"window_size": 0, "center": False}),
+            (
+                "smooth_quantile",
+                {"window_size": 3, "center": False, "quantile": 1.1, "interpolation": "linear"},
+            ),
+        ):
+            with self.assertRaises(its.IndustryTSError):
+                its.Preprocessor(name, columns=["x"], **params)
+
+    def test_bad_batches_do_not_advance_earlier_columns(self):
+        stream = its.Preprocessor("impute_forward_fill", columns=["a", "b"])
+        stream.transform({"a": [1.0], "b": [2.0]})
+        saved = stream.dumps()
+        for bad in (
+            {"a": [3.0]},
+            {"a": [3.0], "b": []},
+            {"a": [3.0], "b": [math.nan]},
+            {"a": [3.0], "b": [True]},
+        ):
+            with self.assertRaises(its.IndustryTSError):
+                stream.transform(bad)
+            self.assertEqual(stream.dumps(), saved)
+        self.assertEqual(stream.transform({"a": [None], "b": [None]})["values"], {"a": [1.0], "b": [2.0]})
+        for state in (b"{}", saved[:-1], json.dumps({**json.loads(saved), "version": 999}).encode()):
+            with self.assertRaises(its.IndustryTSError):
+                its.Preprocessor.loads(state)
+        with self.assertRaises(its.IndustryTSError):
+            its.Preprocessor("impute_forward_fill", columns=["x", "x"])
+
+    def test_rejects_oversized_weights_before_allocation_and_honors_stop(self):
+        with self.assertRaises(its.IndustryTSError) as err:
+            its.Preprocessor(
+                "smooth_moving_average",
+                columns=["x"],
+                method="weighted",
+                window_size=10**9,
+                token=its.CancelToken(memory_bytes=65536),
+            )
+        self.assertEqual(err.exception.code, "resource_exhausted")
+        token = its.CancelToken()
+        stream = its.Preprocessor("smooth_median", columns=["x"], center=False, window_size=5, token=token)
+        stream.transform({"x": [1.0, 2.0, 3.0]})
+        self.assertGreater(token.used_bytes, 0)
+        token.cancel()
+        with self.assertRaises(its.CancelledError):
+            stream.transform({"x": [4.0]})
+        del stream
+        self.assertEqual(token.used_bytes, 0)

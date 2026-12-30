@@ -1,0 +1,257 @@
+//! 选列顺序决定差分列次序；检测结果则按输入列次序追加。未选列保留原位。
+
+use super::{Preprocessor, invalid};
+use crate::error;
+use its_core::{Error, MemoryPermit};
+use its_preprocess::{CleanStep, Cleaned, DifferenceInfo, Point, Transform};
+use pyo3::{
+    prelude::*,
+    types::{PyDict, PyFloat, PyInt, PyList},
+};
+use std::time::Instant;
+
+pub(super) struct Batch {
+    pub inputs: Vec<Vec<Option<f64>>>,
+    pub times: Option<Vec<i64>>,
+    pub rows: usize,
+    _permit: MemoryPermit,
+}
+
+pub(super) enum Output {
+    Causal(Vec<Point>, Option<DifferenceInfo>),
+    Clean(Cleaned, usize),
+}
+
+pub(super) struct Frame<'py> {
+    values: Bound<'py, PyDict>,
+    missing: Bound<'py, PyDict>,
+}
+
+fn shape() -> PyErr {
+    error(Error::new(
+        "invalid_shape",
+        "data",
+        "its-python.preprocess",
+        "需要已选列和等长、非空的数值列表，时间长度须与行数相同",
+    ))
+}
+
+fn number(value: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_exact_instance_of::<PyFloat>() || value.is_exact_instance_of::<PyInt>() {
+        return value.extract().map(Some).map_err(|_| shape());
+    }
+    Err(shape())
+}
+
+fn missing(value: Option<f64>) -> bool {
+    value.is_none_or(f64::is_nan)
+}
+
+impl Preprocessor {
+    pub(super) fn snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyDict>,
+        times: Option<&Bound<'py, PyList>>,
+    ) -> PyResult<(Frame<'py>, Batch)> {
+        let start = Instant::now();
+        let ctx = &self.token.ctx;
+        let first = data.get_item(&self.columns[0])?.ok_or_else(shape)?;
+        let rows = first.cast::<PyList>().map_err(|_| shape())?.len();
+        if rows == 0 || times.is_some_and(|t| t.len() != rows) {
+            return Err(shape());
+        }
+        let count = self.columns.len();
+        let mut slots = count.saturating_mul(rows);
+        for i in 0..count {
+            slots = slots.saturating_add(self.progress.prefix(i).len());
+        }
+        let bytes = slots
+            .saturating_mul(size_of::<Option<f64>>())
+            .saturating_add(count.saturating_mul(size_of::<Vec<Option<f64>>>()))
+            .saturating_add(times.map_or(0, |t| t.len().saturating_mul(size_of::<i64>())));
+        let permit = ctx.reserve(bytes).map_err(error)?;
+        let times = times
+            .map(|t| t.extract::<Vec<i64>>().map_err(|_| shape()))
+            .transpose()?;
+        let frame = Frame {
+            values: data.copy()?,
+            missing: PyDict::new(py),
+        };
+        let difference = matches!(
+            self.plan.steps()[0],
+            CleanStep::Causal(Transform::Difference { .. })
+        );
+        for (key, column) in data.iter() {
+            let name: String = key.extract().map_err(|_| shape())?;
+            let list = column.cast::<PyList>().map_err(|_| shape())?;
+            if name.is_empty() || list.len() != rows {
+                return Err(shape());
+            }
+            let selected = self.columns.contains(&name);
+            if !selected || difference {
+                frame.values.set_item(&key, list.get_slice(0, rows))?;
+            }
+            if !selected {
+                let mask = PyList::empty(py);
+                for value in list.iter() {
+                    mask.append(missing(number(&value)?))?;
+                }
+                frame.missing.set_item(key, mask)?;
+            } else {
+                // 预占原列顺序，结果写回时不因选择顺序重排。
+                frame.missing.set_item(key, py.None())?;
+            }
+        }
+        let mut inputs = Vec::with_capacity(count);
+        for (i, name) in self.columns.iter().enumerate() {
+            let column = data.get_item(name)?.ok_or_else(shape)?;
+            let list = column.cast::<PyList>().map_err(|_| shape())?;
+            let prefix = self.progress.prefix(i);
+            let mut input = Vec::with_capacity(prefix.len() + rows);
+            input.extend(prefix.iter().map(|x| x.map(f64::from_bits)));
+            for (row, value) in list.iter().enumerate() {
+                if row.is_multiple_of(1024) {
+                    ctx.check().map_err(error)?;
+                }
+                input.push(number(&value)?);
+            }
+            inputs.push(input);
+        }
+        self.token
+            .record_copy("preprocess_columns", bytes, start.elapsed());
+        Ok((
+            frame,
+            Batch {
+                inputs,
+                times,
+                rows,
+                _permit: permit,
+            },
+        ))
+    }
+}
+
+impl<'py> Frame<'py> {
+    fn fresh(&self, name: &str) -> PyResult<()> {
+        if self.values.contains(name)? {
+            return Err(error(invalid("columns", "结果列与已有列重名")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        py: Python<'py>,
+        columns: &[String],
+        outputs: &[Output],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let result = PyDict::new(py);
+        let original = PyDict::new(py);
+        let filled = PyDict::new(py);
+        let details = PyDict::new(py);
+        for (name, output) in columns.iter().zip(outputs) {
+            match output {
+                Output::Causal(points, difference) => {
+                    let before = PyList::new(py, points.iter().map(|p| p.original_missing))?;
+                    original.set_item(name, &before)?;
+                    filled.set_item(name, PyList::new(py, points.iter().map(|p| p.filled))?)?;
+                    let target = if let Some(info) = difference {
+                        self.fresh(&info.differenced_column)?;
+                        self.missing
+                            .set_item(name, before.get_slice(0, points.len()))?;
+                        details.set_item(name, difference_info(py, info)?)?;
+                        &info.differenced_column
+                    } else {
+                        name
+                    };
+                    self.values
+                        .set_item(target, PyList::new(py, points.iter().map(|p| p.value))?)?;
+                    self.missing.set_item(
+                        target,
+                        PyList::new(py, points.iter().map(|p| missing(p.value)))?,
+                    )?;
+                }
+                Output::Clean(clean, skip) => {
+                    let values = &clean.values()[*skip..];
+                    self.values
+                        .set_item(name, PyList::new(py, values.iter().copied())?)?;
+                    self.missing
+                        .set_item(name, PyList::new(py, values.iter().copied().map(missing))?)?;
+                    original.set_item(
+                        name,
+                        PyList::new(py, clean.original_missing()[*skip..].iter().copied())?,
+                    )?;
+                    filled.set_item(
+                        name,
+                        PyList::new(py, clean.filled()[*skip..].iter().copied())?,
+                    )?;
+                }
+            }
+        }
+        match &outputs[0] {
+            Output::Causal(_, Some(info)) => {
+                let summary = PyDict::new(py);
+                summary.set_item("difference_order", info.difference_order)?;
+                summary.set_item("seasonal_difference", info.seasonal_difference)?;
+                summary.set_item("seasonal_periods", info.seasonal_periods)?;
+                summary.set_item("total_columns", columns.len())?;
+                summary.set_item("successful_difference", details.len())?;
+                let info = PyDict::new(py);
+                info.set_item("columns", details)?;
+                info.set_item("summary", summary)?;
+                result.set_item("info", info)?;
+            }
+            Output::Clean(clean, _) if !clean.detections().is_empty() => {
+                for key in self.values.keys().iter() {
+                    let name = key.extract::<String>()?;
+                    let Some(i) = columns.iter().position(|s| *s == name) else {
+                        continue;
+                    };
+                    let Output::Clean(clean, _) = &outputs[i] else {
+                        unreachable!()
+                    };
+                    let detection = &clean.detections()[0];
+                    let flag = format!("{name}_outlier_flag");
+                    let score = format!("{name}_outlier_score");
+                    self.fresh(&flag)?;
+                    self.fresh(&score)?;
+                    self.values
+                        .set_item(&flag, PyList::new(py, detection.flags.iter().copied())?)?;
+                    self.values
+                        .set_item(&score, PyList::new(py, detection.scores.iter().copied())?)?;
+                    self.missing.set_item(
+                        flag,
+                        PyList::new(py, std::iter::repeat_n(false, detection.flags.len()))?,
+                    )?;
+                    self.missing.set_item(
+                        score,
+                        PyList::new(py, detection.scores.iter().map(|x| x.is_nan()))?,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        result.set_item("values", self.values)?;
+        result.set_item("missing", self.missing)?;
+        result.set_item("original_missing", original)?;
+        result.set_item("filled", filled)?;
+        Ok(result)
+    }
+}
+
+fn difference_info<'py>(py: Python<'py>, info: &DifferenceInfo) -> PyResult<Bound<'py, PyDict>> {
+    let details = PyDict::new(py);
+    details.set_item("original_column", &info.original_column)?;
+    details.set_item("differenced_column", &info.differenced_column)?;
+    details.set_item("difference_order", info.difference_order)?;
+    details.set_item("seasonal_difference", info.seasonal_difference)?;
+    details.set_item("seasonal_periods", info.seasonal_periods)?;
+    details.set_item("original_length", info.original_length)?;
+    details.set_item("differenced_length", info.differenced_length)?;
+    details.set_item("lost_observations", info.lost_observations)?;
+    Ok(details)
+}
