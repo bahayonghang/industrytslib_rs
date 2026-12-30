@@ -13,7 +13,7 @@ from importlib.metadata import distribution, version
 from pathlib import Path
 from zipfile import ZipFile
 
-from bindings import CLIENT, FEATURES, ISSUE, command, exception_code, sources, summarize, validate_environment
+from bindings import CLIENT, FEATURES, ISSUE, command, exception_code, mask_digest, sources, summarize, validate_environment
 from build import sha256, source, toolchain
 from measure import HOST, PLATFORMS, describe, run
 from native import SDK_VERSION, evaluate, workload
@@ -133,6 +133,9 @@ def measure_case(payload, metadata, hardware, scratch):
         data, wall, peak = run([sys.executable, '-I', '-B', WORKER], payload, scratch=scratch, cwd=scratch)
         trial = json.loads(data, object_pairs_hook=_unique, parse_constant=_reject_number)
         fields = {'outputs', 'copies', 'exception_code', 'extension_sha256', 'compute_ns', 'call_ns', 'binding_ns'}
+        # 是否必须有掩码、掩码与独立参考是否一致，由 summarize 按规范 ID 判定。
+        if isinstance(trial, dict) and 'mask_sha256' in trial:
+            fields.add('mask_sha256')
         if sys.platform == 'win32':
             fields.add('process_peak_bytes')
         if not isinstance(trial, dict) or set(trial) != fields:
@@ -187,7 +190,7 @@ def collect(root, public, private, hardware, ids):
             measured['comparison_at'] = stamp
             if measured['exception_code'] != exception_code(name):
                 raise ValueError('绑定未触发指定的拒绝异常')
-            perf = summarize(measured, *workload(branch, case['inputs']))
+            perf = summarize(measured, *workload(branch, case['inputs']), masks=mask_digest(name, case))
         except (RuntimeError, OSError, ValueError, OverflowError) as exc:
             # 子进程的 stderr 由 measure.run 脱敏；其它异常也不能泄露受控值。
             reason = str(exc) if isinstance(exc, RuntimeError) else f'{type(exc).__name__}，诊断摘要 {digest(str(exc))}'

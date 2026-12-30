@@ -123,6 +123,11 @@ def exercise(name, branch, inputs, *, token, package, scratch):
         restored[key] != actual[key] for key in ("original_missing", "filled")
     ):
         raise AssertionError(f"{name}/{branch} 重载后数值、列序、掩码或差分统计不同")
+    # 只记录实际掩码；由父进程根据冻结输入和上游输出独立推导真值。
+    original, filled = actual["original_missing"], actual["filled"]
+    if list(original) != options["columns"] or list(filled) != options["columns"]:
+        raise AssertionError("所选列与原始缺失、填补掩码的列序不符")
+    output["masks"] = [[key, original[key], filled[key]] for key in original]
     try:
         if online:
             bad = {key: [inf] for key in options["columns"]}

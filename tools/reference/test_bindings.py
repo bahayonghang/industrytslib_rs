@@ -53,7 +53,7 @@ class BindingTests(unittest.TestCase):
         ids = set(inventory())
         index = load(root / 'issues/15.json')
         measured = load(root / 'runs/15.json')
-        row = next(r for r in index['records'] if r['scenario'] == 'synthetic')
+        row = next(r for r in index['records'] if r['scenario'] == 'synthetic' and r['task'] == 'preprocess')
         case = measured['items'][row['id']][row['branch']]
         trial = case['trials'][1]
         with tempfile.TemporaryDirectory() as directory:
@@ -62,6 +62,7 @@ class BindingTests(unittest.TestCase):
             for target, field, substitute, message in (
                 (trial, 'extension_sha256', row['input_sha256'], '加载的扩展不同'),
                 (trial, 'exception_code', 'cancelled', '各次实测'),
+                (trial, 'mask_sha256', row['input_sha256'], '掩码'),
                 (case, 'outputs', {'values': [0]}, '实际结果摘要'),
             ):
                 with self.subTest(field=field):
@@ -71,6 +72,26 @@ class BindingTests(unittest.TestCase):
                     target[field] = original
                     with self.assertRaisesRegex(ValueError, message):
                         verify(path, ids, frozen=root)
+
+    def test_every_preprocess_trial_proves_original_and_filled_masks(self):
+        from evidence import digest
+
+        root = ROOT / 'evidence'
+        reference = load(root / 'references/synthetic.json')['items']
+        actual = load(root / 'runs/15.json')['items']
+        for name, branches in actual.items():
+            if not name.startswith('direct:preprocess:'):
+                continue
+            for branch, measured in branches.items():
+                with self.subTest(name=name, branch=branch):
+                    case = reference[name][branch]
+                    before = case['inputs']['missing']
+                    after = case['outputs']['missing']
+                    expected = []
+                    for col in case['inputs']['parameters']['columns']:
+                        filled = [v and not after[col][i] for i, v in enumerate(before[col])]
+                        expected.append([col, before[col], filled])
+                    self.assertEqual([t['mask_sha256'] for t in measured['trials']], [digest(expected)] * 3)
 
     def test_sources_pair_fixed_and_seasonal_branches_without_counting_auto(self):
         from bindings import sources

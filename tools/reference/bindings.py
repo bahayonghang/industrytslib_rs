@@ -168,7 +168,21 @@ def _check_copies(copies):
             raise ValueError('绑定复制次数、字节数或耗时不符')
 
 
-def summarize(measured, units, unit):
+def mask_digest(name, case):
+    """每个预处理分支只执行一步。原来缺失且变成有效数值才算填补。"""
+    if not name.startswith('direct:preprocess:'):
+        return None
+    inputs = case['inputs']
+    masks = []
+    for column in inputs['parameters']['columns']:
+        before = inputs['missing'][column]
+        after = case['outputs']['missing'][column]
+        filled = [old and not new for old, new in zip(before, after, strict=True)]
+        masks.append([column, before, filled])
+    return digest(masks)
+
+
+def summarize(measured, units, unit, *, masks):
     """保留一份原始输出，另外两次用逐次输出摘要复核；计量不参与确定性比较。"""
     trials = measured.get('trials')
     if (
@@ -182,15 +196,19 @@ def summarize(measured, units, unit):
     hardware = measured['hardware']
     result = digest(measured['outputs'])
     columns = {k: [] for k in ('wall_ns', 'peak_bytes', 'call_ns', 'binding_ns', 'compute_ns', 'copies')}
+    fields = columns.keys() | {'result_sha256', 'exception_code', 'extension_sha256'}
+    if masks is not None:
+        fields.add('mask_sha256')
     for trial in trials:
         if (
             not isinstance(trial, dict)
-            or set(trial) != columns.keys() | {'result_sha256', 'exception_code', 'extension_sha256'}
+            or set(trial) != fields
+            or trial.get('mask_sha256') != masks
             or trial['result_sha256'] != result
             or trial['exception_code'] != measured['exception_code']
             or trial['extension_sha256'] != hardware['binary_sha256']
         ):
-            raise ValueError('绑定各次实测的结果、异常或加载的扩展不同')
+            raise ValueError('绑定各次实测的结果、掩码、异常或加载的扩展不同')
         for field, values in columns.items():
             values.append(trial[field])
     return dict(**hardware, **columns, **statistics(columns['wall_ns'], units, unit), receipt_sha256=digest(measured))
@@ -199,7 +217,7 @@ def summarize(measured, units, unit):
 def validate_run(book, row, ref, measured):
     name, branch, scenario = key(row)
     status, error = evaluate(book, name, branch, scenario, ref, measured['outputs'], row['comparison_at'])
-    performance = summarize(measured, *workload(branch, ref['inputs']))
+    performance = summarize(measured, *workload(branch, ref['inputs']), masks=mask_digest(name, ref))
     if (
         measured.get('platform') != row['platform']
         or digest(performance) != digest(row['performance'])

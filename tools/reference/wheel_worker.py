@@ -17,7 +17,7 @@ def main():
     with extension.open('rb') as stream:
         checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from evidence import _reject_number, _unique, encode
+    from evidence import _reject_number, _unique, digest, encode
     from freeze import DL, RIDGE
 
     request = json.load(sys.stdin.buffer, object_pairs_hook=_unique, parse_constant=_reject_number)
@@ -41,6 +41,8 @@ def main():
     binding_ns = call_ns - token.compute_ns - sum(item['ns'] for item in copies.values())
     record = dict(outputs=outputs, exception_code=code, copies=copies, call_ns=call_ns,
                   compute_ns=token.compute_ns, binding_ns=binding_ns, extension_sha256=checksum)
+    if name.startswith('direct:preprocess:'):
+        record['mask_sha256'] = digest(outputs.pop('masks'))
     if sys.platform == 'win32':
         # 虚拟环境的 python.exe 可能只是重定向器；取实际加载扩展的当前进程。
         import ctypes
