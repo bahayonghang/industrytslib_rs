@@ -3,6 +3,7 @@ from typing import Never, NotRequired, Protocol, Self, TypedDict, Unpack, overlo
 
 import numpy as np
 from numpy.typing import NDArray
+from polars import DataFrame as _DataFrame
 
 from . import CancelToken
 
@@ -110,7 +111,7 @@ class Dataset:
     @overload
     @staticmethod
     def from_polars(
-        frame: _Stream,
+        frame: _DataFrame,
         *,
         time: str,
         columns: _Names,
@@ -123,7 +124,7 @@ class Dataset:
     @overload
     @staticmethod
     def from_polars(
-        frame: _Stream,
+        frame: _DataFrame,
         *,
         time: str,
         columns: _Names,
