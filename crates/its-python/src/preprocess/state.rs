@@ -1,9 +1,12 @@
 //! 每个测点独占历史；整批成功后才用新状态替换旧状态。
 
 use super::{Preprocessor, config::Settings, invalid};
-use its_core::{Error, MemoryPermit, RunContext};
+use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_preprocess::{CleanStep, ColumnState, Mode, Transform};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +31,36 @@ struct Checkpoint<S, C, H> {
     step: S,
     columns: C,
     progress: H,
+    digest: [u8; 32],
+}
+
+struct Sink<F>(F);
+
+impl<F: FnMut(&[u8])> std::io::Write for Sink<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// 列顺序和逐列历史必须一起核对；按反序列化后的值计算，避免依赖 JSON 空白和键序。
+fn digest(
+    mode: Mode,
+    step: &CleanStep,
+    columns: &[String],
+    progress: &Progress,
+) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        Sink(|bytes: &[u8]| hash.update(bytes)),
+        &(VERSION, mode, step, columns, progress),
+    )
+    .map_err(|_| damaged())?;
+    Ok(hash.finalize().into())
 }
 
 fn damaged() -> Error {
@@ -80,6 +113,17 @@ impl Progress {
         }
     }
 
+    pub(super) fn resident_bytes(&self) -> Result<usize, Error> {
+        let mut bytes = self.columns.capacity() * size_of::<History>();
+        for history in &self.columns {
+            bytes += match history {
+                History::Native(state) => state.resident_bytes(self.rows).map_err(|_| damaged())?,
+                History::Prefix(tail) => tail.capacity() * size_of::<Option<u64>>(),
+            };
+        }
+        Ok(bytes)
+    }
+
     fn validate(&self, mode: Mode, step: &CleanStep, count: usize) -> Result<(), Error> {
         if self.rows == 0 && self.columns.is_empty() {
             return Ok(());
@@ -89,12 +133,7 @@ impl Progress {
         }
         for history in &self.columns {
             let valid = match (history, step) {
-                (History::Native(state), CleanStep::Causal(t)) => {
-                    state.transform() == t
-                        && state
-                            .difference_info("")
-                            .is_none_or(|d| d.original_length == self.rows)
-                }
+                (History::Native(state), CleanStep::Causal(t)) => state.transform() == t,
                 (
                     History::Prefix(tail),
                     CleanStep::Linear { .. }
@@ -142,33 +181,29 @@ impl Preprocessor {
     pub(super) fn save(&self, ctx: &RunContext) -> Result<(Vec<u8>, MemoryPermit), Error> {
         let step = &self.plan.steps()[0];
         let snapshot = Checkpoint {
-            version: 1,
+            version: VERSION,
             mode: self.mode,
             step,
             columns: &self.columns,
             progress: &self.progress,
+            digest: digest(self.mode, step, &self.columns, &self.progress)?,
         };
-        let bytes = history_bytes(step, self.columns.len(), self.progress.rows)?;
-        let names = self.columns.iter().map(|s| s.len() + 3).sum::<usize>();
-        let weights = match step {
-            CleanStep::Causal(Transform::Weighted { weights }) => size_of_val(weights.as_slice()),
-            _ => 0,
-        };
-        // 控制字符最多转义为六字节；序列化数值按十进制最宽表示预留。
-        let capacity = bytes
-            .saturating_add(weights)
-            .saturating_mul(4)
-            .saturating_add(names.saturating_mul(6))
-            .saturating_add(512);
+        // 按实际编码长度一次分配，不按累计行数推测当前窗口大小。
+        let mut capacity = 0usize;
+        serde_json::to_writer(Sink(|bytes: &[u8]| capacity += bytes.len()), &snapshot)
+            .map_err(|_| damaged())?;
         let permit = ctx.reserve(capacity)?;
         let mut output = Vec::with_capacity(capacity);
         serde_json::to_writer(&mut output, &snapshot).map_err(|_| damaged())?;
         Ok((output, permit))
     }
 
-    pub(super) fn restore(ctx: &RunContext, bytes: &[u8]) -> Result<(Settings, Progress), Error> {
-        let _decode = ctx.reserve(bytes.len().saturating_mul(16))?;
-        let snapshot: Checkpoint<CleanStep, Vec<String>, Progress> =
+    pub(super) fn restore(
+        ctx: &RunContext,
+        bytes: &[u8],
+    ) -> Result<(Settings, Progress, MemoryPermit), Error> {
+        let decode = ctx.reserve(bytes.len().saturating_mul(16))?;
+        let Object(snapshot): Object<Checkpoint<CleanStep, Vec<String>, Progress>> =
             serde_json::from_slice(bytes).map_err(|_| damaged())?;
         let Checkpoint {
             version,
@@ -176,8 +211,9 @@ impl Preprocessor {
             step,
             columns,
             progress,
+            digest: expected,
         } = snapshot;
-        if version != 1 {
+        if version != VERSION || digest(mode, &step, &columns, &progress)? != expected {
             return Err(damaged());
         }
         // 无效窗宽必须先经计划校验，不能在解析状态时直接做 window - 1。
@@ -188,17 +224,17 @@ impl Preprocessor {
             return Err(damaged());
         }
         progress.validate(mode, &step, columns.len())?;
-        let names = columns
-            .iter()
-            .map(|s| size_of::<String>() + s.len())
-            .sum::<usize>();
+        let history = progress.resident_bytes()?;
+        let names = columns.capacity() * size_of::<String>()
+            + columns.iter().map(String::capacity).sum::<usize>();
         let weights = match &step {
             CleanStep::Causal(Transform::Weighted { weights }) => {
                 weights.capacity() * size_of::<f64>()
             }
             _ => 0,
         };
-        let permit = ctx.reserve(names + weights + size_of::<CleanStep>())?;
+        let mut permit = ctx.resize(decode, names + weights + size_of::<CleanStep>() + history)?;
+        let history = permit.split_off(history)?;
         Ok((
             Settings {
                 mode,
@@ -207,6 +243,7 @@ impl Preprocessor {
                 permit,
             },
             progress,
+            history,
         ))
     }
 }

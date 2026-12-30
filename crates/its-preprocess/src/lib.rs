@@ -2,6 +2,7 @@
 
 use its_core::Error;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
 mod clean;
 pub use clean::{CleanPlan, CleanStep, Cleaned, Mode, OnlineCleaner};
@@ -82,6 +83,18 @@ enum ColumnChange {
 }
 
 const VERSION: u32 = 1;
+
+// 普通 clone 可能把容量压到队列长度，下一次扩容会从非二次幂倍增，
+// 例如三行历史再接一行会分配六个位置，超过 requirements 为四行预留的空间。
+fn clone_capacity(len: usize) -> usize {
+    if len == 0 { 0 } else { len.next_power_of_two() }
+}
+
+fn clone_window<T: Copy>(values: &VecDeque<T>) -> VecDeque<T> {
+    let mut copy = VecDeque::with_capacity(clone_capacity(values.len()));
+    copy.extend(values.iter().copied());
+    copy
+}
 
 fn invalid(field: &'static str, reason: &'static str) -> Error {
     Error::new("invalid_preprocess", field, "its-preprocess", reason)
@@ -242,6 +255,25 @@ impl ColumnState {
         &self.0.transform
     }
 
+    /// 核对所属流的累计行数，并按实际容量计入状态本身、历史队列及自有权重。
+    pub fn resident_bytes(&self, rows: usize) -> Result<usize, Error> {
+        let history = match &self.0.history {
+            History::Simple(mean) => mean.storage(rows),
+            History::Weighted(mean) => mean.storage(rows),
+            History::Difference(diff) => diff.storage(rows),
+            History::Forward { last, filled } => (last.is_none() || *filled < rows).then_some(0),
+            History::Exponential(mean) => {
+                (rows > 0 || *mean == Exponential::default()).then_some(0)
+            }
+        }
+        .ok_or_else(|| invalid("rows", "历史状态与累计行数不符"))?;
+        let weights = match self.transform() {
+            Transform::Weighted { weights } => weights.capacity() * size_of::<f64>(),
+            _ => 0,
+        };
+        Ok(size_of::<Self>() + history + weights)
+    }
+
     /// 返回截至当前行的实际有效长度及损失行数，包含前面已处理的分块。
     pub fn difference_info(&self, column: &str) -> Option<DifferenceInfo> {
         match (self.transform(), &self.0.history) {
@@ -344,6 +376,46 @@ impl ColumnState {
                 diff.discard(*order)
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumed_window_stays_within_the_planned_capacity() {
+        let transform = Transform::weighted(5, None).unwrap();
+        let mut state = ColumnState::new(transform.clone()).unwrap();
+        for _ in 0..3 {
+            state.update(Some(1.)).unwrap();
+        }
+        let mut next = state.clone();
+        next.update(Some(1.)).unwrap();
+        assert!(next.resident_bytes(4).unwrap() <= transform.requirements(4).unwrap().1);
+    }
+
+    #[test]
+    fn moving_history_cannot_exceed_rows_but_can_restart_after_a_gap() {
+        for transform in [
+            Transform::Simple { window: 4 },
+            Transform::weighted(4, None).unwrap(),
+        ] {
+            let mut state = ColumnState::new(transform).unwrap();
+            let initial = state.resident_bytes(0).unwrap();
+            state.update(Some(1.)).unwrap();
+            state.update(Some(2.)).unwrap();
+            assert_eq!(state.resident_bytes(1).unwrap_err().field, "rows");
+            let allocated = state.resident_bytes(2).unwrap();
+            assert!(allocated >= initial + 2 * size_of::<f64>());
+            let encoded = serde_json::to_vec(&state).unwrap();
+            let restored: ColumnState = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(restored.resident_bytes(1).unwrap_err().field, "rows");
+            assert!(restored.resident_bytes(2).unwrap() >= initial + 2 * size_of::<f64>());
+            state.update(None).unwrap();
+            assert_eq!(state.resident_bytes(3).unwrap(), allocated);
+            assert_eq!(state.update(Some(4.)).unwrap().value, None);
         }
     }
 }

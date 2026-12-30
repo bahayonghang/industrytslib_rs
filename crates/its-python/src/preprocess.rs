@@ -43,27 +43,22 @@ struct Computed {
 }
 
 impl Preprocessor {
-    fn build(token: CancelToken, settings: Settings, progress: Progress) -> Result<Self, Error> {
+    fn build(
+        token: CancelToken,
+        settings: Settings,
+        progress: Progress,
+        history: MemoryPermit,
+    ) -> Result<Self, Error> {
         let Settings {
             mode,
             columns,
             step,
             permit,
         } = settings;
-        if columns.is_empty()
-            || columns
-                .iter()
-                .enumerate()
-                .any(|(i, name)| name.is_empty() || columns[..i].contains(name))
-        {
+        if !crate::buffer::valid_names(&columns, String::as_str) {
             return Err(invalid("columns", "所选列必须非空且不重复"));
         }
         let plan = CleanPlan::new(mode, vec![step])?;
-        let history = token.ctx.reserve(history_bytes(
-            &plan.steps()[0],
-            columns.len(),
-            progress.rows,
-        )?)?;
         Ok(Self {
             token,
             columns,
@@ -75,7 +70,7 @@ impl Preprocessor {
         })
     }
 
-    fn run(&self, ctx: &RunContext, batch: Batch) -> Result<Computed, Error> {
+    fn run(&self, ctx: &RunContext, mut batch: Batch) -> Result<Computed, Error> {
         let step = &self.plan.steps()[0];
         let count = self.columns.len();
         let online = self.mode == Mode::Online;
@@ -127,6 +122,9 @@ impl Preprocessor {
                     next.columns.push(state::prefix(step, &input));
                 }
                 let skip = self.progress.prefix(index).len();
+                let column = batch
+                    .permit
+                    .split_off(input.capacity() * size_of::<Option<f64>>())?;
                 let times = if matches!(
                     step,
                     CleanStep::Linear {
@@ -137,14 +135,15 @@ impl Preprocessor {
                         ..
                     }
                 ) {
-                    batch.times.as_deref()
+                    batch.times.as_deref().map(|axis| (axis, &batch.permit))
                 } else {
                     None
                 };
-                Output::Clean(self.plan.run(ctx, times, input)?, skip)
+                Output::Clean(self.plan.run_reserved(ctx, times, input, column)?, skip)
             };
             outputs.push(output);
         }
+        let history = ctx.resize(history, next.resident_bytes()?)?;
         Ok(Computed {
             next,
             history,
@@ -169,6 +168,7 @@ impl Preprocessor {
                 token.clone(),
                 Config::parse(ctx, &config)?,
                 Progress::default(),
+                ctx.reserve(0)?,
             )
         })
     }
@@ -213,8 +213,8 @@ impl Preprocessor {
         let saved = bytes.to_vec();
         token.record_copy("preprocess_state_input", bytes.len(), start.elapsed());
         compute(py, &token, |ctx| {
-            let (settings, progress) = Self::restore(ctx, &saved)?;
-            Self::build(token.clone(), settings, progress)
+            let (settings, progress, history) = Self::restore(ctx, &saved)?;
+            Self::build(token.clone(), settings, progress, history)
         })
     }
 }

@@ -14,7 +14,7 @@ pub(super) struct Batch {
     pub inputs: Vec<Vec<Option<f64>>>,
     pub times: Option<Vec<i64>>,
     pub rows: usize,
-    _permit: MemoryPermit,
+    pub permit: MemoryPermit,
 }
 
 pub(super) enum Output {
@@ -129,7 +129,7 @@ impl Preprocessor {
                 inputs,
                 times,
                 rows,
-                _permit: permit,
+                permit,
             },
         ))
     }

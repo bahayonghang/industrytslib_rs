@@ -250,14 +250,39 @@ impl CleanPlan {
         &self,
         ctx: &RunContext,
         times: Option<&[i64]>,
+        values: Vec<Option<f64>>,
+    ) -> Result<Cleaned, Error> {
+        self.run_batch(ctx, times, values, None)
+    }
+
+    /// 接收已计费的整列及其许可。共享时间轴只借用，调用者须同时持有其许可。
+    pub fn run_reserved(
+        &self,
+        ctx: &RunContext,
+        times: Option<(&[i64], &MemoryPermit)>,
+        values: Vec<Option<f64>>,
+        permit: MemoryPermit,
+    ) -> Result<Cleaned, Error> {
+        if times.is_some_and(|(axis, held)| held.bytes_in(ctx) < size_of_val(axis)) {
+            return Err(invalid("times", "时间轴未在当前上下文中取得足额许可"));
+        }
+        self.run_batch(ctx, times.map(|(axis, _)| axis), values, Some(permit))
+    }
+
+    fn run_batch(
+        &self,
+        ctx: &RunContext,
+        times: Option<&[i64]>,
         mut values: Vec<Option<f64>>,
+        input: Option<MemoryPermit>,
     ) -> Result<Cleaned, Error> {
         ctx.check()?;
         let rows = values.len();
         if rows == 0 || times.is_some_and(|t| t.len() != rows) {
             return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
         }
-        let (mut permit, detectors) = self.reserve_batch(ctx, rows, values.capacity(), times)?;
+        let (mut permit, detectors) =
+            self.reserve_batch(ctx, rows, values.capacity(), times, input)?;
         let mut detections = Vec::with_capacity(detectors);
         let mut original_missing = Vec::with_capacity(rows);
         let mut filled = vec![false; rows];

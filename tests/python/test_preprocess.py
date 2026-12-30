@@ -125,6 +125,34 @@ class PreprocessTests(unittest.TestCase):
                 actual = its.preprocess(name, {"x": [4.0, None]}, window_size=width, **params)
                 self.assertEqual(actual["values"]["x"], [4.0 if width == 1 else None, None])
 
+    def test_linear_snapshot_transfers_columns_and_shares_one_time_axis(self):
+        for rows, names, budget, timed in (
+            (100_000, ["x"], 2 << 20, False),
+            (50_000, ["x", "y"], 2304 << 10, True),
+        ):
+            with self.subTest(timed=timed):
+                token = its.CancelToken(memory_bytes=budget)
+                stream = its.Preprocessor(
+                    "impute_linear", columns=names, online=False, token=token,
+                    missing_threshold=1.0, consider_trend=timed, limit_direction="both",
+                )
+                resident = token.used_bytes
+                data = {name: [0.0, None, 2.0, 3.0] * (rows // 4) for name in names}
+                result = stream.transform(data, times=list(range(rows)) if timed else None)
+                for name in names:
+                    self.assertEqual(result["values"][name][-4:], [0.0, 1.0, 2.0, 3.0])
+                    self.assertEqual(result["original_missing"][name][-4:], [False, True, False, False])
+                    self.assertEqual(result["filled"][name][-4:], [False, True, False, False])
+                    self.assertFalse(any(result["missing"][name]))
+                self.assertEqual(token.used_bytes, resident)
+        tight = its.CancelToken(memory_bytes=1_700_000)
+        with self.assertRaises(its.ResourceError):
+            its.preprocess(
+                "impute_linear", {"x": [1.0] * 100_000}, online=False, token=tight,
+                missing_threshold=1.0, consider_trend=False, limit_direction="both",
+            )
+        self.assertEqual(tight.used_bytes, 0)
+
     def test_time_axis_is_not_row_number_and_null_is_not_nan(self):
         params = {"missing_threshold": 1.0, "limit_direction": "both"}
         data = {"x": [0.0, None, 9.0, None], "other": [None, math.nan, 7.0, 9.0]}
@@ -308,6 +336,52 @@ class PreprocessTests(unittest.TestCase):
                 its.Preprocessor.loads(state)
         with self.assertRaises(its.IndustryTSError):
             its.Preprocessor("impute_forward_fill", columns=["x", "x"])
+
+    def test_checkpoint_rejects_reordered_columns_and_histories(self):
+        stream = its.Preprocessor("impute_forward_fill", columns=["a", "b"])
+        stream.transform({"a": [1.0], "b": [2.0]})
+        saved = stream.dumps()
+        for field in ("columns", "progress"):
+            with self.subTest(field=field):
+                state = json.loads(saved)
+                target = state if field == "columns" else state["progress"]
+                target["columns"].reverse()
+                with self.assertRaises(its.ConfigurationError) as err:
+                    its.Preprocessor.loads(json.dumps(state).encode())
+                self.assertEqual(err.exception.field, "state")
+        resumed = its.Preprocessor.loads(saved)
+        self.assertEqual(resumed.transform({"b": [None], "a": [None]})["values"], {"b": [2.0], "a": [1.0]})
+
+    def test_average_checkpoint_checks_rows_and_charges_retained_history(self):
+        for method in ("simple", "weighted"):
+            with self.subTest(method=method):
+                stream = its.Preprocessor(
+                    "smooth_moving_average", columns=["x"], method=method, window_size=2050
+                )
+                stream.transform({"x": [2.0] * 2049})
+                saved = stream.dumps()
+                token = its.CancelToken()
+                for rows in (1, 2050):
+                    with self.subTest(rows=rows):
+                        state = json.loads(saved)
+                        state["progress"]["rows"] = rows
+                        with self.assertRaises(its.ConfigurationError) as err:
+                            its.Preprocessor.loads(json.dumps(state).encode(), token=token)
+                        self.assertEqual(err.exception.field, "state")
+                        self.assertEqual(token.used_bytes, 0)
+                full = its.Preprocessor.loads(saved, token=token)
+                retained = token.used_bytes
+                self.assertAlmostEqual(full.transform({"x": [2.0]})["values"]["x"][0], 2.0)
+                del full
+                self.assertEqual(token.used_bytes, 0)
+
+                # 缺失会清空窗口；累计行数仍在增长，重载时不应为已经丢弃的历史付费。
+                stream.transform({"x": [None]})
+                empty = its.Preprocessor.loads(stream.dumps(), token=token)
+                self.assertGreaterEqual(retained - token.used_bytes, 2049 * 8)
+                self.assertEqual(empty.transform({"x": [2.0]})["values"]["x"], [None])
+                del empty
+                self.assertEqual(token.used_bytes, 0)
 
     def test_checkpoint_transfer_is_charged_and_limited_before_decode(self):
         token = its.CancelToken()

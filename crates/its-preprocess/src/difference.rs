@@ -17,13 +17,24 @@ pub struct DifferenceInfo {
     pub lost_observations: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Difference {
     levels: VecDeque<Option<f64>>,
     seasonal: VecDeque<Option<f64>>,
     rows: usize,
     valid: usize,
+}
+
+impl Clone for Difference {
+    fn clone(&self) -> Self {
+        Self {
+            levels: crate::clone_window(&self.levels),
+            seasonal: crate::clone_window(&self.seasonal),
+            rows: self.rows,
+            valid: self.valid,
+        }
+    }
 }
 
 pub(super) fn lag(period: Option<usize>) -> usize {
@@ -43,6 +54,12 @@ fn subtract(a: Option<f64>, b: Option<f64>) -> Result<Option<f64>, Error> {
 }
 
 impl Difference {
+    pub(super) fn storage(&self, rows: usize) -> Option<usize> {
+        (self.rows == rows).then_some(
+            (self.levels.capacity() + self.seasonal.capacity()) * size_of::<Option<f64>>(),
+        )
+    }
+
     pub(super) fn matches(&self, order: usize, period: Option<usize>) -> bool {
         let ready = self.rows.saturating_sub(order);
         period != Some(0)
