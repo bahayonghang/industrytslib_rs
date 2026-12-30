@@ -199,6 +199,22 @@ fn duplicate_proposals_transfer_their_reservation_to_the_session() {
     let invalid = run("fixed_population", &input, &ctx).unwrap_err();
     assert_eq!(invalid.field, "survivor_count");
     input["survivor_count"] = json!(2);
+    let tight = ctx.peak_bytes() - 1;
+    let err = replay("fixed_population", &input, tight).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    // 额度能解码但不足以构造提议。已知非法的配置不能被后续工作区错误遮蔽。
+    for (name, value, code, field) in [
+        ("tol_g", -1, "invalid_constraint", "G"),
+        ("tol_h", -1, "invalid_constraint", "H"),
+        ("survivor_count", 0, "invalid_config", "survivor_count"),
+        ("survivor_count", 1025, "invalid_config", "survivor_count"),
+    ] {
+        let original = input[name].take();
+        input[name] = json!(value);
+        let err = replay("fixed_population", &input, tight).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), (code, field));
+        input[name] = original;
+    }
     let output = replay("fixed_population", &input, ctx.peak_bytes()).unwrap();
     assert_eq!(output["evaluated_rows"], json!([0, 1]));
     assert_eq!(output["pareto_rows"], json!([0]));

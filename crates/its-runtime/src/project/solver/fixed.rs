@@ -56,6 +56,9 @@ impl Fixed {
                 "初代不能为空，X/F/G/H 须与种群逐行对应",
             ));
         }
+        if !(1..=pop_size).contains(&self.survivor_count) {
+            return Err(invalid("survivor_count", "生存数量须在原始初代范围内"));
+        }
         let mut modes = [None; 2];
         for name in &self.selection_types {
             let (slot, mode) = match name.as_str() {
@@ -77,6 +80,7 @@ impl Fixed {
         let mut spec = problem("fixed_population", bounds, &self.directions)?;
         spec.g.push(Constraint::new("G", "", self.tol_g, 1.));
         spec.h.push(Constraint::new("H", "", self.tol_h, 1.));
+        spec.validate()?;
 
         let _sources = reserve_rows(ctx, pop_size, size_of::<usize>())?;
         let proposals = reserve_rows(
@@ -87,7 +91,7 @@ impl Fixed {
         let mut solver = Nsga2::new(pop_size);
         let points = self.x.iter().map(|x| x.map(Gene::Real).into()).collect();
         let rows = solver.fix_initial(&spec, points)?;
-        if !(1..=rows.len()).contains(&self.survivor_count) {
+        if self.survivor_count > rows.len() {
             return Err(invalid("survivor_count", "生存数量须在去重后的初代范围内"));
         }
         let mut session =
