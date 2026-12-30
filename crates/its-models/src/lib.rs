@@ -13,6 +13,10 @@ pub mod dlinear;
 mod payload;
 #[cfg(feature = "ridge")]
 pub mod ridge;
+#[cfg(any(feature = "ridge", feature = "dlinear"))]
+mod score;
+#[cfg(any(feature = "ridge", feature = "dlinear"))]
+pub use score::SquaredErrorSum;
 
 const MANIFEST: &str = "manifest.json";
 

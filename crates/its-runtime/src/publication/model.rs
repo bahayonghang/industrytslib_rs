@@ -6,17 +6,17 @@ use std::num::Saturating as Count;
 use std::path::Path;
 
 use its_core::{Error, MemoryPermit, Object, RunContext};
-use its_models::PackagePin;
 #[cfg(feature = "dlinear")]
 use its_models::dlinear::{Config, DLinear, FlatPrediction, InferencePackage, workspace};
 #[cfg(feature = "ridge")]
 use its_models::ridge::{RidgeModel, Structure, Values};
+use its_models::{PackagePin, SquaredErrorSum};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Hash, score::Score};
+use super::Hash;
 
-pub(super) fn invalid(field: &str, reason: &str) -> Error {
+fn invalid(field: &str, reason: &str) -> Error {
     Error::new("invalid_publication", field, "publication", reason)
 }
 
@@ -337,15 +337,14 @@ impl Contract {
         if (input.len() / axes.history).checked_mul(axes.future) != Some(target.len()) {
             return Err(invalid("target", "验证目标与批次、预测步或通道不匹配"));
         }
-        let mut best: Option<(Score, Best<'a>)> = None;
+        let mut best: Option<(SquaredErrorSum, Best<'a>)> = None;
         for (run_id, model) in candidates {
             ctx.check()?;
             if run_id.trim().is_empty() {
                 return Err(invalid("run_id", "来源运行标识不能为空"));
             }
             let forecast = model.predict(self, input, ctx)?;
-            let score = Score::compute(forecast.values(), target, ctx)?;
-            let mse = score.mean(target.len())?;
+            let (score, mse) = SquaredErrorSum::measure(forecast.values(), target, ctx)?;
             if best.as_ref().is_none_or(|(previous, _)| score < *previous) {
                 best = Some((
                     score,

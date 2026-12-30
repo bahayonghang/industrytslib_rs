@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 mod acceptance;
 mod journal;
 mod model;
-mod score;
 
 pub use acceptance::verify;
 pub use journal::Revision;

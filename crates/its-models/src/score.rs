@@ -3,14 +3,17 @@
 
 use its_core::{Error, RunContext};
 
-use super::model::invalid;
+fn invalid(field: &str, reason: &str) -> Error {
+    Error::new("invalid_score", field, "squared_error", reason)
+}
 
 // 每个有限 f64 都是 2^-1074 的整数倍，整数部分最多 2098 位。
 // 差的平方最多 4198 位，再为样本数留一个机器字。
 const WORDS: usize = (4198 + usize::BITS as usize).div_ceil(64);
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Score([u64; WORDS]);
+/// 预测值与目标值的精确平方误差和。只有目标数相同，平方和的次序才等于均方误差的次序。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SquaredErrorSum([u64; WORDS]);
 
 // 返回带符号的有效位和相对 2^-1074 的左移量。非正规数没有隐含的最高位。
 fn parts(value: f64) -> (i128, usize) {
@@ -35,13 +38,15 @@ fn add(words: &mut [i128; WORDS], product: i128, shift: usize) {
     words[first + 2] += sign * (rest >> 64) as i128;
 }
 
-impl Score {
-    pub(super) fn compute(
+impl SquaredErrorSum {
+    /// 同时返回可排序的平方和与按实际目标数计算的均方误差。
+    pub fn measure(
         prediction: &[f64],
         target: &[f64],
         ctx: &RunContext,
-    ) -> Result<Self, Error> {
-        if prediction.len() != target.len() {
+    ) -> Result<(Self, f64), Error> {
+        ctx.check()?;
+        if target.is_empty() || prediction.len() != target.len() {
             return Err(invalid("prediction", "验证预测与目标形状不匹配"));
         }
         let mut words = [0i128; WORDS];
@@ -69,10 +74,13 @@ impl Score {
             carry = sum >> 64;
         }
         debug_assert_eq!(carry, 0);
-        Ok(Self(score))
+        ctx.check()?;
+        let sum = Self(score);
+        let mean = sum.mean(target.len())?;
+        Ok((sum, mean))
     }
 
-    pub(super) fn mean(&self, count: usize) -> Result<f64, Error> {
+    fn mean(&self, count: usize) -> Result<f64, Error> {
         // 以 2^-2148 为单位做长除法。比较用高位在前的字序，取位时改为低位在前。
         let mut quotient = [0; WORDS];
         let mut remainder = 0u128;
