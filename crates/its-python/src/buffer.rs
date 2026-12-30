@@ -1,0 +1,134 @@
+//! 在解释器内取得快照。输出的底层存储和许可只能随 NumPy 的最后一个视图释放。
+
+use std::any::Any;
+use std::ops::Deref;
+use std::time::Instant;
+
+use its_core::{Error, MemoryPermit};
+use its_models::ridge::Values;
+use ndarray::{ArrayViewD, IxDyn};
+use numpy::{Element, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+
+use crate::{CancelToken, error};
+
+pub(crate) struct Snapshot<T> {
+    pub(crate) values: Vec<T>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) permit: MemoryPermit,
+}
+
+fn invalid(reason: &str) -> PyErr {
+    error(Error::new("invalid_shape", "array", "numpy", reason))
+}
+
+pub(crate) fn snapshot<T: Element + Copy + 'static>(
+    array: &Bound<'_, PyArrayDyn<T>>,
+    copy: bool,
+    token: &CancelToken,
+) -> PyResult<Snapshot<T>> {
+    token.ctx.check().map_err(error)?;
+    if !copy {
+        return Err(error(Error::new(
+            "copy_required",
+            "copy",
+            "numpy",
+            "不能排除底层数组存在可写别名",
+        )));
+    }
+    let reason = if !array.is_c_contiguous() {
+        "numpy_strided"
+    } else if array.getattr("flags")?.getattr("writeable")?.is_truthy()? {
+        "numpy_writable"
+    } else {
+        "numpy_readonly_alias"
+    };
+    if !array.is_aligned() {
+        return Err(invalid("数组未按元素类型对齐"));
+    }
+    let bytes = array
+        .shape()
+        .iter()
+        .try_fold(size_of::<T>(), |n, &d| n.checked_mul(d))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| invalid("快照字节数溢出"))?;
+    let permit = token.ctx.reserve(bytes).map_err(error)?;
+    let source = array.try_readonly().map_err(|_| invalid("数组正在写入"))?;
+    let start = Instant::now();
+    // NumPy 允许把非零字节视作真，Rust bool 的有效表示只有 0 和 1。
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<bool>() {
+        let raw = array.as_raw_array().cast::<u8>();
+        // 安全性：已持有只读借用，bool 与 u8 等宽，按原始步长检查，不构造非法 bool 引用。
+        if unsafe { raw.deref_into_view() }.iter().any(|&v| v > 1) {
+            return Err(invalid("布尔掩码的存储字节必须为 0 或 1"));
+        }
+    }
+    let values = if array.is_c_contiguous() {
+        source
+            .as_slice()
+            .map_err(|_| invalid("无法读取连续数组"))?
+            .to_vec()
+    } else {
+        source.as_array().iter().copied().collect()
+    };
+    token.record_copy(reason, bytes, start.elapsed());
+    Ok(Snapshot {
+        values,
+        shape: array.shape().to_vec(),
+        permit,
+    })
+}
+
+#[pyclass(frozen, module = "industrytslib_rs._native")]
+struct Owner {
+    storage: Box<dyn Any + Send + Sync>,
+    _permit: Option<MemoryPermit>,
+}
+
+fn frozen<'py, T, B>(
+    py: Python<'py>,
+    values: B,
+    shape: &[usize],
+    permit: Option<MemoryPermit>,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>>
+where
+    T: Element + 'static,
+    B: Deref<Target = [T]> + Send + Sync + 'static,
+{
+    let owner = Bound::new(
+        py,
+        Owner {
+            storage: Box::new(values),
+            _permit: permit,
+        },
+    )?;
+    let data = owner.get().storage.downcast_ref::<B>().unwrap();
+    let slice = ArrayViewD::from_shape(IxDyn(shape), &**data)
+        .map_err(|_| invalid("输出形状与缓冲区不符"))?;
+    // 安全性：不可变 Owner 持有底层存储，注册为 base。发布前清除 WRITEABLE，
+    // 不向调用方交出能改变地址或重新分配该缓冲区的句柄。
+    let result = unsafe { PyArrayDyn::borrow_from_array(&slice, owner.clone().into_any()) };
+    result
+        .try_readwrite()
+        .map_err(|_| invalid("不能冻结输出缓冲区"))?
+        .make_nonwriteable();
+    Ok(result)
+}
+
+pub(crate) fn view<'py, T: Element + 'static>(
+    py: Python<'py>,
+    values: Vec<T>,
+    shape: &[usize],
+    permit: MemoryPermit,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    frozen(py, values, shape, Some(permit))
+}
+
+pub(crate) fn ridge_view<'py>(
+    py: Python<'py>,
+    values: Values,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    // Values 自带许可，不能把底层向量拆出或重复收费。
+    frozen(py, values, shape, None)
+}

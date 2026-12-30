@@ -1,0 +1,66 @@
+use its_core::Error;
+use pyo3::{create_exception, exceptions::PyException, prelude::*};
+
+create_exception!(industrytslib_rs, IndustryTSError, PyException);
+
+macro_rules! exceptions {
+    ($($kind:ident),+) => {
+        $(create_exception!(industrytslib_rs, $kind, IndustryTSError);)+
+        pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+            m.add("IndustryTSError", m.py().get_type::<IndustryTSError>())?;
+            $(m.add(stringify!($kind), m.py().get_type::<$kind>())?;)+
+            Ok(())
+        }
+    };
+}
+
+exceptions!(
+    ConfigurationError,
+    DataSourceError,
+    DataQualityError,
+    ShapeError,
+    ModelError,
+    DeviceError,
+    NumericalError,
+    ResourceError,
+    CancelledError,
+    TimeoutError
+);
+
+pub(crate) fn error(e: Error) -> PyErr {
+    let message = e.to_string();
+    let exception = match e.code {
+        "cancelled" => CancelledError::new_err(message),
+        "deadline_exceeded" => TimeoutError::new_err(message),
+        "resource_exhausted" => ResourceError::new_err(message),
+        "unsupported_device" => DeviceError::new_err(message),
+        "invalid_shape" => ShapeError::new_err(message),
+        "invalid_config"
+        | "copy_required"
+        | "invalid_schema"
+        | "invalid_preprocess"
+        | "unsupported_preprocess"
+        | "unsupported_capability" => ConfigurationError::new_err(message),
+        "invalid_source" | "decode_failed" => DataSourceError::new_err(message),
+        "invalid_observation" | "invalid_time" | "invalid_data" | "invalid_dataset" => {
+            DataQualityError::new_err(message)
+        }
+        "invalid_score" | "numerical_error" => NumericalError::new_err(message),
+        "invalid_model" | "invalid_ridge" | "invalid_package" | "invalid_training"
+        | "tensor_error" | "invalid_checkpoint" => ModelError::new_err(message),
+        _ => IndustryTSError::new_err(message),
+    };
+    let attach = Python::attach(|py| -> PyResult<()> {
+        let value = exception.value(py);
+        value.setattr("code", e.code)?;
+        value.setattr("field", e.field)?;
+        value.setattr("origin", &e.origin)?;
+        value.setattr("reason", e.reason)?;
+        value.setattr("stage", &e.origin)?;
+        value.setattr("task_id", e.origin)
+    });
+    match attach {
+        Ok(()) => exception,
+        Err(cause) => cause,
+    }
+}
