@@ -2,7 +2,7 @@
 
 use super::{Computed, Preprocessor, invalid};
 use crate::{compute, error, text::Text};
-use its_core::Error;
+use its_core::{Error, MemoryPermit};
 use its_preprocess::{CleanStep, Cleaned, DifferenceInfo, Point, Transform};
 use pyo3::{
     prelude::*,
@@ -18,6 +18,9 @@ pub(super) enum Output {
 pub(super) struct Frame<'py> {
     values: Bound<'py, PyDict>,
     missing: Bound<'py, PyDict>,
+    // 输入顺序决定追加列顺序，所选列顺序决定结果下标。只借用参与检测的键。
+    detections: Vec<(Bound<'py, PyAny>, usize)>,
+    _order: MemoryPermit,
 }
 
 fn shape() -> PyErr {
@@ -147,17 +150,35 @@ impl Preprocessor {
             .checked_add(rows)
             .ok_or_else(|| error(invalid("rows", "累计行数溢出")))?;
         let (permit, bytes) = self.reserve_batch(rows, diff_suffix).map_err(error)?;
-        let frame = Frame {
+        let detect = matches!(
+            self.plan.steps()[0],
+            CleanStep::Iqr { .. } | CleanStep::ZScore { .. }
+        );
+        let count = if detect { self.columns.len() } else { 0 };
+        let order = ctx
+            .reserve(count.saturating_mul(size_of::<(Bound<'_, PyAny>, usize)>()))
+            .map_err(error)?;
+        let mut frame = Frame {
             values: data.copy()?,
             missing: PyDict::new(py),
+            detections: Vec::with_capacity(count),
+            _order: order,
         };
         let difference = diff_suffix != 0;
         for (key, column) in data.iter() {
             ctx.check().map_err(error)?;
             let name = Text::new(&key).map_err(|_| shape())?;
             let list = column.cast::<PyList>().map_err(|_| shape())?;
-            let selected = self.index.position(&self.columns, name).is_some();
-            if !selected {
+            if let Some(index) = self.index.position(&self.columns, name) {
+                if difference {
+                    frame.values.set_item(&key, list.get_slice(0, rows))?;
+                }
+                // 预占原列顺序，结果写回时不因选择顺序重排。
+                frame.missing.set_item(&key, py.None())?;
+                if detect {
+                    frame.detections.push((key, index));
+                }
+            } else {
                 let frozen = list.get_slice(0, rows);
                 let mask = PyList::empty(py);
                 for (row, value) in frozen.iter().enumerate() {
@@ -171,12 +192,6 @@ impl Preprocessor {
                 }
                 frame.values.set_item(&key, frozen)?;
                 frame.missing.set_item(key, mask)?;
-            } else {
-                if difference {
-                    frame.values.set_item(&key, list.get_slice(0, rows))?;
-                }
-                // 预占原列顺序，结果写回时不因选择顺序重排。
-                frame.missing.set_item(key, py.None())?;
             }
         }
         let mut inputs = Vec::with_capacity(self.columns.len());
@@ -274,13 +289,9 @@ impl<'py> Frame<'py> {
                 info.set_item("summary", summary)?;
                 result.set_item("info", info)?;
             }
-            Output::Clean(clean, _) if !clean.detections().is_empty() => {
-                for key in self.values.keys().iter() {
+            Output::Clean(_, _) => {
+                for (key, i) in self.detections {
                     ctx.check().map_err(error)?;
-                    let name = Text::new(&key).map_err(|_| shape())?;
-                    let Some(i) = processor.index.position(columns, name) else {
-                        continue;
-                    };
                     let Output::Clean(clean, _) = &outputs[i] else {
                         unreachable!()
                     };

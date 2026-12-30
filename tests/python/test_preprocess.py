@@ -389,6 +389,31 @@ for cancelled in (False, True):
             with self.assertRaises(its.IndustryTSError):
                 plan.transform({**source, "a_outlier_score": [5.0] * 6})
 
+    def test_detection_orders_only_selected_columns_without_staging_whole_frame(self):
+        # 输出本身包含未选列。只度量交付后不再存活的额外空间。
+        subprocess.run([sys.executable, "-I", "-B", "-c", """
+import gc
+import tracemalloc
+import industrytslib_rs as its
+
+data = {str(i): [1.] for i in range(131072)}
+for name, params in (("outlier_iqr", {"iqr_factor": 1.5}), ("outlier_zscore", {"threshold": 2.})):
+    token = its.CancelToken(memory_bytes=8192)
+    plan = its.Preprocessor(name, columns=["5", "0"], online=False, token=token, **params)
+    resident = token.used_bytes
+    gc.collect()
+    tracemalloc.start()
+    result = plan.transform(data)
+    live, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak - live < 128 << 10, (name, live, peak)
+    assert token.used_bytes == resident
+    for field in ("values", "missing"):
+        assert list(result[field])[-4:] == ["0_outlier_flag", "0_outlier_score", "5_outlier_flag", "5_outlier_score"]
+    assert list(result["original_missing"]) == ["5", "0"]
+    del result
+"""], check=True)
+
     def test_indexed_names_preserve_selection_and_frame_order(self):
         # 未选列名大于整个请求预算；选列、输入和按名称排序的顺序各不相同。
         unused = "ignored" * (1 << 18)
