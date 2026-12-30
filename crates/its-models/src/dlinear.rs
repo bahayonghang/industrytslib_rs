@@ -38,6 +38,22 @@ impl TensorView<'_> {
         self.0.dims()
     }
 
+    /// 直接从 CPU 存储按逻辑轴序拷出。转置视图只遍历步幅，不构造连续化副本。
+    pub fn to_flat_vec(&self) -> Result<Vec<f32>> {
+        let (storage, layout) = self.0.storage_and_layout();
+        let Storage::Cpu(CpuStorage::F32(values)) = &*storage else {
+            candle_core::bail!("仅支持 CPU float32 张量")
+        };
+        Ok(match layout.contiguous_offsets() {
+            Some((start, end)) => values[start..end].to_vec(),
+            None => {
+                let mut flat = Vec::with_capacity(self.0.elem_count());
+                flat.extend(self.0.strided_index().map(|i| values[i]));
+                flat
+            }
+        })
+    }
+
     pub fn to_vec1(&self) -> Result<Vec<f32>> {
         self.0.to_vec1()
     }
@@ -114,7 +130,7 @@ pub struct DLinear {
 
 impl DLinear {
     pub fn from_named(config: Config, parameters: Named) -> Result<Self> {
-        let mut names = HashSet::new();
+        let mut names = HashSet::with_capacity(config.channels.len());
         if config.seq_len == 0
             || config.pred_len == 0
             || config.moving_avg.is_multiple_of(2)
@@ -126,6 +142,7 @@ impl DLinear {
         {
             candle_core::bail!("历史和预测长度须为正，窗口须为正奇数，通道名不能为空或重复")
         }
+        drop(names);
         Self::build(Arc::new(config), parameters)
     }
 

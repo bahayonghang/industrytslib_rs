@@ -102,6 +102,49 @@ pub fn resident(model: &DLinear) -> Words {
     parameters(model.config()) + model_index(model)
 }
 
+/// 已预付的常驻模型和本批输入（含可选监督）。两份许可必须随各自的分配存活。
+#[derive(Clone, Copy)]
+pub struct BatchPermits<'a> {
+    pub model: &'a MemoryPermit,
+    pub data: &'a MemoryPermit,
+}
+
+/// 只抵扣同一上下文已持有的输入及权重，不能用多余的许可抵扣计算工作区。
+pub fn batch_bytes<const N: usize>(
+    run: &RunContext,
+    model: &DLinear,
+    tensors: [&Tensor; N],
+    work: Words,
+    prepaid: Option<BatchPermits<'_>>,
+) -> Result<usize, Error> {
+    let mut data = bytes(storage(tensors)?)?;
+    let mut weights = bytes(resident(model))?;
+    if let Some(paid) = prepaid {
+        data = data.saturating_sub(paid.data.bytes_in(run));
+        if !std::ptr::eq(paid.model, paid.data) {
+            weights = weights.saturating_sub(paid.model.bytes_in(run));
+        }
+    }
+    bytes(work)?
+        .checked_add(data)
+        .and_then(|n| n.checked_add(weights))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(exhausted)
+}
+
+/// 从具名快照建模时，映射和投影常驻，检查通道及替换单个变量所需的空间临时持有。
+/// 名称总长按实参计算，错误的超长参数名也要在复制前准入。
+pub fn construction(config: &Config, entries: usize, keys: usize) -> Result<(usize, usize), Error> {
+    let metadata =
+        shared::<Config>() + shared::<Named>() + index(entries, Count(keys)) + layers(entries);
+    // 一次分配的去重表，按桶容量上取整、控制字节和尾组计上界。
+    let names =
+        Count(config.channels.len().max(2)) * Count(4 * (size_of::<&String>() + 1)) + Count(16);
+    let matrix = Count(config.seq_len) * Count(config.pred_len);
+    let scratch = words(names).max(matrix + words(Count(KEY_CAPACITY)));
+    Ok((bytes(metadata)?, bytes(scratch)?))
+}
+
 /// 已有动量独立于模型和新方向；空映射仍有共享句柄的分配。
 pub fn velocity(named: &Named) -> Words {
     let values = named

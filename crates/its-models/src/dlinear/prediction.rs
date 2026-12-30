@@ -1,7 +1,7 @@
 use candle_core::{CpuStorage, Device, Storage, Tensor, Var};
 use its_core::{Error, MemoryPermit, RunContext};
 
-use super::workspace::{Shapes, Workspace, bytes, resident, storage};
+use super::workspace::{BatchPermits, Shapes, Workspace, batch_bytes, bytes, resident, storage};
 use super::{DLinear, Forward, ID, Named, NamedView, TensorView, check_finite};
 
 pub(super) fn backend(error: candle_core::Error) -> Error {
@@ -87,7 +87,7 @@ impl<P> Backward<P> {
     pub fn gradient(&self, name: &str) -> Option<TensorView<'_>> {
         self.data.gradients.get(name).map(TensorView::from)
     }
-    pub fn gradients(&self) -> impl Iterator<Item = (&str, TensorView<'_>)> {
+    pub fn gradients(&self) -> impl ExactSizeIterator<Item = (&str, TensorView<'_>)> {
         NamedView::from(&self.data.gradients).iter()
     }
 }
@@ -155,10 +155,20 @@ impl DLinear {
 
     /// 独立推理与重载后的推理均在本次请求内核算输入整块、模型及工作区。
     pub fn forward(&self, input: &Tensor, run: &RunContext) -> Result<Prediction, Error> {
+        self.forward_reserved(input, run, None)
+    }
+
+    /// 借用已有快照和模型许可，不把输入的底层存储再计入前向工作区。
+    pub fn forward_reserved(
+        &self,
+        input: &Tensor,
+        run: &RunContext,
+        prepaid: Option<BatchPermits<'_>>,
+    ) -> Result<Prediction, Error> {
         run.check()?;
         let shape = Shapes::batch(self, input, None)?;
-        let peak = storage([input])? + resident(self) + shape.inference();
-        let mut permit = run.reserve(bytes(peak)?)?;
+        let peak = batch_bytes(run, self, [input], shape.inference(), prepaid)?;
+        let mut permit = run.reserve(peak)?;
         let values = self
             .evaluate(&input.detach(), false)
             .map_err(backend)?
@@ -209,7 +219,7 @@ impl DLinear {
         run: &RunContext,
     ) -> Result<Backward, Error> {
         run.check()?;
-        let (peak, result) = backward_plan(self, input, target)?;
+        let (peak, result) = backward_plan(run, self, input, target, None)?;
         let mut permit = run.reserve(peak)?;
         let data = self.differentiate(input, target).map_err(backend)?;
         let output = Backward {
@@ -222,14 +232,16 @@ impl DLinear {
 }
 
 fn backward_plan(
+    run: &RunContext,
     model: &DLinear,
     input: &Tensor,
     target: &Tensor,
+    prepaid: Option<BatchPermits<'_>>,
 ) -> Result<(usize, usize), Error> {
     let shape = Shapes::batch(model, input, Some(target))?;
     let (peak, result) = shape.backward();
     Ok((
-        bytes(storage([input, target])? + resident(model) + peak)?,
+        batch_bytes(run, model, [input, target], peak, prepaid)?,
         bytes(result)?,
     ))
 }
@@ -241,8 +253,19 @@ impl Workspace {
         input: &Tensor,
         target: &Tensor,
     ) -> Result<Backward<Pending<'_>>, Error> {
+        self.backward_reserved(model, input, target, None)
+    }
+
+    /// 工作区的容量复核与训练准入必须引用相同的快照许可。
+    pub fn backward_reserved(
+        &mut self,
+        model: &DLinear,
+        input: &Tensor,
+        target: &Tensor,
+        prepaid: Option<BatchPermits<'_>>,
+    ) -> Result<Backward<Pending<'_>>, Error> {
         self.run.check()?;
-        let (required, result) = backward_plan(model, input, target)?;
+        let (required, result) = backward_plan(&self.run, model, input, target, prepaid)?;
         self.check(required)?;
         let data = model.differentiate(input, target).map_err(backend)?;
         self.run.check()?;

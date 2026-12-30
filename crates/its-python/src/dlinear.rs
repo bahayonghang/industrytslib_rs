@@ -6,26 +6,32 @@ use std::time::Instant;
 
 use candle_core::{Device, Tensor};
 use its_core::{Error, MemoryPermit, RunContext};
-use its_models::dlinear::{Config, DLinear, ID, Named, TensorView, workspace};
+use its_models::dlinear::workspace::{self, BatchPermits};
+use its_models::dlinear::{Config, DLinear, ID, Named, TensorView};
 use its_train::dlinear::Sgd;
 use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::buffer::{Snapshot, snapshot, view};
+use crate::buffer::{Snapshot, names, require_copy, snapshot, view};
 use crate::{CancelToken, compute, error};
 
 type Array<'py> = Bound<'py, PyArrayDyn<f32>>;
 type Batch<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>);
-type Outputs = Vec<(String, Snapshot<f32>)>;
+
+struct Outputs<'a> {
+    items: Vec<(&'a str, Snapshot<f32>)>,
+    _permit: MemoryPermit,
+}
 
 fn invalid(field: &str, reason: &str) -> PyErr {
     error(Error::new("invalid_shape", field, ID, reason))
 }
 
-fn config(value: &Bound<'_, PyAny>) -> PyResult<Config> {
+fn config(value: &Bound<'_, PyAny>, token: &CancelToken) -> PyResult<(Config, MemoryPermit)> {
+    token.ctx.check().map_err(error)?;
     let (seq_len, pred_len, moving_avg, individual, channels) = value
-        .extract::<(usize, usize, usize, bool, Vec<String>)>()
+        .extract::<(usize, usize, usize, bool, Bound<'_, PyAny>)>()
         .map_err(|_| {
             error(Error::new(
                 "invalid_config",
@@ -34,7 +40,7 @@ fn config(value: &Bound<'_, PyAny>) -> PyResult<Config> {
                 "窗口、投影模式或通道类型无效",
             ))
         })?;
-    if seq_len == 0 || pred_len == 0 || moving_avg.is_multiple_of(2) || channels.is_empty() {
+    if seq_len == 0 || pred_len == 0 || moving_avg.is_multiple_of(2) {
         return Err(error(Error::new(
             "invalid_config",
             "config",
@@ -42,24 +48,17 @@ fn config(value: &Bound<'_, PyAny>) -> PyResult<Config> {
             "历史、预测和通道数须为正，窗口须为正奇数",
         )));
     }
-    Ok(Config {
-        seq_len,
-        pred_len,
-        moving_avg,
-        individual,
-        channels,
-    })
-}
-
-// 与原生训练器按同一上界预留一份新模型，覆盖参数、具名索引及投影层。
-fn model_permit(config: &Config, ctx: &RunContext) -> Result<MemoryPermit, Error> {
-    let (_, model) = workspace::Shapes::new(config, 1).training(false);
-    let structure = config.channels.iter().fold(
-        Count(size_of::<Config>() + 2 * size_of::<usize>())
-            + Count(config.channels.capacity()) * Count(size_of::<String>()),
-        |n, name| n + Count(name.capacity()),
-    );
-    ctx.reserve((Count(workspace::bytes(model)?) + structure).0)
+    let (channels, permit) = names(&channels, "channels", token)?;
+    Ok((
+        Config {
+            seq_len,
+            pred_len,
+            moving_avg,
+            individual,
+            channels,
+        },
+        permit,
+    ))
 }
 
 fn array<'a, 'py>(value: &'a Bound<'py, PyAny>, field: &str) -> PyResult<&'a Array<'py>> {
@@ -127,45 +126,13 @@ fn tensor(data: Snapshot<f32>) -> Result<(Tensor, MemoryPermit), Error> {
     Ok((value, data.permit))
 }
 
-// TensorView 只按逻辑维度导出，逐行展开同时保留非连续投影的时间、通道次序。
-// Candle 的嵌套 Vec 逐行 push；转成连续数组前，两份数值和各级行头同时存活。
+// 只在导出时复制一次数值，形状和索引的临时空间不随 NumPy 视图常驻。
 fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, Error> {
     let shape = value.dims();
     let bytes = workspace::bytes(shape.iter().fold(Count(1), |n, &d| n * Count(d)))?;
-    let permit = token.ctx.reserve(bytes)?;
+    let permit = token.ctx.reserve(bytes + size_of_val(shape))?;
     let start = Instant::now();
-    let headers = |n: usize| Count(n.max(4).next_power_of_two()) * Count(size_of::<Vec<f32>>());
-    let values = match shape {
-        [_] => value.to_vec1().map_err(backend)?,
-        &[rows, _] => {
-            let _temporary = token.ctx.reserve((Count(bytes) + headers(rows)).0)?;
-            let mut flat = Vec::with_capacity(bytes / size_of::<f32>());
-            for row in value.to_vec2().map_err(backend)? {
-                flat.extend(row);
-            }
-            flat
-        }
-        &[batch, steps, _] => {
-            let _temporary = token
-                .ctx
-                .reserve((Count(bytes) + headers(batch) + Count(batch) * headers(steps)).0)?;
-            let mut flat = Vec::with_capacity(bytes / size_of::<f32>());
-            for sample in value.to_vec3().map_err(backend)? {
-                for row in sample {
-                    flat.extend(row);
-                }
-            }
-            flat
-        }
-        _ => {
-            return Err(Error::new(
-                "invalid_shape",
-                "output",
-                ID,
-                "不支持的张量维度",
-            ));
-        }
-    };
+    let values = value.to_flat_vec().map_err(backend)?;
     token.record_copy("tensor_to_numpy", bytes, start.elapsed());
     Ok(Snapshot {
         values,
@@ -174,22 +141,36 @@ fn export(value: TensorView<'_>, token: &CancelToken) -> Result<Snapshot<f32>, E
     })
 }
 
-fn named<'a>(
-    values: impl Iterator<Item = (&'a str, TensorView<'a>)>,
+fn named<'a, 'v>(
+    values: impl ExactSizeIterator<Item = (&'a str, TensorView<'v>)>,
     token: &CancelToken,
-) -> Result<Outputs, Error> {
-    values
-        .map(|(key, value)| Ok((key.to_owned(), export(value, token)?)))
-        .collect()
+) -> Result<Outputs<'a>, Error> {
+    let permit = token.ctx.reserve(
+        values
+            .len()
+            .saturating_mul(size_of::<(&str, Snapshot<f32>)>()),
+    )?;
+    let mut items = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        items.push((key, export(value, token)?));
+    }
+    Ok(Outputs {
+        items,
+        _permit: permit,
+    })
 }
 
-fn freeze(py: Python<'_>, data: Snapshot<f32>) -> PyResult<Array<'_>> {
-    view(py, data.values, &data.shape, data.permit)
+fn freeze(py: Python<'_>, mut data: Snapshot<f32>) -> PyResult<Array<'_>> {
+    let permit = data
+        .permit
+        .split_off(size_of_val(data.values.as_slice()))
+        .map_err(error)?;
+    view(py, data.values, &data.shape, permit)
 }
 
-fn dictionary(py: Python<'_>, values: Outputs) -> PyResult<Bound<'_, PyDict>> {
+fn dictionary<'py>(py: Python<'py>, values: Outputs<'_>) -> PyResult<Bound<'py, PyDict>> {
     let result = PyDict::new(py);
-    for (name, value) in values {
+    for (name, value) in values.items {
         result.set_item(name, freeze(py, value)?)?;
     }
     Ok(result)
@@ -198,23 +179,48 @@ fn dictionary(py: Python<'_>, values: Outputs) -> PyResult<Bound<'_, PyDict>> {
 #[pyclass(name = "DLinear", module = "industrytslib_rs._native")]
 struct PyDLinear {
     model: DLinear,
-    _permit: MemoryPermit,
+    permit: MemoryPermit,
     token: CancelToken,
 }
 
 impl PyDLinear {
+    // 模型始终由创建它的令牌持有。不同请求借用同一模型时也要满足自己的整份预算。
+    fn borrow_model(&self, ctx: &RunContext) -> PyResult<Option<MemoryPermit>> {
+        if self.permit.bytes_in(ctx) != 0 {
+            return Ok(None);
+        }
+        ctx.reserve(self.permit.bytes_in(&self.token.ctx))
+            .map(Some)
+            .map_err(error)
+    }
+
     fn history(
         &self,
         batch: Batch<'_>,
-        channels: Vec<String>,
+        channels: &Bound<'_, PyAny>,
         copy: bool,
         token: &CancelToken,
     ) -> PyResult<Window> {
+        token.ctx.check().map_err(error)?;
+        require_copy(copy)?;
         let cfg = self.model.config();
-        if channels != cfg.channels {
-            return Err(invalid("channels", "通道名称和顺序须与模型一致"));
+        let mismatch = || invalid("channels", "通道名称和顺序须与模型一致");
+        if !(channels.is_exact_instance_of::<PyList>()
+            || channels.is_exact_instance_of::<PyTuple>())
+            || channels.len()? != cfg.channels.len()
+        {
+            return Err(mismatch());
         }
-        Window::read(batch, "x", cfg.seq_len, channels.len(), copy, token)
+        for (i, name) in cfg.channels.iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                token.ctx.check().map_err(error)?;
+            }
+            let item = channels.get_item(i)?;
+            if item.extract::<&str>().map_err(|_| mismatch())? != name {
+                return Err(mismatch());
+            }
+        }
+        Window::read(batch, "x", cfg.seq_len, cfg.channels.len(), copy, token)
     }
 }
 
@@ -227,8 +233,10 @@ impl PyDLinear {
         copy: bool,
         token: Option<&CancelToken>,
     ) -> PyResult<Self> {
-        let cfg = config(settings)?;
         let token = token.cloned().unwrap_or_default();
+        token.ctx.check().map_err(error)?;
+        require_copy(copy)?;
+        let (cfg, mut permit) = config(settings, &token)?;
         let incompatible = || {
             error(Error::new(
                 "invalid_model",
@@ -247,16 +255,26 @@ impl PyDLinear {
         {
             return Err(incompatible());
         }
-        let permit = model_permit(&cfg, &token.ctx).map_err(error)?;
-        let mut parameters = Named::new();
-        let mut snapshots = Vec::with_capacity(weights.len());
-        for (key, value) in weights.iter() {
-            let name = key.extract::<String>().map_err(|_| incompatible())?;
-            let data = snapshot(array(&value, "weights")?, copy, &token)?;
-            let (value, permit) = tensor(data).map_err(error)?;
-            parameters.insert(name, value);
-            snapshots.push(permit);
+        let mut keys = 0usize;
+        for (key, _) in weights.iter() {
+            keys = keys.saturating_add(key.extract::<&str>().map_err(|_| incompatible())?.len());
         }
+        let (metadata, scratch) =
+            workspace::construction(&cfg, weights.len(), keys).map_err(error)?;
+        let total = permit.bytes_in(&token.ctx).saturating_add(metadata);
+        permit = token.ctx.resize(permit, total).map_err(error)?;
+        let mut parameters = Named::new();
+        for (key, value) in weights.iter() {
+            let data = snapshot(array(&value, "weights")?, copy, &token)?;
+            let (value, storage) = tensor(data).map_err(error)?;
+            permit.merge(storage).map_err(error)?;
+            let start = Instant::now();
+            let name = key.extract::<String>().map_err(|_| incompatible())?;
+            token.record_copy("parameter_names", name.len(), start.elapsed());
+            parameters.insert(name, value);
+        }
+        // 构造器逐个用私有变量替换输入张量，常驻部分沿用快照许可。
+        let _scratch = token.ctx.reserve(scratch).map_err(error)?;
         let model = compute(settings.py(), &token, |_| {
             DLinear::from_named(cfg, parameters).map_err(|_| {
                 Error::new(
@@ -269,7 +287,7 @@ impl PyDLinear {
         })?;
         Ok(Self {
             model,
-            _permit: permit,
+            permit,
             token,
         })
     }
@@ -280,15 +298,14 @@ impl PyDLinear {
         directory: PathBuf,
         token: Option<&CancelToken>,
     ) -> PyResult<Self> {
-        let cfg = config(settings)?;
         let token = token.cloned().unwrap_or_default();
+        let (cfg, _expected) = config(settings, &token)?;
         let (model, permit) = compute(settings.py(), &token, |ctx| {
-            let permit = model_permit(&cfg, ctx)?;
-            Ok((DLinear::load_inference(&directory, &cfg, ctx)?, permit))
+            DLinear::load_reserved(&directory, &cfg, ctx)
         })?;
         Ok(Self {
             model,
-            _permit: permit,
+            permit,
             token,
         })
     }
@@ -302,8 +319,7 @@ impl PyDLinear {
         let token = token.unwrap_or(&self.token);
         let model = &self.model;
         crate::package::publish(py, token, &directory, ID, |ctx, staged| {
-            let _writing = model_permit(model.config(), ctx)?;
-            model.save_inference(staged)
+            model.save_inference_with_context(staged, ctx)
         })
     }
 
@@ -314,6 +330,7 @@ impl PyDLinear {
     ) -> PyResult<Bound<'py, PyDict>> {
         let token = token.unwrap_or(&self.token);
         let model = &self.model;
+        let _borrow = self.borrow_model(&token.ctx)?;
         let data = compute(py, token, |_| named(model.parameters().iter(), token))?;
         dictionary(py, data)
     }
@@ -321,7 +338,7 @@ impl PyDLinear {
     fn predict<'py>(
         &self,
         x: Batch<'py>,
-        channels: Vec<String>,
+        channels: &Bound<'py, PyAny>,
         copy: bool,
         token: Option<&CancelToken>,
     ) -> PyResult<Array<'py>> {
@@ -329,9 +346,17 @@ impl PyDLinear {
         let token = token.unwrap_or(&self.token);
         let history = self.history(x, channels, copy, token)?;
         let model = &self.model;
+        let borrowed = self.borrow_model(&token.ctx)?;
+        let resident = borrowed.as_ref().unwrap_or(&self.permit);
         let data = compute(py, token, |ctx| {
-            let (x, _input) = history.tensor()?;
-            export(model.forward(&x, ctx)?.values(), token)
+            let (x, input) = history.tensor()?;
+            let paid = BatchPermits {
+                model: resident,
+                data: &input,
+            };
+            let result = model.forward_reserved(&x, ctx, Some(paid))?;
+            drop((x, input));
+            export(result.values(), token)
         })?;
         freeze(py, data)
     }
@@ -340,7 +365,7 @@ impl PyDLinear {
         &mut self,
         x: Batch<'py>,
         target: Batch<'py>,
-        channels: Vec<String>,
+        channels: &Bound<'py, PyAny>,
         lr: f32,
         copy: bool,
         token: Option<&CancelToken>,
@@ -361,12 +386,23 @@ impl PyDLinear {
             return Err(invalid("target", "监督批次与历史批次不一致"));
         }
         // 浅克隆共享旧投影。更新后的模型、前向、梯度和 Python 视图全部就绪才提交。
-        let mut candidate = self.model.clone();
-        let (loss, arrays, gradients, _candidate) = compute(py, token, |ctx| {
-            let permit = model_permit(cfg, ctx)?;
-            let (x, _input) = history.tensor()?;
-            let (target, _target) = target.tensor()?;
-            let step = Sgd::new(lr, 0.)?.step(ctx, &mut candidate, &x, &target)?;
+        let borrowed = self.borrow_model(&token.ctx)?;
+        let resident = borrowed.as_ref().unwrap_or(&self.permit);
+        let model = &self.model;
+        let (loss, arrays, gradients, staged) = compute(py, token, |ctx| {
+            let mut candidate = model.clone();
+            let (x, mut input) = history.tensor()?;
+            let (target, supervision) = target.tensor()?;
+            input.merge(supervision)?;
+            let paid = BatchPermits {
+                model: resident,
+                data: &input,
+            };
+            let (step, permit) =
+                Sgd::new(lr, 0.)?.step_reserved(ctx, &mut candidate, &x, &target, Some(paid))?;
+            // 错误或取消时先释放候选，再归还许可；成功时保留到所有视图冻结之后。
+            let staged = (candidate, permit);
+            drop((x, target, input));
             let arrays = named(
                 [
                     ("padded", step.padded()),
@@ -380,13 +416,20 @@ impl PyDLinear {
                 .into_iter(),
                 token,
             )?;
-            Ok((step.loss(), arrays, named(step.gradients(), token)?, permit))
+            // 梯度按同一具名参数表构造，两张有序表逐项对应；借用模型名称至字典冻结。
+            let gradients = model
+                .parameters()
+                .iter()
+                .zip(step.gradients())
+                .map(|((key, _), (_, value))| (key, value));
+            let gradients = named(gradients, token)?;
+            Ok((step.loss(), arrays, gradients, staged))
         })?;
         let result = dictionary(py, arrays)?;
         result.set_item("gradients", dictionary(py, gradients)?)?;
         result.set_item("loss", loss)?;
         token.ctx.check().map_err(error)?;
-        self.model = candidate;
+        self.model = staged.0;
         Ok(result)
     }
 }

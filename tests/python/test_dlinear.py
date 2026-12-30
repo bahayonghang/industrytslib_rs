@@ -92,6 +92,207 @@ class DLinearTest(unittest.TestCase):
         with self.assertRaises(its.ShapeError):
             model.predict(x, channels=self.channels[::-1])
 
+    def test_prediction_charges_one_history_and_one_model(self):
+        config = dict(
+            channels=["x"], seq_len=1024, pred_len=1, moving_avg=1, individual=False
+        )
+        weights = {
+            name: np.zeros((1, 1024), np.float32) if name.endswith(".weight") else value
+            for name, value in self.weights.items()
+        }
+        weights["Linear_Trend.weight"][0, -1] = 1
+        token = its.CancelToken(memory_bytes=26 << 20)
+        model = its.DLinear(**config, weights=weights, token=token)
+        resident = token.used_bytes
+        x = np.ones((1024, 1024, 1), np.float32)
+        # 一份 4 MiB 历史和五份同形工作区，重复预留历史会超过 26 MiB。
+        y = model.predict(x, channels=("x",))
+        np.testing.assert_array_equal(y, np.ones((1024, 1, 1), np.float32))
+        self.assertEqual(token.used_bytes, resident + y.nbytes)
+        self.assertGreaterEqual(token.peak_bytes, resident + 6 * x.nbytes)
+        small = its.CancelToken(memory_bytes=23 << 20)
+        with self.assertRaises(its.ResourceError):
+            model.predict(x, channels=["x"], token=small)
+        self.assertEqual(small.used_bytes, 0)
+        del model
+        self.assertEqual(token.used_bytes, y.nbytes)
+        del y
+        self.assertEqual(token.used_bytes, 0)
+
+    def test_training_reuses_input_permits(self):
+        config = dict(
+            channels=["x"], seq_len=1024, pred_len=1, moving_avg=1, individual=False
+        )
+        weights = {
+            name: np.zeros((1, 1024), np.float32) if name.endswith(".weight") else value
+            for name, value in self.weights.items()
+        }
+        x = np.ones((256, 1024, 1), np.float32)
+        target = np.ones((256, 1, 1), np.float32)
+        token = its.CancelToken(memory_bytes=15 * (1 << 20) + (1 << 19))
+        model = its.DLinear(**config, weights=weights, token=token)
+        resident = token.used_bytes
+        trace = model.step(x, target, channels=["x"], lr=0.125)
+        self.assertEqual(trace["loss"], 1.0)
+        np.testing.assert_array_equal(trace["prediction"], np.zeros_like(target))
+        np.testing.assert_array_equal(trace["gradients"]["Linear_Trend.bias"], [-2])
+        del trace
+        self.assertEqual(token.used_bytes, resident)
+
+    def test_step_separates_resident_and_request_lifetimes(self):
+        owner = its.CancelToken()
+        channels = ["流量" * 4096, "温度"]
+        model = its.DLinear(
+            **(self.config | {"channels": channels}), weights=self.weights, token=owner
+        )
+        resident = owner.used_bytes
+        target = np.zeros((2, 1, 2), np.float32)
+        small = its.CancelToken(memory_bytes=8192)
+        with self.assertRaises(its.ResourceError):
+            model.step(self.x, target, channels=channels, lr=0.125, token=small)
+        self.assertEqual(small.used_bytes, 0)
+        self.assertEqual(owner.used_bytes, resident)
+        unchanged = model.parameters()
+        for name, value in self.weights.items():
+            np.testing.assert_array_equal(unchanged[name], value)
+        del unchanged
+        request = its.CancelToken()
+        trace = model.step(self.x, target, channels=channels, lr=0.125, token=request)
+        np.testing.assert_array_equal(trace["prediction"], self.x[:, -1:, :])
+        self.assertEqual(owner.used_bytes, resident)
+        self.assertGreaterEqual(
+            request.peak_bytes, resident + self.x.nbytes + target.nbytes
+        )
+        view = trace["prediction"][:, :, 1]
+        del trace
+        self.assertEqual(request.used_bytes, target.nbytes)
+        del model
+        self.assertEqual(owner.used_bytes, 0)
+        np.testing.assert_array_equal(view, [[30], [60]])
+        del view
+        self.assertEqual(request.used_bytes, 0)
+
+    def test_loaded_model_charged_to_each_request(self):
+        channels = ["流量" * 4096, "温度"]
+        config = self.config | {"channels": channels}
+        owner = its.CancelToken()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "forecast"
+            its.DLinear(**config, weights=self.weights).save_inference(directory)
+            model = its.DLinear.load_inference(directory, **config, token=owner)
+        resident = owner.used_bytes
+        self.assertGreaterEqual(resident, len(channels[0].encode()))
+        small = its.CancelToken(memory_bytes=8192)
+        with self.assertRaises(its.ResourceError):
+            model.predict(self.x, channels=channels, token=small)
+        self.assertEqual(small.used_bytes, 0)
+        request = its.CancelToken()
+        result = model.predict(self.x, channels=channels, token=request)
+        self.assertGreaterEqual(request.peak_bytes, resident + self.x.nbytes)
+        self.assertEqual(request.used_bytes, result.nbytes)
+        self.assertEqual(owner.used_bytes, resident)
+        del model
+        self.assertEqual(owner.used_bytes, 0)
+        np.testing.assert_array_equal(result, self.x[:, -1:, :])
+        del result
+        self.assertEqual(request.used_bytes, 0)
+
+    def test_names_admitted_before_copy(self):
+        token = its.CancelToken(memory_bytes=2048)
+        with self.assertRaises(its.IndustryTSError) as exc:
+            its.DLinear(**self.config, weights=self.weights, token=token, copy=False)
+        self.assertEqual(exc.exception.code, "copy_required")
+        self.assertEqual(token.copies, {})
+        with self.assertRaises(its.ResourceError):
+            its.DLinear(
+                **(self.config | {"channels": ["流" * 4096]}),
+                weights=self.weights,
+                token=token,
+            )
+        self.assertEqual(token.used_bytes, 0)
+        self.assertEqual(token.copies, {})
+        bad = {"x" * 4096: self.weights["Linear_Trend.bias"], **self.weights}
+        del bad["Linear_Trend.bias"]
+        with self.assertRaises(its.ResourceError):
+            its.DLinear(**self.config, weights=bad, token=token)
+        self.assertEqual(token.used_bytes, 0)
+        self.assertNotIn("numpy_writable", token.copies)
+        self.assertIn("config_names", token.copies)
+
+    def test_tensor_export_copies_logical_axes_once(self):
+        weights = {
+            name: np.array([[1, 0, 0], [0, 0, 1]], np.float32)
+            if name.endswith(".weight")
+            else np.zeros(2, np.float32)
+            for name in self.weights
+        }
+        config = self.config | {"pred_len": 2, "moving_avg": 1}
+        model = its.DLinear(**config, weights=weights)
+        request = its.CancelToken()
+        target = self.x[:, ::2, :]
+        trace = model.step(
+            self.x, target, channels=self.channels, lr=0.125, token=request
+        )
+        np.testing.assert_array_equal(trace["trend_projection"], target)
+        np.testing.assert_array_equal(trace["prediction"], target)
+        arrays = [value for value in trace.values() if isinstance(value, np.ndarray)]
+        arrays.extend(trace["gradients"].values())
+        cost = request.copies["tensor_to_numpy"]
+        self.assertEqual(cost["count"], len(arrays))
+        self.assertEqual(cost["bytes"], sum(value.nbytes for value in arrays))
+        self.assertEqual(request.used_bytes, cost["bytes"])
+
+    def test_parameter_export_needs_only_one_copy(self):
+        config = self.config | {"seq_len": 256, "pred_len": 128}
+        weights = {
+            name: np.arange(128 * 256, dtype=np.float32).reshape(128, 256)
+            if name.endswith(".weight")
+            else np.zeros(128, np.float32)
+            for name in self.weights
+        }
+        owner = its.CancelToken(memory_bytes=560 << 10)
+        model = its.DLinear(**config, weights=weights, token=owner)
+        request = its.CancelToken(memory_bytes=560 << 10)
+        for token in (owner, request):
+            arrays = model.parameters(token=token)
+            for name, value in weights.items():
+                np.testing.assert_array_equal(arrays[name], value)
+            self.assertEqual(
+                token.copies["tensor_to_numpy"]["bytes"],
+                sum(v.nbytes for v in weights.values()),
+            )
+            del arrays
+        self.assertEqual(request.used_bytes, 0)
+        small = its.CancelToken(memory_bytes=400 << 10)
+        with self.assertRaises(its.ResourceError):
+            model.parameters(token=small)
+        self.assertEqual(small.used_bytes, 0)
+
+    def test_candidate_stays_charged_until_gradient_export(self):
+        config = self.config | {"seq_len": 256, "pred_len": 128, "moving_avg": 1}
+        weights = {
+            name: np.zeros((128, 256) if name.endswith(".weight") else 128, np.float32)
+            for name in self.weights
+        }
+        owner = its.CancelToken()
+        model = its.DLinear(**config, weights=weights, token=owner)
+        resident = owner.used_bytes
+        request = its.CancelToken(memory_bytes=1100 << 10)
+        x = np.ones((1, 256, 2), np.float32)
+        y = np.ones((1, 128, 2), np.float32)
+        trace = model.step(x, y, channels=self.channels, lr=0.125, token=request)
+        self.assertEqual(trace["loss"], 1.0)
+        # 导出最后一个梯度时，旧权重、候选权重、原生梯度、只读梯度副本同时存活。
+        self.assertGreaterEqual(
+            request.peak_bytes, 4 * sum(value.nbytes for value in weights.values())
+        )
+        self.assertEqual(owner.used_bytes, resident)
+        del trace
+        self.assertEqual(request.used_bytes, 0)
+        np.testing.assert_array_equal(
+            model.parameters()["Linear_Trend.bias"], np.full(128, 1 / 512, np.float32)
+        )
+
     def test_one_step_and_snapshot_lifetime(self):
         token = its.CancelToken()
         config = {**self.config, "channels": ["flow"]}

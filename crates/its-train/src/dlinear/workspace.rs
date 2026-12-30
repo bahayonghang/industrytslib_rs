@@ -1,8 +1,10 @@
 use std::num::Saturating as Count;
 
 use candle_core::Tensor;
-use its_core::Error;
-use its_models::dlinear::workspace::{Shapes, bytes, resident, storage, velocity};
+use its_core::{Error, RunContext};
+use its_models::dlinear::workspace::{
+    BatchPermits, Shapes, batch_bytes, bytes, resident, storage, velocity,
+};
 use its_models::dlinear::{Config, DLinear, Named};
 
 use super::{Data, Settings, Sgd, invalid};
@@ -22,11 +24,13 @@ fn tensors(data: &Data) -> [&Tensor; 4] {
 }
 
 pub(super) fn step(
+    run: &RunContext,
     model: &DLinear,
     input: &Tensor,
     target: &Tensor,
     optimizer: &Sgd,
-) -> Result<usize, Error> {
+    prepaid: Option<BatchPermits<'_>>,
+) -> Result<Plan, Error> {
     let shape = Shapes::batch(model, input, Some(target)).map_err(|error| {
         if error.code == "invalid_data" {
             invalid("data", "训练输入或监督维度与模型不符")
@@ -34,8 +38,17 @@ pub(super) fn step(
             error
         }
     })?;
-    let entry = resident(model) + velocity(&optimizer.velocity);
-    bytes(storage([input, target])? + entry + shape.training(optimizer.momentum != 0.).0)
+    let (work, candidate) = shape.training(optimizer.momentum != 0.);
+    Ok(Plan {
+        peak: batch_bytes(
+            run,
+            model,
+            [input, target],
+            velocity(&optimizer.velocity) + work,
+            prepaid,
+        )?,
+        result: bytes(candidate)?,
+    })
 }
 
 // 恢复时包加载器已为参数预留；首次创建则计入外部传入的模型。

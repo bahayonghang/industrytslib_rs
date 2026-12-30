@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use candle_core::Tensor;
-use its_core::{Error, RunContext};
-use its_models::dlinear::workspace::Workspace;
+use its_core::{Error, MemoryPermit, RunContext};
+use its_models::dlinear::workspace::{BatchPermits, Workspace};
 use its_models::dlinear::{Backward, DLinear, ID, Named, NamedView, Pending};
 
 mod epoch;
@@ -87,6 +87,19 @@ impl Sgd {
         input: &Tensor,
         target: &Tensor,
     ) -> Result<Step, Error> {
+        self.step_reserved(run, model, input, target, None)
+            .map(|(step, _)| step)
+    }
+
+    /// 更新许可从同一批工作区分出。调用方在发布候选之前继续持有，提交后由常驻许可接管。
+    pub fn step_reserved(
+        &mut self,
+        run: &RunContext,
+        model: &mut DLinear,
+        input: &Tensor,
+        target: &Tensor,
+        prepaid: Option<BatchPermits<'_>>,
+    ) -> Result<(Step, MemoryPermit), Error> {
         run.check()?;
         if !self.velocity.is_empty()
             && !model
@@ -95,15 +108,22 @@ impl Sgd {
         {
             return Err(invalid("optimizer", "已有动量的参数名或形状与模型不符"));
         }
-        let mut workspace = Workspace::reserve(run, workspace::step(model, input, target, self)?)?;
-        let update = self.compute(&mut workspace, model, input, target)?;
+        let plan = workspace::step(run, model, input, target, self, prepaid)?;
+        let mut workspace = Workspace::reserve(run, plan.peak)?;
+        let backward = workspace.backward_reserved(model, input, target, prepaid)?;
+        let Update {
+            model: updated,
+            velocity,
+            backward,
+        } = self.update(model, backward)?;
         let step = Step {
-            backward: update.backward.retain()?,
+            backward: backward.retain()?,
         };
+        let candidate = workspace.split_off(plan.result)?;
         run.check()?;
-        *model = update.model;
-        self.velocity = update.velocity;
-        Ok(step)
+        *model = updated;
+        self.velocity = velocity;
+        Ok((step, candidate))
     }
 
     fn compute<'a>(
@@ -113,7 +133,14 @@ impl Sgd {
         input: &Tensor,
         target: &Tensor,
     ) -> Result<Update<'a>, Error> {
-        let backward = workspace.backward_mse(model, input, target)?;
+        self.update(model, workspace.backward_mse(model, input, target)?)
+    }
+
+    fn update<'a>(
+        &self,
+        model: &DLinear,
+        backward: Backward<Pending<'a>>,
+    ) -> Result<Update<'a>, Error> {
         let mut velocity = Named::new();
         let mut weights = Named::new();
         for (name, parameter) in model.parameters().iter() {
