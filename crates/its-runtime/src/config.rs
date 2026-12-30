@@ -118,29 +118,22 @@ fn syntax_field(text: &str, error: &toml::de::Error) -> String {
     )
 }
 
-/// 缺键和重复键的错误路径停在父对象。只提取键名，不转发包含输入值的原文。
+/// 派生结构体的未知键已经包含在路径中。只补充停在父对象上的错误，
+/// 不从含候选列表的 Serde 未知字段消息中反推键名。
 pub(crate) fn field_path(mut field: String, message: &str) -> String {
-    let duplicate = message.strip_prefix("duplicate field `");
-    let key = if let Some(rest) = duplicate {
-        // 动态列名中也可以有反引号。
-        rest.rsplit_once('`').map(|(key, _)| key)
-    } else if message.starts_with("missing field `") || message.starts_with("unknown field `") {
-        message.split('`').nth(1)
-    } else {
-        None
-    };
+    let key = message
+        .strip_prefix("missing field `")
+        .or_else(|| message.strip_prefix("duplicate field `"))
+        .or_else(|| message.strip_prefix("unknown map key `"))
+        .and_then(|rest| rest.rsplit_once('`'))
+        .map(|(key, _)| key);
     if let Some(key) = key {
         if field == "." || field == "?" {
             return key.to_owned();
         }
-        if duplicate.is_some()
-            || message.starts_with("missing field")
-            || field.rsplit('.').next() != Some(key)
-        {
-            field.truncate(field.trim_end_matches(".?").len());
-            field.push('.');
-            field.push_str(key);
-        }
+        field.truncate(field.trim_end_matches(".?").len());
+        field.push('.');
+        field.push_str(key);
     }
     field
 }

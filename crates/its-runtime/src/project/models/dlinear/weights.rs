@@ -35,7 +35,10 @@ impl<'de> Deserialize<'de> for Weights {
                     } else if entry.key().ends_with(".bias") {
                         Parameter::Bias(map.next_value::<Checked<Vec<f32>>>()?.0)
                     } else {
-                        return Err(M::Error::unknown_field(entry.key(), &[]));
+                        return Err(M::Error::custom(format_args!(
+                            "unknown map key `{}`",
+                            entry.key()
+                        )));
                     };
                     entry.insert(parameter);
                 }

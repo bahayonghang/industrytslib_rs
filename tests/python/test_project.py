@@ -156,9 +156,18 @@ input="windows.json"
                 self.file.write_bytes(project.encode())
                 self.data.write_bytes(raw.encode())
                 self.reject('invalid_data', stage=stage, field=field, reason='项目输入字段重复')
-        self.file.write_bytes(self.project.replace(_RIDGE, dlinear).encode())
-        self.data.write_bytes(b'{"weights":{"not_a_projection":[]}}')
-        self.reject('invalid_data', stage='train', field='weights.not_a_projection')
+
+    def test_unknown_fields_keep_the_whole_key_exactly_once(self):
+        dlinear = 'time_series:forecasting:DLinear'
+        for name in ('not_a_projection', 'weights', 'a.b`c', 'a`, expected `v'):
+            with self.subTest(name=name):
+                for model, group in [(dlinear, 'weights'), (_RIDGE, 'parameters')]:
+                    self.file.write_bytes(self.project.replace(_RIDGE, model).encode())
+                    self.data.write_bytes(json.dumps({group: {name: 'private'}}).encode())
+                    self.reject('invalid_data', stage='train', field=f'{group}.{name}',
+                                reason='项目输入含不支持的字段')
+                self.file.write_bytes((self.project + _SEARCH + f'"{name}" = 2\n').encode())
+                self.reject('unknown_field', stage='project', run_id=None, field=f'search.{name}')
 
     def test_solver_checks_integer_precision_and_exact_budget_before_workspaces(self):
         base = Path(__file__).resolve().parents[2] / 'evidence/references'
@@ -251,6 +260,7 @@ input="windows.json"
             ('parameters.weights', [1], 'invalid_preprocess'),
             ('parameters.window_size', 0, 'invalid_preprocess'),
             ('parameters.unknown', 1, 'invalid_preprocess'),
+            ('parameters.a`b', 1, 'invalid_preprocess'),
         ])
         reject_changes('optimization:solver:NSGA2', 'fixed_population', 'fixed_population', [
             ('tol_g', -1, 'invalid_constraint'), ('tol_h', -1, 'invalid_constraint'),

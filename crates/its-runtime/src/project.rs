@@ -201,7 +201,8 @@ fn decode<'a, T: Deserialize<'a>>(input: &'a [u8]) -> Result<T, Error> {
         let field = crate::config::field_path(err.path().to_string(), &message);
         let reason = if message.starts_with("missing field `") {
             "项目输入缺少必需字段"
-        } else if message.starts_with("unknown field `") {
+        } else if message.starts_with("unknown field `") || message.starts_with("unknown map key `")
+        {
             "项目输入含不支持的字段"
         } else if message.starts_with("duplicate field `") {
             "项目输入字段重复"
