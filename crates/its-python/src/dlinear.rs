@@ -10,7 +10,7 @@ use its_models::dlinear::{Config, DLinear, ID, Named, TensorView};
 use its_train::dlinear::Sgd;
 use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::buffer::{Snapshot, check_names, input, names, require_copy, snapshot, view};
 use crate::{CancelToken, compute, error};
@@ -239,6 +239,11 @@ impl PyDLinear {
         }
         let mut keys = 0usize;
         for (key, _) in weights.iter() {
+            token.ctx.check().map_err(error)?;
+            // 后续按投影名称查找，不能让键的相等比较改写已计量的参数表。
+            if !key.is_exact_instance_of::<PyString>() {
+                return Err(incompatible());
+            }
             keys = keys.saturating_add(key.extract::<&str>().map_err(|_| incompatible())?.len());
         }
         let (metadata, scratch) =

@@ -1,19 +1,40 @@
 //! 允许浮点协议。整数输入须按原整数比较，不能先由 NumPy 将比较双方提升为浮点数。
-use pyo3::{prelude::*, types::PyInt};
+use pyo3::{
+    prelude::*,
+    sync::PyOnceLock,
+    types::{PyFloat, PyInt, PyType},
+};
 
-/// int 子类可以同时改写 __float__、__index__ 和相等比较。由内建 int 读取原值，
-/// 再用同一个普通整数转换并核对。NumPy 整数仍按整数协议比较，不能让 NumPy 提升比较精度。
-fn checked(value: &Bound<'_, PyAny>, digits: u32, invalid: impl Fn() -> PyErr) -> PyResult<f64> {
-    let original;
-    let value = if value.is_instance_of::<PyInt>() && !value.is_exact_instance_of::<PyInt>() {
-        original = value
-            .py()
+/// 子类可同时改写 __float__、__index__、item 和相等比较。用基类描述符读取
+/// 实际存储的整数，再从同一个普通整数转换和比较。常用的内建类型无需额外引用。
+fn integer_value<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if value.is_exact_instance_of::<PyInt>() || value.is_exact_instance_of::<PyFloat>() {
+        return Ok(None);
+    }
+    let py = value.py();
+    if value.is_instance_of::<PyInt>() {
+        return py
             .get_type::<PyInt>()
-            .call_method1("__index__", (value,))?;
-        &original
-    } else {
-        value
-    };
+            .call_method1("__index__", (value,))
+            .map(Some);
+    }
+    static INTEGER: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    static GENERIC: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    if value
+        .get_type()
+        .is_subclass(INTEGER.import(py, "numpy", "integer")?)?
+    {
+        return GENERIC
+            .import(py, "numpy", "generic")?
+            .call_method1("item", (value,))
+            .map(Some);
+    }
+    Ok(None)
+}
+
+fn checked(value: &Bound<'_, PyAny>, digits: u32, invalid: impl Fn() -> PyErr) -> PyResult<f64> {
+    let original = integer_value(value).map_err(|_| invalid())?;
+    let value = original.as_ref().unwrap_or(value);
     let number = value.extract::<f64>().map_err(|_| invalid())?;
     let rounded = if digits == f32::MANTISSA_DIGITS {
         f64::from(number as f32)

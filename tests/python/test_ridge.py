@@ -223,12 +223,22 @@ class RidgeTests(unittest.TestCase):
             def __float__(self):
                 return 1.0
 
+        class Disguised(np.uint64):
+            def __float__(self):
+                return 1.0
+
+            def __index__(self):
+                return 1
+
+            def item(self):
+                return 1
+
         x = np.ones((1, 1, 1))
         spec = dict(columns=["a"], target_columns=["a"], pred_len=1)
         params = dict(mean=[0], scale=[1], fit_range=(0, 1), standardized=True)
         for value in (
             2**53 + 1, 2**100 + 1, np.int64(2**53 + 1), 2**1024,
-            Rounded(2**53 + 1), Small(2**53 + 1),
+            Rounded(2**53 + 1), Small(2**53 + 1), Disguised(2**63 + 1),
         ):
             for field in ("mean", "scale", "alpha"):
                 token = its.CancelToken()

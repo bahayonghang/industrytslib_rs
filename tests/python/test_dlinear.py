@@ -247,6 +247,26 @@ class DLinearTest(unittest.TestCase):
         self.assertNotIn("numpy_writable", token.copies)
         self.assertIn("config_names", token.copies)
 
+    def test_parameter_lookup_cannot_extend_the_admitted_table(self):
+        class Key(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                weights["k" * 65536] = weights["Linear_Trend.bias"]
+                return super().__eq__(other)
+
+        weights = self.weights.copy()
+        name = "Linear_Seasonal.weight"
+        weights[Key(name)] = weights.pop(name)
+        token = its.CancelToken(memory_bytes=8192)
+        with self.assertRaises(its.ModelError) as caught:
+            its.DLinear(**self.config, weights=weights, token=token)
+        self.assertEqual(caught.exception.field, "weights")
+        self.assertEqual(len(weights), 4)
+        self.assertNotIn("parameter_names", token.copies)
+        self.assertNotIn("numpy_writable", token.copies)
+        self.assertEqual(token.used_bytes, 0)
+
     def test_preflight_before_weight_snapshot_or_package_read(self):
         width = 16384
         config = self.config | {"seq_len": width}
@@ -426,13 +446,23 @@ class DLinearTest(unittest.TestCase):
             def __float__(self):
                 return 1.0
 
+        class SmallScalar(np.int64):
+            def __float__(self):
+                return 1.0
+
+            def __index__(self):
+                return 1
+
         model = its.DLinear(**self.config, weights=self.weights)
         x = np.ones((1024, 3, 2), np.float32)
         y = x[:, :1]
         args = dict(x=x, target=y, channels=self.channels, lr=0.125)
         for change, code, field in (
             *[({"lr": rate}, "invalid_training", "optimizer")
-              for rate in (0, -1, float("inf"), float("nan"), 2**24 + 1, Small(2**24 + 1), np.int64(2**24 + 1))],
+              for rate in (
+                  0, -1, float("inf"), float("nan"), 2**24 + 1,
+                  Small(2**24 + 1), np.int64(2**24 + 1), SmallScalar(2**24 + 1),
+              )],
             ({"target": y[:1]}, "invalid_shape", "target"),
             ({"target": y.astype(np.float64)}, "invalid_shape", "target"),
             ({"target_valid": np.ones_like(x, dtype=bool)}, "invalid_shape", "target"),
