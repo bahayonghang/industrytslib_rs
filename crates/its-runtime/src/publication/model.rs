@@ -14,9 +14,9 @@ use its_models::ridge::{RidgeModel, Structure, Values};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::Hash;
+use super::{Hash, score::Score};
 
-fn invalid(field: &str, reason: &str) -> Error {
+pub(super) fn invalid(field: &str, reason: &str) -> Error {
     Error::new("invalid_publication", field, "publication", reason)
 }
 
@@ -191,44 +191,6 @@ fn names<'a>(columns: &'a [String], field: &str) -> Result<Vec<&'a String>, Erro
     Ok(sorted)
 }
 
-// 非负平方项用 Neumaier 补偿求和。归一化为高低两部分，避免先舍入再比较造成伪平局。
-fn squared_error(
-    prediction: &[f64],
-    target: &[f64],
-    ctx: &RunContext,
-) -> Result<(f64, f64), Error> {
-    if prediction.len() != target.len() {
-        return Err(invalid("prediction", "验证预测与目标形状不匹配"));
-    }
-    let mut sum = 0.;
-    let mut correction = 0.;
-    for (i, (&y, &expected)) in prediction.iter().zip(target).enumerate() {
-        if i.is_multiple_of(4096) {
-            ctx.check()?;
-        }
-        if !expected.is_finite() {
-            return Err(invalid("target", "验证目标必须为有限数"));
-        }
-        let diff = y - expected;
-        let square = diff * diff;
-        let next = sum + square;
-        if !next.is_finite() {
-            return Err(invalid("mse", "验证平方误差超出有限数范围"));
-        }
-        correction += if sum >= square {
-            (sum - next) + square
-        } else {
-            (square - next) + sum
-        };
-        sum = next;
-    }
-    let high = sum + correction;
-    if !high.is_finite() {
-        return Err(invalid("mse", "验证平方误差超出有限数范围"));
-    }
-    Ok((high, (sum - high) + correction))
-}
-
 impl Contract {
     pub fn columns(&self) -> &[String] {
         match &self.network {
@@ -375,33 +337,30 @@ impl Contract {
         if (input.len() / axes.history).checked_mul(axes.future) != Some(target.len()) {
             return Err(invalid("target", "验证目标与批次、预测步或通道不匹配"));
         }
-        let mut best = None;
-        let mut minimum = (f64::INFINITY, 0.);
+        let mut best: Option<(Score, Best<'a>)> = None;
         for (run_id, model) in candidates {
             ctx.check()?;
             if run_id.trim().is_empty() {
                 return Err(invalid("run_id", "来源运行标识不能为空"));
             }
             let forecast = model.predict(self, input, ctx)?;
-            // 全部候选共用同一分母，先比较平方和，仅对优胜者计算均方误差。
-            let error = squared_error(forecast.values(), target, ctx)?;
-            if error < minimum {
-                minimum = error;
-                best = Some((run_id, model));
+            let score = Score::compute(forecast.values(), target, ctx)?;
+            let mse = score.mean(target.len())?;
+            if best.as_ref().is_none_or(|(previous, _)| score < *previous) {
+                best = Some((
+                    score,
+                    Best {
+                        contract: self,
+                        model,
+                        run_id,
+                        mse,
+                    },
+                ));
             }
         }
         ctx.check()?;
-        let (run_id, model) = best.ok_or_else(|| invalid("candidates", "缺少候选模型"))?;
-        let (sum, residual) = minimum;
-        let count = target.len() as f64;
-        let mean = sum / count;
-        let mse = mean + ((-mean).mul_add(count, sum) + residual) / count;
-        Ok(Best {
-            contract: self,
-            model,
-            run_id,
-            mse,
-        })
+        best.map(|(_, selected)| selected)
+            .ok_or_else(|| invalid("candidates", "缺少候选模型"))
     }
 }
 

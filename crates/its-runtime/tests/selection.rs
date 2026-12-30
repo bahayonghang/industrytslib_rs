@@ -187,6 +187,62 @@ mod ridge {
     }
 
     #[test]
+    fn squared_residuals_do_not_reverse_the_choice_at_large_offsets() {
+        let ctx = RunContext::new(1 << 20, None);
+        let contract = contract();
+        let zero = constant(-2., &ctx);
+        let one = constant(-1.5, &ctx);
+        // 对称的大目标贡献 2x² 和 2x²+2，另两个窗口贡献 1.25 和 0.25。
+        for x in [1e8, 1e16, 1e40] {
+            let mut target = [x, -x, 1., 0.5];
+            for _ in 0..2 {
+                let selected = contract
+                    .select(
+                        [
+                            ("one", Predictor::Ridge(&one)),
+                            ("zero", Predictor::Ridge(&zero)),
+                        ],
+                        Validation {
+                            input: &[4.; 4],
+                            target: &target,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                assert_eq!(selected.run_id(), "zero", "target={target:?}");
+                target.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn mse_rounds_once_after_division_including_subnormal_ties() {
+        let ctx = RunContext::new(1 << 20, None);
+        let contract = contract();
+        let zero = constant(-2., &ctx);
+        let tiny = 2f64.powi(-537);
+        for (target, expected) in [
+            (&[1., 0., 0.][..], 1. / 3.),
+            (&[2f64.powi(512), 0.], 2f64.powi(1023)),
+            (&[tiny, 0.], 0.),
+            (&[tiny, 2. * tiny], f64::from_bits(2)),
+            (&[tiny, tiny, tiny, 0.], f64::from_bits(1)),
+        ] {
+            let choice = contract
+                .select(
+                    [("zero", Predictor::Ridge(&zero))],
+                    Validation {
+                        input: &[4.; 4][..target.len()],
+                        target,
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(choice.mse(), expected);
+        }
+    }
+
+    #[test]
     fn selects_on_all_raw_targets_and_keeps_first_minimum() {
         let ctx = RunContext::new(1 << 20, None);
         let contract = contract();
