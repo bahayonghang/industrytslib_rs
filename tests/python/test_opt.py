@@ -1,0 +1,311 @@
+"""从已安装包验证 NSGA-II 的批量回调、整批提交和缓冲区归属。"""
+
+import gc
+import threading
+import unittest
+
+import industrytslib_rs as its
+import numpy as np
+from industrytslib_rs import opt
+
+
+def problem_spec():
+    return opt.ProblemSpec(
+        variables=[opt.Real(-2., 2.), opt.Real(-2., 2.)],
+        directions=['min', 'min'], n_ineq=1, n_eq=0,
+    )
+
+
+def scores(batch):
+    x = batch.x
+    f = np.column_stack(((x ** 2).sum(axis=1), ((x - 1) ** 2).sum(axis=1)))
+    return opt.EvaluationBatch(ids=batch.ids, F=f, G=x.sum(axis=1, keepdims=True) - 1.)
+
+
+class BatchOptimization(unittest.TestCase):
+    def test_joint_callback_matches_reversed_external_scores(self):
+        spec = problem_spec()
+        solver = opt.NSGA2(population_size=32)
+        seen = []
+        caller = threading.get_ident()
+
+        def evaluate(batch):
+            self.assertEqual(threading.get_ident(), caller)
+            self.assertEqual((batch.x.shape, batch.x.dtype), ((32, 2), np.float64))
+            self.assertFalse(batch.x.flags.writeable)
+            self.assertEqual(len(set(batch.ids)), 32)
+            seen.append(batch.x.copy())
+            return scores(batch)
+
+        direct = solver.solve(opt.Problem(spec, evaluate_batch=evaluate), budget=320, seed=7)
+        self.assertEqual((len(seen), direct.stats.calls, direct.stats.actual_rows), (10, 10, 320))
+        self.assertEqual((direct.termination, direct.stats.committed), ('budget', 320))
+        self.assertFalse(direct.no_solution)
+        with solver.start(spec, budget=320, seed=7) as session:
+            while (batch := session.ask()) is not None:
+                np.testing.assert_array_equal(batch.x, seen[batch.ids[0].batch])
+                response = scores(batch)
+                session.tell(opt.EvaluationBatch(batch.ids[::-1], response.F[::-1], response.G[::-1]))
+            external = session.result()
+        self.assertNotEqual(direct.archive[0].id.run, external.archive[0].id.run)
+        for collection in ('population', 'archive', 'final_front'):
+            def rows(result):
+                return [(r.id.batch, r.id.row, r.x, r.F, r.G, r.H, r.cv)
+                        for r in getattr(result, collection)]
+            self.assertEqual(rows(direct), rows(external))
+        for row in external.archive:
+            x, y = row.x
+            self.assertEqual(row.cv, 0.)
+            self.assertLessEqual(row.G[0], 0.)
+            self.assertAlmostEqual(row.F[0], x*x + y*y)
+            self.assertAlmostEqual(row.F[1], (x-1)**2 + (y-1)**2)
+
+    def test_bad_batches_do_not_advance_the_population_or_random_stream(self):
+        spec = problem_spec()
+        solver = opt.NSGA2(8)
+        token = its.CancelToken()
+        with solver.start(spec, budget=24, seed=13, token=token) as trial, \
+                solver.start(spec, budget=24, seed=13) as control:
+            initial = trial.ask()
+            previous = scores(initial)
+            trial.tell(previous)
+            control.tell(scores(control.ask()))
+            current, foreign = trial.ask(), control.ask()
+            with self.assertRaises(its.OptimizationError) as active:
+                trial.ask()
+            self.assertEqual(active.exception.code, 'in_flight')
+            good = scores(current)
+            bad_f = good.F.copy()
+            bad_f[-1, 1] = np.nan
+            bad_g = good.G.copy()
+            bad_g[-1] = np.inf
+            before = token.used_bytes
+            for submitted, kind, code in (
+                (previous, its.OptimizationError, 'unknown'),
+                (scores(foreign), its.OptimizationError, 'unknown'),
+                (good._replace(ids=good.ids[:-1] + good.ids[:1]), its.OptimizationError, 'duplicate'),
+                (good._replace(ids=good.ids[:-1]), its.ShapeError, 'shape'),
+                (good._replace(F=good.F[:, 0]), its.ShapeError, 'shape'),
+                (good._replace(F=good.F.astype(np.float32)), its.ShapeError, 'invalid_shape'),
+                (good._replace(F=bad_f), its.OptimizationError, 'nonfinite'),
+                (good._replace(G=bad_g), its.OptimizationError, 'nonfinite'),
+                (good._replace(G=None), its.ShapeError, 'invalid_shape'),
+                (good._replace(G=good.G[:1]), its.ShapeError, 'shape'),
+                (good._replace(H=np.empty((7, 0))), its.ShapeError, 'shape'),
+            ):
+                with self.subTest(code=code), self.assertRaises(kind) as failure:
+                    trial.tell(submitted)
+                self.assertEqual(failure.exception.code, code)
+                self.assertEqual((trial.stats.issued, trial.stats.committed, trial.stats.actual_rows),
+                                 (16, 8, 8))
+                self.assertEqual(token.used_bytes, before)
+            trial.tell(good)
+            control.tell(scores(foreign))
+            with self.assertRaises(its.OptimizationError) as closed:
+                trial.tell(good)
+            self.assertEqual(closed.exception.code, 'closed')
+            np.testing.assert_array_equal(trial.ask().x, control.ask().x)
+
+    def test_integer_precision_choice_dictionary_and_scaled_constraint_diagnostics(self):
+        labels = ['低', '高']
+        lower = 2**53 + 1
+        spec = opt.ProblemSpec(
+            [opt.Real(0., 1.), opt.Integer(lower, lower + 6, 2), opt.Binary(), opt.Choice(labels)],
+            ['max'], n_ineq=1, n_eq=1, eq_tolerance=[.25], ineq_scale=2., eq_scale=4.,
+        )
+        solver = opt.NSGA2(4)
+        with solver.start(spec, budget=5, seed=1) as session:
+            labels.reverse()
+            batch = session.ask()
+            self.assertEqual(batch.dictionaries, (None, None, None, ('低', '高')))
+            for col, dtype in zip(batch.x, (np.float64, np.int64, np.bool_, np.uint64), strict=True):
+                self.assertEqual((col.dtype, col.shape), (dtype, (4,)))
+                with self.assertRaises(ValueError):
+                    col.setflags(write=True)
+            self.assertTrue(set(batch.x[1].tolist()) <= {lower + 2*i for i in range(4)})
+            self.assertTrue(set(batch.x[3].tolist()) <= {0, 1})
+            session.tell(opt.EvaluationBatch(
+                batch.ids, np.array([[3.], [1.], [2.], [10.]]),
+                np.array([[0.], [-1.], [0.], [2.]]), np.array([[.25], [-.25], [0.], [-1.25]]),
+            ))
+            self.assertIsNone(session.ask())
+            result = session.result()
+        self.assertEqual((result.termination, result.remaining), ('remainder', 1))
+        self.assertEqual([(r.id, r.F) for r in result.archive], [(batch.ids[0], (3.,))])
+        rejected = result.infeasible[0]
+        self.assertEqual((rejected.id, rejected.G, rejected.H, rejected.cv),
+                         (batch.ids[3], (2.,), (-1.25,), 1.25))
+        self.assertEqual(rejected.x, tuple(col[3].item() for col in batch.x))
+
+    def test_infeasible_duplicates_count_as_events_not_solutions(self):
+        spec = opt.ProblemSpec([opt.Integer(11, 11)], ['min'], n_ineq=1)
+        solver = opt.NSGA2(4, eliminate_duplicates=False)
+
+        def reject(batch):
+            return opt.EvaluationBatch(batch.ids, np.zeros((4, 1)), np.ones((4, 1)))
+
+        result = solver.solve(opt.Problem(spec, reject), budget=8, seed=9)
+        self.assertTrue(result.no_solution)
+        self.assertFalse(result.archive)
+        self.assertEqual((result.stats.issued, result.stats.actual_rows, result.stats.unique), (8, 8, 1))
+        self.assertEqual(result.infeasible[0].cv, 1.)
+
+    def test_input_aliases_cannot_change_scores_and_slices_retain_only_their_storage(self):
+        token = its.CancelToken()
+        spec = opt.ProblemSpec([opt.Real(-1., 1.)], ['min'])
+        with opt.NSGA2(4).start(spec, budget=8, seed=8, token=token) as session:
+            batch = session.ask()
+            retained = batch.x[::2, 0]
+            before = retained.copy()
+            x_bytes = batch.x.nbytes
+            owner = np.array([[-5.], [1.], [2.], [3.]])
+            readonly = owner.view()
+            readonly.flags.writeable = False
+            session.tell(opt.EvaluationBatch(batch.ids, readonly))
+            owner.fill(100.)
+            batch = session.ask()
+            session.tell(opt.EvaluationBatch(batch.ids[::-1], owner[::-1]))
+            self.assertIsNone(session.ask())
+            result = session.result()
+            self.assertEqual(result.archive[0].F, (-5.,))
+        self.assertEqual(token.copies['numpy_readonly_alias']['bytes'], owner.nbytes)
+        self.assertEqual(token.copies['numpy_strided']['bytes'], owner.nbytes)
+        self.assertEqual(token.copies['opt_candidates']['bytes'], 2*x_bytes)
+        del result, batch
+        gc.collect()
+        token.cancel()
+        np.testing.assert_array_equal(retained, before)
+        self.assertEqual(token.used_bytes, x_bytes)
+        del retained
+        self.assertEqual(token.used_bytes, 0)
+
+    def test_callback_error_chains_traceback_and_charges_launched_batch_once(self):
+        seen = []
+        cause = LookupError('模拟外部评价失败')
+
+        def stop(batch):
+            seen.append(batch.ids[0])
+            if len(seen) == 2:
+                raise cause
+            return scores(batch)
+
+        with self.assertRaises(its.OptimizationError) as failure:
+            opt.NSGA2(8).solve(opt.Problem(problem_spec(), stop), budget=32, seed=7)
+        exc = failure.exception
+        self.assertIs(exc.__cause__, cause)
+        self.assertIsNotNone(cause.__traceback__)
+        self.assertEqual((exc.code, exc.run_id, exc.batch_id), ('callback_failed', seen[1].run, 1))
+        self.assertEqual((exc.stats.calls, exc.stats.actual_rows, exc.stats.failed,
+                          exc.stats.committed, len(seen)), (2, 16, 8, 8, 2))
+
+        def malformed(batch):
+            return scores(batch)._replace(ids=batch.ids[:1])
+
+        with self.assertRaises(its.ShapeError) as invalid:
+            opt.NSGA2(8).solve(opt.Problem(problem_spec(), malformed), budget=32, seed=7)
+        stats = invalid.exception.stats
+        self.assertEqual((stats.failed, stats.actual_rows, stats.committed), (8, 8, 0))
+
+    def test_cancel_during_callback_accounts_late_work_without_publishing(self):
+        token = its.CancelToken()
+
+        def cancel(batch):
+            t = threading.Thread(target=token.cancel)
+            t.start()
+            t.join()
+            return scores(batch)
+
+        with self.assertRaises(its.CancelledError) as interrupted:
+            opt.NSGA2(8).solve(opt.Problem(problem_spec(), cancel), budget=16, seed=7, token=token)
+        stats = interrupted.exception.stats
+        self.assertEqual((stats.calls, stats.issued, stats.actual_rows, stats.committed), (1, 8, 8, 0))
+        self.assertEqual(token.used_bytes, 0)
+
+        def keyboard(batch):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            opt.NSGA2(8).solve(opt.Problem(problem_spec(), keyboard), budget=16, seed=7)
+
+    def test_cancelled_session_rejects_late_submission_and_does_not_double_charge(self):
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
+            reply = scores(session.ask())
+            session.cancel()
+            session.cancel()
+            with self.assertRaises(its.CancelledError):
+                session.tell(reply)
+            with self.assertRaises(its.OptimizationError):
+                session.tell(reply)
+            with self.assertRaises(its.CancelledError):
+                session.ask()
+            with self.assertRaises(its.CancelledError):
+                session.result()
+        self.assertEqual((session.stats.issued, session.stats.committed, session.stats.actual_rows), (4, 0, 4))
+
+    def test_unfinished_context_exit_cancels_and_releases_workspaces(self):
+        token = its.CancelToken()
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+            session.ask()
+            with self.assertRaises(its.OptimizationError):
+                session.result()
+        self.assertEqual(token.used_bytes, 0)
+        self.assertEqual((session.stats.issued, session.stats.committed), (4, 0))
+        with self.assertRaises(its.CancelledError):
+            session.ask()
+
+    def test_retained_slice_consumes_next_request_quota_until_released(self):
+        spec = problem_spec()
+        solver = opt.NSGA2(8)
+
+        def run(token):
+            with solver.start(spec, budget=8, seed=17, token=token) as session:
+                batch = session.ask()
+                session.tell(scores(batch))
+                self.assertIsNone(session.ask())
+                self.assertEqual(session.result().stats.committed, 8)
+                return batch.x[:1]
+
+        probe = its.CancelToken()
+        run(probe)
+        token = its.CancelToken(memory_bytes=probe.peak_bytes)
+        retained = run(token)
+        before = retained.copy()
+        with self.assertRaises(its.ResourceError):
+            run(token)
+        np.testing.assert_array_equal(retained, before)
+        del retained
+        self.assertEqual(token.used_bytes, 0)
+        np.testing.assert_array_equal(run(its.CancelToken(memory_bytes=probe.peak_bytes)), before)
+
+    def test_external_timeout_still_counts_completed_late_rows(self):
+        token = its.CancelToken(timeout_ms=500)
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1, token=token) as session:
+            reply = scores(session.ask())
+            threading.Event().wait(.51)
+            with self.assertRaises(its.TimeoutError) as timeout:
+                session.tell(reply)
+            self.assertEqual(timeout.exception.code, 'deadline_exceeded')
+            self.assertEqual((timeout.exception.stats.actual_rows, session.stats.committed), (4, 0))
+            self.assertGreaterEqual(session.stats.evaluation_ns, 500_000_000)
+            with self.assertRaises(its.TimeoutError):
+                session.ask()
+
+    def test_admission_before_callback_and_unbounded_counts(self):
+        solver = opt.NSGA2(8)
+        for token, kind in ((its.CancelToken(timeout_ms=0), its.TimeoutError),
+                            (its.CancelToken(memory_bytes=1), its.ResourceError)):
+            with self.assertRaises(kind):
+                solver.solve(opt.Problem(problem_spec(), self.fail), budget=8, seed=7, token=token)
+            self.assertEqual((token.used_bytes, token.copies), (0, {}))
+        with self.assertRaises(its.ConfigurationError):
+            solver.start(problem_spec(), budget=8, seed=7, copy=False)
+        with self.assertRaises(its.ResourceError):
+            solver.start(opt.ProblemSpec([opt.Real(0., 1.)], ['min'], n_eq=2**62), budget=8, seed=7)
+        with self.assertRaises(its.ConfigurationError):
+            solver.start(opt.ProblemSpec([opt.Real(0., 2**53 + 1)], ['min']), budget=8, seed=7)
+        with self.assertRaises(its.OptimizationError):
+            solver.start(opt.ProblemSpec([opt.Integer(0, 4, 0)], ['min']), budget=8, seed=7)
+
+
+if __name__ == '__main__':
+    unittest.main()

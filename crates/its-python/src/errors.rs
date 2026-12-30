@@ -22,6 +22,7 @@ exceptions!(
     ModelError,
     DeviceError,
     NumericalError,
+    OptimizationError,
     ResourceError,
     CancelledError,
     TimeoutError
@@ -34,15 +35,26 @@ pub(crate) fn error(e: Error) -> PyErr {
         "deadline_exceeded" => TimeoutError::new_err(message),
         "resource_exhausted" => ResourceError::new_err(message),
         "unsupported_device" => DeviceError::new_err(message),
-        "invalid_shape" => ShapeError::new_err(message),
+        "invalid_shape" | "shape" => ShapeError::new_err(message),
         "invalid_config"
+        | "invalid_toml"
+        | "unknown_field"
+        | "missing_field"
+        | "invalid_type"
+        | "conflict"
+        | "unsupported_version"
+        | "unknown_algorithm"
+        | "invalid_search"
         | "copy_required"
         | "invalid_schema"
         | "invalid_scan"
         | "invalid_preprocess"
         | "unsupported_preprocess"
         | "unsupported_capability" => ConfigurationError::new_err(message),
-        "invalid_source" | "decode_failed" | "version_changed" => DataSourceError::new_err(message),
+        "invalid_source" | "decode_failed" | "version_changed" | "read_input" | "read_project" => {
+            DataSourceError::new_err(message)
+        }
+        "candidate_insensitive" | "invalid_solver" => OptimizationError::new_err(message),
         "invalid_observation"
         | "invalid_time"
         | "invalid_data"
@@ -53,6 +65,7 @@ pub(crate) fn error(e: Error) -> PyErr {
         "invalid_score" | "numerical_error" => NumericalError::new_err(message),
         "invalid_model" | "invalid_ridge" | "invalid_package" | "invalid_training"
         | "tensor_error" | "invalid_checkpoint" => ModelError::new_err(message),
+        _ if e.origin == "its-opt" => OptimizationError::new_err(message),
         _ => IndustryTSError::new_err(message),
     };
     let attach = Python::attach(|py| -> PyResult<()> {
