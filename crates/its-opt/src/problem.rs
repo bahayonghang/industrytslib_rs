@@ -1,5 +1,4 @@
-use crate::{Result, error};
-use std::collections::HashSet;
+use crate::{Result, RunContext, error};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Domain {
@@ -135,9 +134,29 @@ impl Values {
     }
 }
 
-fn unique<'a>(mut names: impl Iterator<Item = &'a String>) -> bool {
-    let mut seen = HashSet::new();
-    names.all(|n| !n.trim().is_empty() && seen.insert(n))
+// 只排序借用的指针，不复制字符串或改动枚举编码。小规格直接逐项比对，无须工作区。
+fn unique<'a>(
+    names: impl Iterator<Item = &'a String> + Clone,
+    ctx: Option<&RunContext>,
+) -> Result<bool> {
+    let count = names.clone().count();
+    if count <= 8 {
+        return Ok(names.clone().enumerate().all(|(i, name)| {
+            !name.trim().is_empty() && !names.clone().take(i).any(|other| other == name)
+        }));
+    }
+    let _scratch = ctx
+        .map(|ctx| ctx.reserve(count * size_of::<&String>()))
+        .transpose()?;
+    let mut sorted = Vec::with_capacity(count);
+    for name in names {
+        if name.trim().is_empty() {
+            return Ok(false);
+        }
+        sorted.push(name);
+    }
+    sorted.sort_unstable();
+    Ok(!sorted.windows(2).any(|pair| pair[0] == pair[1]))
 }
 
 impl ProblemSpec {
@@ -162,13 +181,17 @@ impl ProblemSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_in(None)
+    }
+
+    pub(crate) fn validate_in(&self, ctx: Option<&RunContext>) -> Result<()> {
         if self.id.trim().is_empty()
             || self.version.trim().is_empty()
             || self.variables.is_empty()
             || self.objectives.is_empty()
-            || !unique(self.variables.iter().map(|v| &v.name))
-            || !unique(self.objectives.iter().map(|v| &v.name))
-            || !unique(self.g.iter().chain(&self.h).map(|v| &v.name))
+            || !unique(self.variables.iter().map(|v| &v.name), ctx)?
+            || !unique(self.objectives.iter().map(|v| &v.name), ctx)?
+            || !unique(self.g.iter().chain(&self.h).map(|v| &v.name), ctx)?
         {
             return Err(error(
                 "invalid_spec",
@@ -181,7 +204,9 @@ impl ProblemSpec {
                 Domain::Real { min, max } => min <= max && (max - min).is_finite(),
                 Domain::Integer { min, max, step } => min <= max && *step != 0,
                 Domain::Binary => true,
-                Domain::Choice(dictionary) => !dictionary.is_empty() && unique(dictionary.iter()),
+                Domain::Choice(dictionary) => {
+                    !dictionary.is_empty() && unique(dictionary.iter(), ctx)?
+                }
             };
             if !valid {
                 return Err(error(

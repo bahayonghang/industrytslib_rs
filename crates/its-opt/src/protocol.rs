@@ -73,8 +73,8 @@ impl FrozenSpec {
             Some(permit) => ctx.resize(permit, bytes)?,
             None => ctx.reserve(bytes)?,
         };
+        spec.validate_in(Some(ctx))?;
         let columns_permit = ctx.reserve(columns_bytes)?;
-        spec.validate()?;
         let mut columns = Columns::from(spec.as_ref());
         columns._permit = Some(columns_permit);
         let frozen = Self {

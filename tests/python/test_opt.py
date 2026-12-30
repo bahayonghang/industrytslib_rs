@@ -440,6 +440,25 @@ class BatchOptimization(unittest.TestCase):
 
         self.assertEqual(retained(4), retained(128))
 
+    def test_choice_uniqueness_scratch_is_charged_only_during_validation(self):
+        labels = tuple(f'{n:05d}' for n in range(100_000))
+        spec = opt.ProblemSpec(variables=(opt.Choice(labels),), directions=['min'])
+        solver = opt.NSGA2(4)
+        tight = its.CancelToken(memory_bytes=3_000_000)
+        with self.assertRaises(its.IndustryTSError) as caught:
+            solver.start(spec, budget=4, seed=1, token=tight)
+        self.assertEqual((caught.exception.code, tight.used_bytes), ('resource_exhausted', 0))
+        token = its.CancelToken(memory_bytes=4_000_000)
+        with solver.start(spec, budget=4, seed=1, token=token):
+            self.assertGreaterEqual(token.peak_bytes, 3_700_000)
+            self.assertLess(token.used_bytes, 3_000_000)
+        self.assertEqual(token.used_bytes, 0)
+        duplicate = opt.ProblemSpec(variables=(opt.Choice(labels[:-1] + labels[:1]),), directions=['min'])
+        token = its.CancelToken(memory_bytes=4_000_000)
+        with self.assertRaises(its.IndustryTSError) as invalid:
+            solver.start(duplicate, budget=4, seed=1, token=token)
+        self.assertEqual((invalid.exception.code, token.used_bytes), ('invalid_domain', 0))
+
     def test_retained_slice_consumes_next_request_quota_until_released(self):
         spec = problem_spec()
         solver = opt.NSGA2(8)
