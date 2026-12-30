@@ -71,11 +71,13 @@ Ridge 拟合和预测在复制窗口前先预留求解或输出空间。预处�
 
 外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
 
-## 后续组合接口
+## 项目回放与组合接口
 
-以下配置、训练器、求解和回调示例是目标接口，不属于当前 wheel。[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。
+当前 CPU 包可直接[回放项目](../README.md#回放同一个项目)，也可[独立求解](#独立求解和批量评价)。`its.run(path, token=token)` 接收 TOML 文件路径，返回普通字典。`manifest` 记录设备及其来源、配额、版本和输入摘要。`outputs` 是本次操作的结果。只有配置了候选搜索才返回非空的 `search`。`token.copies["project_json"]` 记录结果从 Rust 交给 Python 的一次字节复制。解码后的字典由 Python 持有，不计入 Rust 常驻内存。
 
-### 按配置运行和加载模型
+### 后续配置和模型接口
+
+下面两节的 `Overrides`、`TrainResult`、`Config`、`Trainer` 和通用模型工厂是目标接口，当前 wheel 尚未提供。
 
 ```python
 from pathlib import Path
@@ -163,7 +165,7 @@ with solver.start(spec, budget=320, seed=7) as session:
 | Python 回调抛错 | 停止派发，携带批次标识，在调用线程以原异常及回溯作为 `__cause__` 抛出对应阶段异常，不记为无解 |
 | 请求取消或超过时限 | 分别抛 `its.CancelledError`、`its.TimeoutError`，保留诊断信息，不发布半包或返回成功建议。用户中断清理后重抛 `KeyboardInterrupt` |
 
-同步 `run` 需要外部取消时，改用 `job = its.submit(config, overrides=...)`，从另一线程调用 `job.cancel()`，由 `job.result()` 取回同型结果或异常。分层训练、预测和求解可显式传入共享的 `CancelToken`，交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已启动的 GPU 计算或 Python 回调不保证立即停止，等待安全退出后释放资源，迟到结果不提交。同步等待期间定期检查 Python 信号。
+同步 `run`、分层训练、预测和求解都可传入 `CancelToken`，从另一线程调用 `token.cancel()`。交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已经启动的 Python 回调须等它安全退出，迟到的合法回传只计工作量，不更新种群。同步等待期间定期检查 Python 信号。
 
 ## GIL 和缓冲区所有权
 
