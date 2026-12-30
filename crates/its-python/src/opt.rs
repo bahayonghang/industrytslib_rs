@@ -52,7 +52,16 @@ impl OptSession {
         // 完整快照必须交给 SDK 校验并核账。即使已经收到中断，也要先通知会话
         // 禁止更新种群，等计量完成后再向调用者重抛原信号。
         let signal = py.check_signals().inspect_err(|_| self.token.ctx.cancel());
-        let result = worker(py, &self.token, |_| session.tell(replies));
+        let result = worker(py, &self.token, |ctx| {
+            if let Err(e) = session.tell(replies) {
+                // 前一次非法回传可能已使 SDK 关闭批次。只有首次合法迟到核账才优先报告停止原因。
+                if e.code == "closed" && session.report().stats.actual_rows != before {
+                    ctx.check()?;
+                }
+                return Err(e);
+            }
+            Ok(())
+        });
         if session.report().stats.actual_rows != before {
             self.pending = None;
         }

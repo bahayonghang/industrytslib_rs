@@ -274,6 +274,24 @@ class BatchOptimization(unittest.TestCase):
                 session.result()
         self.assertEqual((session.stats.issued, session.stats.committed, session.stats.actual_rows), (4, 0, 4))
 
+    def test_invalid_late_ids_do_not_consume_the_first_valid_reply(self):
+        with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
+            reply = scores(session.ask())
+            session.cancel()
+            with self.assertRaises(its.CancelledError) as invalid:
+                session.tell(reply._replace(ids=reply.ids[:1] * 4))
+            self.assertEqual((invalid.exception.stats.calls, session.stats.actual_rows), (0, 0))
+            with self.assertRaises(its.CancelledError) as late:
+                session.tell(reply)
+            exc = late.exception
+            self.assertEqual((exc.run_id, exc.batch_id, exc.stage), (reply.ids[0].run, 0, 'initial'))
+            self.assertEqual((exc.stats.calls, exc.stats.actual_rows, exc.stats.failed, exc.stats.committed),
+                             (1, 4, 0, 0))
+            with self.assertRaises(its.OptimizationError) as repeated:
+                session.tell(reply)
+            self.assertEqual((repeated.exception.code, repeated.exception.batch_id), ('closed', None))
+            self.assertEqual((session.stats.calls, session.stats.actual_rows, session.stats.committed), (1, 4, 0))
+
     def test_cancel_before_next_ask_does_not_blame_the_committed_batch(self):
         with opt.NSGA2(4).start(problem_spec(), budget=8, seed=1) as session:
             batch = session.ask()
