@@ -422,13 +422,17 @@ class DLinearTest(unittest.TestCase):
         self.assertEqual(token.used_bytes, 0)
 
     def test_step_preflight_checks_optimizer_and_both_windows_before_copy(self):
+        class Small(int):
+            def __float__(self):
+                return 1.0
+
         model = its.DLinear(**self.config, weights=self.weights)
         x = np.ones((1024, 3, 2), np.float32)
         y = x[:, :1]
         args = dict(x=x, target=y, channels=self.channels, lr=0.125)
         for change, code, field in (
             *[({"lr": rate}, "invalid_training", "optimizer")
-              for rate in (0, -1, float("inf"), float("nan"), 2**24 + 1)],
+              for rate in (0, -1, float("inf"), float("nan"), 2**24 + 1, Small(2**24 + 1), np.int64(2**24 + 1))],
             ({"target": y[:1]}, "invalid_shape", "target"),
             ({"target": y.astype(np.float64)}, "invalid_shape", "target"),
             ({"target_valid": np.ones_like(x, dtype=bool)}, "invalid_shape", "target"),

@@ -61,17 +61,6 @@ pub(super) fn encode<'py>(
         let field = key.extract::<&str>()?;
         let check = |item: &Bound<'_, PyAny>| -> PyResult<()> {
             if item.is_instance_of::<PyInt>() {
-                // JSON 写入 int 子类的内建整数值，不调用它自定义的 __float__。
-                let integer;
-                let item = if item.is_exact_instance_of::<PyInt>() {
-                    item
-                } else {
-                    integer = item
-                        .py()
-                        .get_type::<PyInt>()
-                        .call_method1("__index__", (item,))?;
-                    &integer
-                };
                 scalar::float64(item, || {
                     error(Error::new(
                         "invalid_config",

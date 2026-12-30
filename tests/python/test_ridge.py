@@ -215,10 +215,21 @@ class RidgeTests(unittest.TestCase):
                     self.assertEqual(token.used_bytes, 0)
 
     def test_config_integer_precision_before_matrix_or_package(self):
+        class Rounded(int):
+            def __index__(self):
+                return int(float(self))
+
+        class Small(int):
+            def __float__(self):
+                return 1.0
+
         x = np.ones((1, 1, 1))
         spec = dict(columns=["a"], target_columns=["a"], pred_len=1)
         params = dict(mean=[0], scale=[1], fit_range=(0, 1), standardized=True)
-        for value in (2**53 + 1, 2**100 + 1, np.int64(2**53 + 1), 2**1024):
+        for value in (
+            2**53 + 1, 2**100 + 1, np.int64(2**53 + 1), 2**1024,
+            Rounded(2**53 + 1), Small(2**53 + 1),
+        ):
             for field in ("mean", "scale", "alpha"):
                 token = its.CancelToken()
                 args = params | {field: value if field == "alpha" else [value]}
