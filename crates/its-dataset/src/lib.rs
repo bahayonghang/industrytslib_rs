@@ -78,6 +78,15 @@ fn invalid(field: &'static str, reason: &'static str) -> Error {
     Error::new("invalid_dataset", field, "dataset", reason)
 }
 
+fn empty_partition() -> Error {
+    Error::new(
+        "empty_partition",
+        "labels",
+        "dataset",
+        "切分后存在无有效监督的分区",
+    )
+}
+
 fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
     let mut items = Vec::new();
     items.try_reserve_exact(capacity).map_err(|_| {
@@ -92,6 +101,59 @@ fn allocated<T>(capacity: usize) -> Result<Vec<T>, Error> {
 }
 
 impl Plan {
+    fn reserve_minimum_index(&self, ctx: &RunContext) -> Result<MemoryPermit, Error> {
+        let span = self
+            .validation_end
+            .checked_sub(self.train_end)
+            .ok_or_else(|| invalid("plan", "分区时间跨度溢出"))?;
+        if self.step_ms <= 0
+            || self.history == 0
+            || self.horizon == 0
+            || self.features.is_empty()
+            || self.targets.is_empty()
+            || span <= 0
+            || span % self.step_ms != 0
+        {
+            return Err(invalid("plan", "时间边界、窗口或列定义无效"));
+        }
+        // 验证区两端在计划中已知。严格隔离时，历史和有限预热也不能跨左边界。
+        let validation = (span / self.step_ms) as usize;
+        let mut warmup = 0;
+        for feature in &self.features {
+            let (required, _, _) = feature.requirements(validation)?;
+            warmup = warmup.max(required);
+        }
+        // 训练必须从段内取得历史。其起点即段起点，有限预热和索引阶段一样可截断。
+        // 验证和测试在严格模式下还要各自留出完整的历史及隔离带。
+        let train = self.history as u128 + self.horizon as u128;
+        let held_out = if self.strict {
+            train + warmup as u128
+        } else {
+            self.horizon as u128
+        };
+        let step = self.step_ms as u128;
+        let validation = validation as u128;
+        // 只比较格数，不将不可信的窗口长度乘以毫秒步长。时间端点及整段跨度都须可表示。
+        if held_out > validation
+            || train > self.train_end.abs_diff(i64::MIN) as u128 / step
+            || held_out > self.validation_end.abs_diff(i64::MAX) as u128 / step
+            || train + validation + held_out > i64::MAX as u128 / step
+        {
+            return Err(empty_partition());
+        }
+        // 即便两侧只各取一个窗口，索引也要为整个验证区和最短测试区保留候选位置。
+        ctx.reserve(self.index_bytes(validation + held_out + 1)?)
+    }
+
+    fn index_bytes(&self, capacity: u128) -> Result<usize, Error> {
+        if capacity > (isize::MAX as usize / size_of::<Window>()) as u128 {
+            return Err(invalid("samples", "窗口索引过大"));
+        }
+        Ok((capacity as usize * size_of::<Window>())
+            .saturating_add(self.features.len().saturating_mul(size_of::<Input>()))
+            .saturating_add(self.targets.len().saturating_mul(size_of::<Binding>())))
+    }
+
     // 只在确认训练分区非空后使用。训练历史的成员资格不依赖未来标签。
     fn last_train_anchor(&self) -> i64 {
         self.train_end - self.horizon as i64 * self.step_ms - self.step_ms
@@ -162,13 +224,13 @@ struct Input<'a> {
     state_bytes: usize,
 }
 
-impl<'a> Input<'a> {
-    fn new(sources: &[&'a Snapshot], feature: &Feature, rows: usize) -> Result<Self, Error> {
-        let binding = Binding::resolve(sources, &feature.column)?;
+impl Feature {
+    // 预检只需验证区的有限预热上界，建索引时则按整个数据段计算运行空间。
+    fn requirements(&self, rows: usize) -> Result<(usize, bool, usize), Error> {
         let mut required = 0usize;
         let mut from_start = false;
         let mut state_bytes = 0usize;
-        for transform in &feature.transforms {
+        for transform in &self.transforms {
             if matches!(transform, Transform::ForwardFill { limit: None }) {
                 return Err(invalid("limit", "前向填补须声明最大间隔"));
             }
@@ -181,6 +243,14 @@ impl<'a> Input<'a> {
             }
             state_bytes = state_bytes.saturating_add(bytes);
         }
+        Ok((required, from_start, state_bytes))
+    }
+}
+
+impl<'a> Input<'a> {
+    fn new(sources: &[&'a Snapshot], feature: &Feature, rows: usize) -> Result<Self, Error> {
+        let binding = Binding::resolve(sources, &feature.column)?;
+        let (required, from_start, state_bytes) = feature.requirements(rows)?;
         Ok(Self {
             binding,
             warmup: if from_start { rows } else { required },
@@ -218,17 +288,48 @@ pub struct Dataset<'a> {
     _permit: MemoryPermit,
 }
 
+/// 在打开一次性数据源前核准配置。来源指纹与实际时间范围留到绑定快照时核对。
+pub struct PreparedDataset {
+    plan: Plan,
+    restored: Option<(Fitted, [u8; 32])>,
+    config: MemoryPermit,
+    index: MemoryPermit,
+    context: RunContext,
+}
+
+impl PreparedDataset {
+    pub fn config(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// 配置来自已计费的快照时，按实际容量补齐配置与拟合统计量。
+    pub fn prepare(
+        plan: Plan,
+        permit: Option<MemoryPermit>,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
+        ctx.check()?;
+        let index = plan.reserve_minimum_index(ctx)?;
+        let bytes = plan
+            .heap_bytes()
+            .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>());
+        let config = match permit {
+            Some(permit) => ctx.resize(permit, bytes)?,
+            None => ctx.reserve(bytes)?,
+        };
+        Ok(Self {
+            plan,
+            restored: None,
+            config,
+            index,
+            context: ctx.clone(),
+        })
+    }
+}
+
 impl<'a> Dataset<'a> {
     pub fn plan(sources: &'a [&'a Snapshot], plan: Plan, ctx: &RunContext) -> Result<Self, Error> {
-        ctx.check()?;
-        let config = ctx.reserve(
-            plan.heap_bytes()
-                .saturating_add((plan.features.len() + plan.targets.len()) * size_of::<Stats>()),
-        )?;
-        let mut data = Self::index(sources, plan, ctx, config)?;
-        data.fit = data.fit_training()?;
-        ctx.check()?;
-        Ok(data)
+        PreparedDataset::prepare(plan, None, ctx)?.bind(sources)
     }
 
     fn index(
@@ -236,6 +337,7 @@ impl<'a> Dataset<'a> {
         plan: Plan,
         ctx: &RunContext,
         config: MemoryPermit,
+        index: MemoryPermit,
     ) -> Result<Self, Error> {
         ctx.check()?;
         let first = sources
@@ -247,17 +349,10 @@ impl<'a> Dataset<'a> {
             .end
             .checked_sub(range.start)
             .ok_or_else(|| invalid("samples", "时间跨度溢出"))?;
-        if step <= 0
-            || span % step != 0
-            || plan.history == 0
-            || plan.horizon == 0
-            || plan.features.is_empty()
-            || plan.targets.is_empty()
-            || !(range.start < plan.train_end
-                && plan.train_end < plan.validation_end
-                && plan.validation_end < range.end)
+        if span % step != 0
+            || range.start >= plan.train_end
+            || plan.validation_end >= range.end
             || (plan.train_end - range.start) % step != 0
-            || (plan.validation_end - range.start) % step != 0
         {
             return Err(invalid("plan", "时间边界、窗口或列定义无效"));
         }
@@ -267,15 +362,8 @@ impl<'a> Dataset<'a> {
             .and_then(|n| n.checked_sub(plan.horizon))
             .ok_or_else(|| invalid("history", "网格不足一个窗口"))?
             + 1;
-        let bytes = capacity
-            .checked_mul(size_of::<Window>())
-            .filter(|b| *b <= isize::MAX as usize)
-            .ok_or_else(|| invalid("samples", "窗口索引过大"))?;
-        let permit = ctx.reserve(
-            bytes
-                .saturating_add(plan.features.len() * size_of::<Input>())
-                .saturating_add(plan.targets.len() * size_of::<Binding>()),
-        )?;
+        // 计划已持有最短可行段的许可。快照给出实际跨度后只补差额。
+        let permit = ctx.resize(index, plan.index_bytes(capacity as u128)?)?;
         for (i, source) in sources.iter().enumerate() {
             if source.entity() != first.entity()
                 || source.segment() != first.segment()
@@ -347,12 +435,7 @@ impl<'a> Dataset<'a> {
             populated[partition as usize] = true;
         }
         if populated.contains(&false) {
-            return Err(Error::new(
-                "empty_partition",
-                "labels",
-                "dataset",
-                "切分后存在无有效监督的分区",
-            ));
+            return Err(empty_partition());
         }
         let prefixes = Prefixes::build(&plan, &inputs, &windows, ctx)?;
         ctx.check()?;

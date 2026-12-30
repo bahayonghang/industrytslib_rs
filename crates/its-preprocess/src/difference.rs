@@ -17,13 +17,35 @@ pub struct DifferenceInfo {
     pub lost_observations: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+impl DifferenceInfo {
+    /// 生成差分列名。传入空前缀可在读取观测前按后缀检查整张表的列名冲突。
+    pub fn column_name(column: &str, order: usize, period: Option<usize>) -> String {
+        let mut name = format!("{column}_diff_{order}");
+        if let Some(n) = period {
+            write!(name, "_seasonal_{n}").expect("写入字符串不会失败");
+        }
+        name
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Difference {
     levels: VecDeque<Option<f64>>,
     seasonal: VecDeque<Option<f64>>,
     rows: usize,
     valid: usize,
+}
+
+impl Clone for Difference {
+    fn clone(&self) -> Self {
+        Self {
+            levels: crate::clone_window(&self.levels),
+            seasonal: crate::clone_window(&self.seasonal),
+            rows: self.rows,
+            valid: self.valid,
+        }
+    }
 }
 
 pub(super) fn lag(period: Option<usize>) -> usize {
@@ -43,6 +65,16 @@ fn subtract(a: Option<f64>, b: Option<f64>) -> Result<Option<f64>, Error> {
 }
 
 impl Difference {
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(super) fn storage(&self, rows: usize) -> Option<usize> {
+        (self.rows == rows).then_some(
+            (self.levels.capacity() + self.seasonal.capacity()) * size_of::<Option<f64>>(),
+        )
+    }
+
     pub(super) fn matches(&self, order: usize, period: Option<usize>) -> bool {
         let ready = self.rows.saturating_sub(order);
         period != Some(0)
@@ -115,13 +147,9 @@ impl Difference {
     }
 
     pub(super) fn info(&self, column: &str, order: usize, period: Option<usize>) -> DifferenceInfo {
-        let mut name = format!("{column}_diff_{order}");
-        if let Some(n) = period {
-            write!(name, "_seasonal_{n}").expect("写入字符串不会失败");
-        }
         DifferenceInfo {
             original_column: column.into(),
-            differenced_column: name,
+            differenced_column: DifferenceInfo::column_name(column, order, period),
             difference_order: order,
             seasonal_difference: period.is_some(),
             seasonal_periods: period,

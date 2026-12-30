@@ -1,8 +1,81 @@
-# Python 接口设计
+# Python 接口
 
-[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。以下是目标调用方式，仓库尚未提供可安装的包。
+## 安装与分层调用
 
-## 按配置运行和加载模型
+[从源码安装](../README.md#安装-python-cpu-包)或在干净的虚拟环境中用 `python -m pip install "$WHEEL"` 安装对应平台和解释器的 CPU wheel。常规数组和模型只依赖 NumPy。`Dataset.from_arrow` 另需 PyArrow，`from_polars` 还需 Polars。
+
+```python
+import numpy as np
+import industrytslib_rs as its
+
+token = its.CancelToken(memory_bytes=64 << 20)
+values = np.arange(12, dtype=np.float64).reshape(-1, 1)
+data = its.Dataset.from_numpy(
+    values, time=np.arange(12, dtype=np.int64) * 1000,
+    valid=np.ones_like(values, dtype=np.bool_), columns=["v"],
+    features=["v"], targets=["v"], history=2, horizon=1,
+    step_ms=1000, train_end=6000, validation_end=9000, token=token,
+)
+batch = next(data.train.batches(32))
+stats = data.fit["features"]["v"]
+model = its.Ridge.fit(
+    batch.inputs, batch.labels, columns=data.features, target_columns=data.targets,
+    pred_len=1, mean=[stats["mean"]], scale=[stats["scale"]],
+    fit_range=[0, 5], token=token,
+)
+test = next(data.test.batches(32))
+prediction = model.predict(test.inputs, columns=data.features)
+print(test.anchors, prediction.shape, token.copies)
+```
+
+时间和可见时刻 `available_at` 都用 UTC 毫秒。省略可见时刻表示采样时已经可见。批次保留 `[样本, 时间步, 通道]` 三个轴，历史和标签的无效格填零，以 `valid` 和 `label_valid` 为准。示例没有缺口。有缺口时先按业务规则处理，不能直接把填入的零当作观测。用 `data.save()` 保存训练统计和窗口计划，重载时向相同数据入口传入数据、列序、`step_ms` 和 `state`，不重新拟合。
+
+Ridge 接收 `float64`。训练和推理都按声明的列序交接，已按同一变换标准化的输入须传 `standardized=True`。`Ridge.save` 和 `Ridge.load` 读写 SDK 推理包。DLinear 接收 `float32` 和具名初值，`step` 执行一次无动量 SGD，返回更新前的预测、损失、分解和梯度。更新后的参数由 `parameters()` 读取。`save_inference` 和 `load_inference` 不保存或恢复优化器。两种模型都只写新目录，见[双向互读测试](../tests/python)。
+
+```python
+stream = its.Preprocessor("impute_forward_fill", columns=["v"], limit=2)
+stream.transform({"v": [7., None]})
+restored = its.Preprocessor.loads(stream.dumps())
+assert restored.transform({"v": [None, None]})["values"]["v"] == [7., None]
+```
+
+`Preprocessor` 按列保存当前工况段的历史。单次处理用 `its.preprocess`。输入字典的键和通过 `**` 传给预处理或数据集工厂的参数名必须是内建 `str`，包括 `online`、`time`、`token` 等显式参数。省略 `columns` 时，按字典插入顺序选择全部列，不调用自定义迭代器。绑定直接读取列名、标量和权重，不生成整份配置文本或临时列名列表。列名按 UTF-8 字节数计费，不在调用方字符串上缓存编码副本。
+
+复制观测前先核对所选列是否齐全、所有列是否等长、追加的结果列是否重名。线性和样条插补启用 `consider_trend=True` 时，须提供严格递增的整数时间轴 `times`，各时刻使用相同的单位。
+
+`None` 和浮点 NaN 含义不同，`missing` 描述输出，`original_missing` 和 `filled` 描述所选输入列。差分保留原列，`order` 指定固定阶，`seasonal_periods` 指定季节周期，不支持自动定阶。居中窗口、整列拟合和读取未来值的插补须传 `online=False`。完整参数见[预处理入口](../crates/its-python/python/industrytslib_rs/preprocess.py)。
+
+参加预处理的观测值、移动平均权重等浮点参数，以及 Ridge 的均值、缩放值和正则系数，传入整数时都须能精确表示为 `float64`。例如，选中列的 `2**53 + 1` 会触发 `DataQualityError`，同一批的其他列也不会推进历史。未选列保留原值。窗口长度、阶数等整数参数不转浮点。在线移动平均遇到 `None` 会清空窗口，下一批按各列还保留的历史和本批长度申请空间。
+
+Ridge 训练和加载的列名、DLinear 的通道名使用普通列表或元组。Ridge 的预测和矩阵转换也接受其他有序序列。DLinear 的权重字典只接受内建 `str` 键。学习率按 `float32` 计算，必须是有限正数，传入整数时不得丢失精度。两种模型对 Python 和 NumPy 整数都按原值核对精度。训练在复制历史和监督前核对优化器、两组窗口和掩码的类型及形状。
+
+`Dataset.from_numpy` 在复制前核对数值、掩码和两个时间轴的类型、对齐和形状。`Dataset.from_arrow` 在打开流前检查窗口长度、分区顺序、时间范围是否可表示，以及输入输出列和时间列是否冲突。训练区必须放得下历史和预测窗口。验证区和测试区须各自放得下预测窗口，严格隔离时还要放得下历史窗口。
+
+新建和重载都会先为最短可行时间段的窗口索引预留空间。即使只有几行观测，跨度大的稀疏序列也可能超出配额。如果连最小索引都放不下，可以调高配额后重用原流。重载时还要先检查保存状态的格式和时间步长。实际时间范围、完整索引所需空间和来源摘要只能在读取快照后核对。
+
+NumPy 输入按整组数组、形状和冻结后的行表预留空间，配额不足时不复制任何数组。Arrow 和 Polars 只能在取到一个批次后确定行数和空值分布。每批在复制时间轴前一并预留数值、有效性掩码、临时列和行表空间。此时若超额，该批已从流中取出，重试须重新提供数据源。
+
+打开 Arrow 流后，先按模式核对列序、数值类型和两个时间字段的单位，再取第一批。`time` 和 `available_at` 各自接受 `int64` 毫秒或能无损转换为毫秒的 `timestamp`。取批期间取消时，不使用返回的批次，也不再取下一批。`Dataset.from_polars` 只接受 `polars.DataFrame`，其他实现 `__arrow_c_stream__` 的对象请用 `Dataset.from_arrow`。
+
+`CancelToken` 共享内存配额和截止时间。计算和等待期间释放 GIL，另一线程可调用 `cancel()`。多个请求共用令牌时会一同取消，需要分别取消时传入不同的令牌。构造参数字典、只读视图或状态字节串时超过截止时间，不会返回迟到的结果。
+
+`used_bytes` 和 `peak_bytes` 统计 Rust 许可，`copies` 按原因列出次数、字节和纳秒。`preprocess_times` 单独记录时间轴快照，`preprocess_columns` 不重复统计时间轴。转换中途失败时，已写入的部分仍计入对应的复制量；复制前拒绝则不记该项。同一请求将数组交给 SDK 不重复收费。
+
+取消数据集请求后，不能再导出 `features`、`targets` 或 `fit`。取消前已取得的列名、统计量和批次视图仍可用。
+
+导入 DLinear 前，配额须能同时容纳权重、参数表和替换最大投影矩阵的临时空间。预测和单步训练先按输入快照、计算和输出交付三个阶段中的最大用量预留空间，不足时不会复制历史、监督或掩码。用另一个令牌调用或保存 Ridge、DLinear 时，该请求要独立容纳模型和工作区。DLinear 更新后仍由原令牌持有模型。
+
+Ridge 拟合和预测在复制窗口前先预留求解或输出空间。预处理在复制观测前先预留结果、掩码和步骤所需的临时空间。异常检测只为选中列保留原表顺序。`Preprocessor.dumps()` 和 `Dataset.save()` 在编码前就为 Rust 缓冲区和 Python 字节串预留两份空间，返回后释放两份临时许可。
+
+取监督批次时，先预留原生批次和转成 NumPy 数值与掩码所需的空间。锚点数组直接移交，不计为复制。配额不足时不推进迭代器，可释放仍持有的视图或用较小的批次重试。
+
+外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
+
+## 后续组合接口
+
+以下配置、训练器、求解和回调示例是目标接口，不属于当前 wheel。[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。
+
+### 按配置运行和加载模型
 
 ```python
 from pathlib import Path
@@ -20,7 +93,7 @@ if isinstance(result, its.TrainResult):
 
 `RunResult` 是按任务区分的结果联合，每种结果都带 `run_id` 和任务类型。`TrainResult` 返回指标和完整写入的候选模型包路径，不自动切换正式版本。`PredictResult` 返回带样本标识的预测批次，求解和决策分开返回。`load_model(path, *, device) -> Model` 只读完整推理包，核对格式、摘要、特征顺序、频率、预处理参数和权重。加载时解析一次版本，后续切换发布指针不改变已有句柄。旧配置和权重须显式转换，不在加载时执行旧项目代码。
 
-## 分开使用数据集、训练器和模型
+### 分开使用数据集、训练器和模型
 
 ```python
 cfg = its.Config.load("dlinear.toml")
@@ -37,7 +110,7 @@ for batch in data.test.batches(batch_size=64):
 - `Model.from_config` 创建待训练实例。`Trainer.fit` 只在训练集拟合预处理参数，验证集择优，返回 `FitResult`，含冻结的 `model`、指标和训练记录。推理句柄按包内规则处理输入一次，检查字段、形状、精度及能力。示例中 DLinear 的预测值按 `[批量, 预测步, 目标列]` 排列，不压缩长度为一的轴。测试集仅用于最终评估。
 - 用 `fit(..., warm_start=package)` 以指定权重重新开始训练，用 `trainer.resume(checkpoint, data=...)` 恢复完整训练状态。缺少精确续训所需状态时拒绝恢复，不能改作热启动。包与检查点的区别见[模型与实验](模型与实验.md)。
 
-## 独立求解和批量评价
+### 独立求解和批量评价
 
 以下问题有两个连续变量、两个最小化目标和一个不等式约束。示例预算是调用参数，不是性能标准。
 
@@ -80,7 +153,7 @@ with solver.start(spec, budget=320, seed=7) as session:
 
 同样的注册方式用于数据源、预处理、特征、模型、损失、指标、训练步骤、进化算子和选解策略。事件回调只收只读快照。可训练的 Python 损失须提供对应梯度或接管训练步骤，不能把返回的 NumPy 标量当作可微张量。依赖 Python 回调的任务标明运行条件，不计入 Rust 原生覆盖。目录查询区分已注册、当前可运行和已验证，不加载权重。
 
-## 结果、异常与取消
+### 结果、异常与取消
 
 | 情况 | Python 调用方看到的结果 |
 |---|---|
@@ -105,6 +178,8 @@ with solver.start(spec, budget=320, seed=7) as session:
 `copy=False` 表示禁止复制，条件不满足直接报错。默认安全模式允许必要的快照和布局转换，不允许静默改变精度或设备。布尔位打包、分块合并、列转连续矩阵、主机与设备间传输分别记录复制量和耗时。长期保留视图占用内存预算，超限时报资源错误，不能覆盖旧视图。
 
 ## 打包和分阶段验收
+
+正式绑定对照要求 `tools/reference` 下的测量脚本及本地依赖与构建提交一致。采集开始和归档前各检查一次，回执的 `measurement_sha256` 记录该提交下测量目录的 Git 树清单摘要，与原生源码和锁文件摘要分开复核。
 
 发行名 `industrytslib-rs`，导入名 `industrytslib_rs`，不占用[原包](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L3-L7)或[原命令](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/pyproject.toml#L124)。CLI 为 `industryts-rs`。采用 [maturin 混合项目布局](https://github.com/PyO3/maturin/blob/6ed9b9cbd62452aea4f773beb81baa45bc01dbfc/guide/src/project_layout.md#L187-L253)，PyO3 扩展放在 `industrytslib_rs._native`，随包分发公开接口的 `.pyi` 和 `py.typed`。面向常规 CPython 3.12 及以上版本，按已验证的解释器、系统和架构构建 wheel，不以普通 [abi3](https://github.com/PyO3/pyo3/blob/2e717de77d14bb82238c2eeabfa656221d3f5531/guide/src/building-and-distribution.md#L253-L265) 推断自由线程支持。依赖兼容线见[技术选型](技术选型.md)。
 

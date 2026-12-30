@@ -14,11 +14,11 @@ fn growing(count: usize) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn reserve(ctx: &RunContext, bytes: usize) -> Result<MemoryPermit, Error> {
+fn checked(bytes: usize) -> Result<usize, Error> {
     if bytes > isize::MAX as usize {
         return Err(invalid("memory_bytes", "清洗工作区超出可寻址范围"));
     }
-    ctx.reserve(bytes)
+    Ok(bytes)
 }
 
 impl CleanStep {
@@ -56,6 +56,12 @@ impl CleanStep {
     }
 }
 
+pub(super) struct BatchBudget {
+    pub result: usize,
+    pub scratch: usize,
+    pub detectors: usize,
+}
+
 impl CleanPlan {
     pub(super) fn reserve_stream(&self, ctx: &RunContext) -> Result<MemoryPermit, Error> {
         let mut bytes = storage::<Stage>(self.steps.len());
@@ -63,16 +69,22 @@ impl CleanPlan {
             ctx.check()?;
             bytes = bytes.saturating_add(step.scratch(usize::MAX)?);
         }
-        reserve(ctx, bytes)
+        ctx.reserve(checked(bytes)?)
     }
 
-    pub(super) fn reserve_batch(
+    /// 按输入恰好容纳整列的情况返回（含原列的结果空间，步骤暂存空间）。
+    /// 依次处理多列时结果累加，暂存只取最大值；共享时间轴另计。
+    pub fn batch_bytes(&self, ctx: &RunContext, rows: usize) -> Result<(usize, usize), Error> {
+        let budget = self.batch_budget(ctx, rows, rows)?;
+        Ok((budget.result, budget.scratch))
+    }
+
+    pub(super) fn batch_budget(
         &self,
         ctx: &RunContext,
         rows: usize,
         capacity: usize,
-        times: Option<&[i64]>,
-    ) -> Result<(MemoryPermit, usize), Error> {
+    ) -> Result<BatchBudget, Error> {
         let mut scratch = 0;
         let mut detectors = 0;
         for step in &self.steps {
@@ -82,10 +94,30 @@ impl CleanPlan {
                 detectors += 1;
             }
         }
-        let bytes = result_bytes(rows, capacity, detectors)
-            .saturating_add(times.map_or(0, size_of_val))
-            .saturating_add(scratch);
-        Ok((reserve(ctx, bytes)?, detectors))
+        let result = result_bytes(rows, capacity, detectors);
+        checked(result.saturating_add(scratch))?;
+        Ok(BatchBudget {
+            result,
+            scratch,
+            detectors,
+        })
+    }
+
+    pub(super) fn reserve_batch(
+        &self,
+        ctx: &RunContext,
+        rows: usize,
+        capacity: usize,
+        times: Option<&[i64]>,
+        input: Option<MemoryPermit>,
+    ) -> Result<(MemoryPermit, usize), Error> {
+        let budget = self.batch_budget(ctx, rows, capacity)?;
+        let bytes = budget.result + budget.scratch;
+        let permit = match input {
+            Some(permit) => ctx.resize(permit, bytes)?,
+            None => ctx.reserve(checked(bytes.saturating_add(times.map_or(0, size_of_val)))?)?,
+        };
+        Ok((permit, budget.detectors))
     }
 }
 
@@ -98,4 +130,73 @@ pub(super) fn result_bytes(rows: usize, capacity: usize, detectors: usize) -> us
     storage::<Option<f64>>(capacity)
         .saturating_add(masks.saturating_mul(2))
         .saturating_add(detection.saturating_mul(detectors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Direction, Mode};
+
+    #[test]
+    fn batch_charges_the_axis_once_and_rejects_foreign_permits() {
+        let plan = CleanPlan::new(
+            Mode::Offline,
+            vec![CleanStep::Linear {
+                missing_threshold: 1.,
+                consider_trend: true,
+                limit_direction: Direction::Both,
+                limit: None,
+            }],
+        )
+        .unwrap();
+        let times = [0_i64, 1, 3];
+        let input = [Some(0.), None, Some(9.)];
+        // 输入已占满配额也要先指出坐标问题，不能让工作区不足掩盖缺轴或乱序。
+        let full = RunContext::new(size_of_val(&input), None);
+        let permit = full.reserve(size_of_val(&input)).unwrap();
+        let missing = plan
+            .run_reserved(&full, None, input.to_vec(), permit)
+            .unwrap_err();
+        assert_eq!(
+            (missing.code, missing.field.as_str()),
+            ("invalid_preprocess", "times")
+        );
+        assert_eq!(full.used_bytes(), 0);
+        let repeated = plan
+            .run(&full, Some(&[0, 1, 1]), input.to_vec())
+            .unwrap_err();
+        assert_eq!(
+            (repeated.code, repeated.field.as_str()),
+            ("invalid_preprocess", "times")
+        );
+        let held = size_of_val(&input) + 2 * input.len() * size_of::<bool>();
+        let bytes = held + size_of_val(&times);
+        let short = RunContext::new(bytes - 1, None);
+        assert_eq!(
+            plan.run(&short, Some(&times), input.to_vec())
+                .unwrap_err()
+                .code,
+            "resource_exhausted"
+        );
+        let ctx = RunContext::new(bytes, None);
+        let direct = plan.run(&ctx, Some(&times), input.to_vec()).unwrap();
+        assert_eq!(direct.values()[1], Some(3.));
+        assert_eq!(ctx.used_bytes(), held);
+        drop(direct);
+
+        let axis = ctx.reserve(size_of_val(&times)).unwrap();
+        let other = RunContext::new(bytes, None);
+        let run = |column: &RunContext, time: &MemoryPermit| {
+            let permit = column.reserve(size_of_val(&input)).unwrap();
+            plan.run_reserved(&ctx, Some((&times, time)), input.to_vec(), permit)
+        };
+        assert!(run(&other, &axis).is_err());
+        assert!(run(&ctx, &other.reserve(size_of_val(&times)).unwrap()).is_err());
+        assert_eq!(other.used_bytes(), 0);
+        let result = run(&ctx, &axis).unwrap();
+        assert_eq!(result.values()[1], Some(3.));
+        assert_eq!(ctx.used_bytes(), bytes);
+        drop(result);
+        assert_eq!(ctx.used_bytes(), size_of_val(&times));
+    }
 }

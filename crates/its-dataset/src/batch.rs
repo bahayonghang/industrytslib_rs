@@ -110,6 +110,14 @@ impl Batch {
     pub fn anchors(&self) -> &[i64] {
         &self.anchors
     }
+
+    /// 交付锚点时直接移走连续数组，释放已转换的历史和标签，不让外部视图钉住整批。
+    pub fn into_anchors(mut self) -> Result<(Vec<i64>, MemoryPermit), Error> {
+        let anchors = self
+            ._permit
+            .split_off(self.anchors.capacity() * size_of::<i64>())?;
+        Ok((self.anchors, anchors))
+    }
     /// 行主序 [B,L,F]；第一个时间点为 anchor - (L-1)*step_ms。
     pub fn history(&self) -> &[Cell] {
         &self.history
@@ -122,7 +130,20 @@ impl Batch {
 
 impl<'a> Dataset<'a> {
     pub fn batch(&self, indices: &[usize]) -> Result<Batch, Error> {
-        self.collect(indices.iter().copied())
+        self.collect(indices.iter().copied(), 0)
+            .map(|(batch, _)| batch)
+    }
+
+    /// 按连续范围还原批次，并预留每个输入格和标签格的交付字节。锚点可原样移交。
+    pub fn batch_for_export(
+        &self,
+        indices: std::ops::Range<usize>,
+        bytes_per_cell: usize,
+    ) -> Result<(Batch, MemoryPermit), Error> {
+        if indices.end > self.windows.len() {
+            return Err(invalid("indices", "窗口索引越界"));
+        }
+        self.collect(indices, bytes_per_cell)
     }
 
     pub fn batches(&self, size: usize) -> Result<Batches<'_, 'a>, Error> {
@@ -136,7 +157,11 @@ impl<'a> Dataset<'a> {
         })
     }
 
-    fn collect(&self, indices: impl ExactSizeIterator<Item = usize>) -> Result<Batch, Error> {
+    fn collect(
+        &self,
+        indices: impl ExactSizeIterator<Item = usize>,
+        bytes_per_cell: usize,
+    ) -> Result<(Batch, MemoryPermit), Error> {
         let count = indices.len();
         if count == 0 {
             return Err(invalid("indices", "批次不能为空"));
@@ -154,10 +179,12 @@ impl<'a> Dataset<'a> {
         if bytes > isize::MAX as usize {
             return Err(invalid("indices", "批次超过地址空间"));
         }
-        let permit = self.context.reserve(bytes)?;
-        let _scratch = self
+        // 各特征的历史暂存按列复用，交付在还原完成后才开始。
+        let scratch = self.inputs.iter().map(|f| f.state_bytes).max().unwrap();
+        let delivery = (h + y).saturating_mul(bytes_per_cell);
+        let mut permit = self
             .context
-            .reserve(self.inputs.iter().map(|f| f.state_bytes).max().unwrap())?;
+            .reserve(bytes.saturating_add(scratch.max(delivery)))?;
         let mut history = vec![Cell::default(); h];
         let mut labels = Vec::with_capacity(y);
         let mut anchors = Vec::with_capacity(count);
@@ -207,12 +234,14 @@ impl<'a> Dataset<'a> {
             }
         }
         self.context.check()?;
-        Ok(Batch {
+        let output = permit.split_off(delivery)?;
+        let batch = Batch {
             anchors,
             history,
             labels,
-            _permit: permit,
-        })
+            _permit: self.context.resize(permit, bytes)?,
+        };
+        Ok((batch, output))
     }
 }
 
@@ -230,7 +259,10 @@ impl Iterator for Batches<'_, '_> {
             return None;
         }
         let end = self.next.saturating_add(self.size).min(len);
-        let batch = self.dataset.collect(self.next..end);
+        let batch = self
+            .dataset
+            .collect(self.next..end, 0)
+            .map(|(batch, _)| batch);
         self.next = if batch.is_err() { len } else { end };
         Some(batch)
     }

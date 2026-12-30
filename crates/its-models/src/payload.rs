@@ -67,9 +67,16 @@ pub(super) fn encode(field: &str, value: &impl serde::Serialize) -> Result<Vec<u
 
 pub(super) fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
     let io = |e: std::io::Error| invalid(name, e.to_string());
-    let mut file = File::create_new(dir.join(name)).map_err(io)?;
-    file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)?;
+    let path = dir.join(name);
+    let mut file = File::create_new(&path).map_err(io)?;
+    if let Err(reason) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        // 仅在独占创建成功后才拥有这个文件；Windows 删除前先关闭句柄。
+        drop(file);
+        return Err(match std::fs::remove_file(path) {
+            Ok(()) => io(reason),
+            Err(cleanup) => invalid(name, format!("{reason}；清理未写完的文件失败：{cleanup}")),
+        });
+    }
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         write!(digest, "{byte:02x}").expect("写入字符串不会失败");

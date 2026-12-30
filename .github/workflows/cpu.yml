@@ -50,6 +50,46 @@ jobs:
             tests/opt-consumer/Cargo.lock
           if-no-files-found: error
 
+  wheel:
+    name: wheel / ${{ matrix.platform.target }} / Rust ${{ matrix.rust }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.95.0', stable]
+        platform:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}-${{ matrix.platform.target }}
+      CPU_TARGET: ${{ matrix.platform.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装工具链和独立环境管理器
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          python -m pip install 'uv==0.14.0'
+      - name: 逐版构建并在全新环境实测常规 CPython 3.12 至 3.15
+        shell: bash
+        run: bash ci/wheel.sh
+      - name: 保存 wheel、构建回执和公开对照
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform.target }}-${{ matrix.rust }}
+          path: target/wheel/
+          if-no-files-found: error
+
   history:
     name: SQLite / PostgreSQL / InfluxDB 2 + 3 / 分区回放
     runs-on: ubuntu-latest

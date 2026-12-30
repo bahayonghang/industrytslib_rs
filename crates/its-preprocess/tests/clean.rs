@@ -590,6 +590,16 @@ fn linear_distinguishes_elapsed_time_from_row_and_keeps_boundary_kind() {
     );
     assert_eq!(out.filled(), [false, false, true, true, false, false]);
     assert!(time.run(&context(), None, input.clone()).is_err());
+    // 后一步按时刻插值，不得把同一份坐标用于前一步的按行插值。
+    let mixed = CleanPlan::new(
+        Mode::Offline,
+        vec![step(false, Both, None), step(true, Both, None)],
+    )
+    .unwrap();
+    let result = mixed
+        .run(&context(), Some(&[0, 1, 3]), vec![Some(0.), None, Some(9.)])
+        .unwrap();
+    assert_eq!(result.values()[1], Some(4.5));
     for step in [
         step(true, Forward, None),
         step(false, Backward, None),

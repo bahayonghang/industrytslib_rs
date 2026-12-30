@@ -69,6 +69,22 @@ pub enum CleanStep {
     },
 }
 
+impl CleanStep {
+    /// 只有按时间插补的步骤读取坐标，其余步骤按行处理。
+    pub fn requires_time(&self) -> bool {
+        matches!(
+            self,
+            Self::Linear {
+                consider_trend: true,
+                ..
+            } | Self::ImputeSpline {
+                consider_trend: true,
+                ..
+            }
+        )
+    }
+}
+
 /// 构造时拒绝非因果组合，不在收到首个采样点后才报错。
 #[derive(Debug)]
 pub struct CleanPlan {
@@ -227,6 +243,14 @@ impl CleanPlan {
         &self.steps
     }
 
+    /// 读取观测前为整份计划核对一次坐标。仅按行运行的计划无需时间轴。
+    pub fn interpolation_axis<'a>(
+        &self,
+        times: Option<&'a [i64]>,
+    ) -> Result<Option<&'a [i64]>, Error> {
+        impute::axis(self.steps.iter().any(CleanStep::requires_time), times)
+    }
+
     /// 仅在线计划可按流执行；每个测点、工况段单独创建。
     pub fn stream(&self, ctx: &RunContext) -> Result<OnlineCleaner, Error> {
         if self.mode != Mode::Online {
@@ -250,14 +274,69 @@ impl CleanPlan {
         &self,
         ctx: &RunContext,
         times: Option<&[i64]>,
-        mut values: Vec<Option<f64>>,
+        values: Vec<Option<f64>>,
+    ) -> Result<Cleaned, Error> {
+        self.run_batch(ctx, times, values, None)
+    }
+
+    /// 接收已计费的整列及其许可。共享时间轴只借用，调用者须同时持有其许可。
+    pub fn run_reserved(
+        &self,
+        ctx: &RunContext,
+        times: Option<(&[i64], &MemoryPermit)>,
+        values: Vec<Option<f64>>,
+        permit: MemoryPermit,
+    ) -> Result<Cleaned, Error> {
+        self.run_batch(ctx, reserved_axis(ctx, times)?, values, Some(permit))
+    }
+
+    /// 多列共用已计费的时间轴，只在读取首列观测前核对一次坐标。
+    /// 每列仅从整批许可转出实际结果，步骤暂存继续留给下一列。
+    pub fn prepare_columns<'a>(
+        &'a self,
+        ctx: &'a RunContext,
+        times: Option<(&'a [i64], &'a MemoryPermit)>,
+    ) -> Result<impl Fn(Vec<Option<f64>>, &mut MemoryPermit) -> Result<Cleaned, Error> + 'a, Error>
+    {
+        ctx.check()?;
+        let times = reserved_axis(ctx, times)?;
+        let coordinates = self.interpolation_axis(times)?;
+        Ok(move |values: Vec<Option<f64>>, permit: &mut MemoryPermit| {
+            let rows = values.len();
+            check_rows(rows, times)?;
+            let budget = self.batch_budget(ctx, rows, values.capacity())?;
+            if permit.bytes_in(ctx) < budget.result + budget.scratch {
+                return Err(invalid("memory_bytes", "整批许可不足以处理当前列"));
+            }
+            self.clean_column(ctx, coordinates, values, permit, budget.detectors)
+        })
+    }
+
+    fn run_batch(
+        &self,
+        ctx: &RunContext,
+        times: Option<&[i64]>,
+        values: Vec<Option<f64>>,
+        input: Option<MemoryPermit>,
     ) -> Result<Cleaned, Error> {
         ctx.check()?;
         let rows = values.len();
-        if rows == 0 || times.is_some_and(|t| t.len() != rows) {
-            return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
-        }
-        let (mut permit, detectors) = self.reserve_batch(ctx, rows, values.capacity(), times)?;
+        check_rows(rows, times)?;
+        let coordinates = self.interpolation_axis(times)?;
+        let (mut permit, detectors) =
+            self.reserve_batch(ctx, rows, values.capacity(), times, input)?;
+        self.clean_column(ctx, coordinates, values, &mut permit, detectors)
+    }
+
+    fn clean_column(
+        &self,
+        ctx: &RunContext,
+        coordinates: Option<&[i64]>,
+        mut values: Vec<Option<f64>>,
+        permit: &mut MemoryPermit,
+        detectors: usize,
+    ) -> Result<Cleaned, Error> {
+        let rows = values.len();
         let mut detections = Vec::with_capacity(detectors);
         let mut original_missing = Vec::with_capacity(rows);
         let mut filled = vec![false; rows];
@@ -272,6 +351,8 @@ impl CleanPlan {
         // 批处理一次只持有一个步骤的历史，因果步骤和逐点更新共用同一状态机。
         for (index, step) in self.steps.iter().enumerate() {
             ctx.check()?;
+            // 同一计划里，按行插值的步骤不能借用其他步骤需要的时间坐标。
+            let axis = coordinates.filter(|_| step.requires_time());
             match step {
                 CleanStep::SavitzkyGolay {
                     window_length,
@@ -292,11 +373,10 @@ impl CleanPlan {
                 }
                 CleanStep::ImputeSpline {
                     missing_threshold,
-                    consider_trend,
                     degree,
                     smoothing_factor,
+                    ..
                 } => {
-                    let axis = impute::axis(*consider_trend, times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         crate::spline::apply(
                             ctx,
@@ -310,11 +390,10 @@ impl CleanPlan {
                 }
                 CleanStep::Linear {
                     missing_threshold,
-                    consider_trend,
                     limit_direction,
                     limit,
+                    ..
                 } if self.mode == Mode::Offline => {
-                    let axis = impute::axis(*consider_trend, times)?;
                     if impute::eligible(&values, *missing_threshold) {
                         impute::linear(
                             ctx,
@@ -371,6 +450,23 @@ impl CleanPlan {
             _permit: permit.split_off(held)?,
         })
     }
+}
+
+fn reserved_axis<'a>(
+    ctx: &RunContext,
+    times: Option<(&'a [i64], &MemoryPermit)>,
+) -> Result<Option<&'a [i64]>, Error> {
+    if times.is_some_and(|(axis, held)| held.bytes_in(ctx) < size_of_val(axis)) {
+        return Err(invalid("times", "时间轴未在当前上下文中取得足额许可"));
+    }
+    Ok(times.map(|(axis, _)| axis))
+}
+
+fn check_rows(rows: usize, times: Option<&[i64]>) -> Result<(), Error> {
+    if rows == 0 || times.is_some_and(|t| t.len() != rows) {
+        return Err(invalid("values", "序列为空或时间坐标长度不匹配"));
+    }
+    Ok(())
 }
 
 /// 跨批次保留已验证计划的历史，不共享别的流的状态。

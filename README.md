@@ -22,6 +22,17 @@ cargo test --locked -p its-nn --all-targets
 
 数据库驱动默认关闭。[实库验收](docs/数据与性能.md#实库与分区回放)用本机临时服务和合成修订记录，不接生产库。模型特性也可分别启用，见[模型包与恢复](docs/模型与实验.md#训练和重载两个-cpu-模型)。
 
+## 安装 Python CPU 包
+
+在装有 Rust 工具链的仓库根目录，用常规 CPython 3.12 至 3.15 的虚拟环境执行：
+
+```sh
+python -m pip install ./crates/its-python
+python -c "import industrytslib_rs as its; print(its.capabilities())"
+```
+
+`industrytslib_rs` 不依赖原 Python 包。可从 NumPy、Arrow 流或 Polars 构造监督窗口，调用 13 项预处理，训练和重载 Ridge、DLinear。见[安装与分层调用](docs/Python接口.md#安装与分层调用)和[绑定复算](docs/迁移验收.md#核对已安装的-python-绑定)。按配置运行和求解回调由 #16 另验。
+
 ## 检查项目
 
 在仓库根目录用 Rust 1.95.0 或当前稳定版运行，无需 Python、数据库或 GPU：

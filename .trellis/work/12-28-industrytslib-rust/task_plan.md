@@ -6,11 +6,15 @@
 
 **已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
-**当前交付：[模型发布 #12](https://github.com/bahayonghang/industrytslib_rs/issues/12)。** 复用 #10 的 `MLTrainer:regressor:Ridge` 和 #11 的 `time_series:forecasting:DLinear` 原生 CPU 推理包及其既定判定，不新增算法、旧权重格式或 GPU 结论。按[整包发布约定](../../../docs/模型与实验.md#打包发布与重载)验收：只按验证集均方误差选优，同分保留先到的候选。测试区只用于最后评价。用合成数据和同一段阳泉控制序列检查独立进程重载、发布竞争、在途读者、指定版本损坏及显式回滚。发布前后使用相同固定输入，模型、列序、变换和输出须整包一致；不另设数值容差。
+**当前交付：[Python 绑定 #15](https://github.com/bahayonghang/industrytslib_rs/issues/15)。** 以干净环境实际安装的 CPU wheel 为入口。下表中 #4、#5、#10、#11 的 15 个规范 ID 均沿用各自的适用性、冻结输入和已批准规则。合成 39 项、原阳泉孪生样本 38 项，逐项关联原生结果与 4.0.1 参考摘要。固定阶和季节差分分列，自动定阶留给 #40。Ridge 的合成旧包只读已验收的离线转换结果，不加载 joblib。两类推理包分别验证 Rust 导出后由 Python 重载、Python 导出后由独立 Rust 进程重载。
+
+Windows x64 上，Rust 1.95.0 和 1.100.0 分别构建常规 CPython 3.12 至 3.15 的 wheel。[安装测试](../../../tests/python)检查窗口、列序、掩码、在线拒绝、异常、视图生命周期、并发取消和双向互读。两种工具链在 CPython 3.12.12 上按[绑定复算规程](../../../docs/迁移验收.md#核对已安装的-python-绑定)各核对 77 项，输入、输出和异常码逐项一致。[索引](../../../evidence/issues/15.json)记录复制原因及耗时，受控输入、输出和派生模型只在库外保存。#15 合入并关闭后再按原生依赖领取 #16，验证三端组合、回调及独立求解。
+
+**模型发布 #12 已由 [PR #78](https://github.com/bahayonghang/industrytslib_rs/pull/78) 合入并关闭。** [五组 CI](https://github.com/bahayonghang/industrytslib_rs/actions/runs/52644430239) 的受测树与合并提交 `2b78170` 一致。复用 #10 和 #11 的原生 CPU 推理包，只在验证集按原单位均方误差选优，同分保留首项。切换时核对前置版本，旧请求继续使用原包。损坏版本不能替换当前包，冷启动可显式回滚。
 
 Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
 
-**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #12。
+**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #15。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
 |---|---|
@@ -78,8 +82,8 @@ Q1 至 Q41 已确认，迁移基线为 Python 4.0.1。[GitHub 迁移规格 #1](h
 | 技术选型，Q11、Q14、Q23、Q28、Q29 | [候选组合和替换条件](../../../docs/技术选型.md)，P1.1 锁依赖，P2、P3 核对可微算子，P4 检验同名算法差异 | 待构建验证 |
 | 数据与模型规范，Q4、Q17、Q25、Q33 至 Q39 | [可见性与窗口](../../../docs/数据与性能.md)、[模型与实验](../../../docs/模型与实验.md)，P1.2、P1.3、P1.5、P2.2 验证切分、配置、恢复、发布和错误 | 已设计 |
 | 算法清单，Q1、Q34、Q41 | [逐项清单](../../../docs/算法迁移清单.csv)，P1.1 建立按任务分解的证据，P5.4 检查遗漏、误计和材料缺口 | 已核对 Python 注册与差集，未结算 Rust 覆盖 |
-| 性能，Q7、Q20、Q26、Q27 | [调度和基准](../../../docs/数据与性能.md)，每阶段分别测延迟、优化周期、吞吐量和峰值，禁止跨设备代验 | 只有估算，未实测 |
-| Python 调用，Q6、Q31 | [接口与打包](../../../docs/Python接口.md)，P1.5 及后续每阶段验收安装、互操作、批量回调与资源释放 | 已设计 |
+| 性能，Q7、Q20、Q26、Q27 | [调度和基准](../../../docs/数据与性能.md)，每阶段分别测延迟、优化周期、吞吐量和峰值，禁止跨设备代验 | P1 已有 CPU 冷进程记录，不能外推到生产周期或 GPU |
+| Python 调用，Q6、Q31 | [接口与打包](../../../docs/Python接口.md)，P1.5 及后续每阶段验收安装、互操作、批量回调与资源释放 | #15 已实测分层调用，批量回调待 #16 |
 | 分阶段交付，Q5、Q8、Q32、Q40 | 本计划，各阶段按依赖执行。P3.3、P3.H 分开验收新旧业务，P5.4 审核全部适用能力 | 代理票按前置验收结果实施 |
 
 ## 顺序与共同完成条件

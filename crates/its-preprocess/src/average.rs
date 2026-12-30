@@ -10,7 +10,7 @@ fn finite(x: f64) -> Result<f64, Error> {
     Ok(x)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Simple {
     values: VecDeque<f64>,
@@ -24,6 +24,19 @@ pub(super) struct Simple {
     nan_count: usize,
 }
 
+impl Clone for Simple {
+    fn clone(&self) -> Self {
+        let mut parts = Vec::with_capacity(crate::clone_capacity(self.parts.len()));
+        parts.extend_from_slice(&self.parts);
+        Self {
+            values: crate::clone_window(&self.values),
+            parts,
+            blocks: self.blocks,
+            nan_count: self.nan_count,
+        }
+    }
+}
+
 impl PartialEq for Simple {
     fn eq(&self, other: &Self) -> bool {
         self.values == other.values
@@ -31,6 +44,27 @@ impl PartialEq for Simple {
 }
 
 impl Simple {
+    pub(super) fn next_bytes(&self, window: usize, rows: usize) -> usize {
+        if window == 1 {
+            return 0;
+        }
+        let values = self.values.len().saturating_add(rows).min(window - 1);
+        // 重载后首次更新须从原始窗口重建和。每行至多新增两个不重叠的二进制分量。
+        let current = if self.parts.is_empty() && self.nan_count == 0 {
+            self.values.len()
+        } else {
+            self.parts.len()
+        };
+        let parts = current.saturating_add(rows.saturating_mul(2)).min(2099);
+        crate::storage::<f64>(values).saturating_add(crate::storage::<f64>(parts))
+    }
+
+    pub(super) fn storage(&self, rows: usize) -> Option<usize> {
+        // 空值会截断连续窗口，队列长度只能给出累计行数的下界。
+        (self.values.len() <= rows)
+            .then_some((self.values.capacity() + self.parts.capacity()) * size_of::<f64>())
+    }
+
     pub(super) fn matches(&self, window: usize) -> bool {
         self.values.len() < window && self.values.iter().all(|v| v.is_finite())
     }
@@ -162,14 +196,36 @@ impl Simple {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Weighted {
     values: VecDeque<f64>,
     total_weight: f64,
 }
 
+impl Clone for Weighted {
+    fn clone(&self) -> Self {
+        Self {
+            values: crate::clone_window(&self.values),
+            total_weight: self.total_weight,
+        }
+    }
+}
+
 impl Weighted {
+    pub(super) fn next_bytes(&self, weights: &[f64], rows: usize) -> usize {
+        let values = self
+            .values
+            .len()
+            .saturating_add(rows)
+            .min(weights.len() - 1);
+        crate::storage::<f64>(values).saturating_add(size_of_val(weights))
+    }
+
+    pub(super) fn storage(&self, rows: usize) -> Option<usize> {
+        (self.values.len() <= rows).then_some(self.values.capacity() * size_of::<f64>())
+    }
+
     pub(super) fn new(weights: &[f64]) -> Result<Self, Error> {
         let total_weight: f64 = weights.iter().sum();
         if !total_weight.is_finite() || total_weight <= 0. || weights.iter().any(|w| *w < 0.) {

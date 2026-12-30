@@ -1,4 +1,6 @@
-use super::{Binding, Dataset, Partition, Plan, allocated, invalid, prefix::Moments};
+use super::{
+    Binding, Dataset, Partition, Plan, PreparedDataset, allocated, invalid, prefix::Moments,
+};
 use its_core::{Error, MemoryPermit, Object, RunContext};
 use its_data::{Reading, Snapshot};
 use serde::{Deserialize, Serialize};
@@ -153,6 +155,15 @@ impl<'a> Dataset<'a> {
 
     /// 仅保存拟合结果和重建索引所需的配置，不把重叠窗口写入模型包。
     pub fn save(&self) -> Result<SavedDataset, Error> {
+        self.encode(false)
+    }
+
+    /// 跨运行时交付需要同时持有编码与同长度的副本。副本许可随编码一起归还。
+    pub fn save_for_copy(&self) -> Result<SavedDataset, Error> {
+        self.encode(true)
+    }
+
+    fn encode(&self, copy: bool) -> Result<SavedDataset, Error> {
         self.context.check()?;
         let state = Saved {
             version: 1,
@@ -164,7 +175,9 @@ impl<'a> Dataset<'a> {
         let mut len = 0usize;
         serde_json::to_writer(Sink(|chunk: &[u8]| len += chunk.len()), &state)
             .map_err(|_| invalid("fit", "参数编码失败"))?;
-        let permit = self.context.reserve(len)?;
+        let permit = self
+            .context
+            .reserve(if copy { len.saturating_mul(2) } else { len })?;
         let mut bytes = allocated(len)?;
         serde_json::to_writer(&mut bytes, &state).map_err(|_| invalid("fit", "参数编码失败"))?;
         self.context.check()?;
@@ -179,6 +192,13 @@ impl<'a> Dataset<'a> {
         bytes: &[u8],
         ctx: &RunContext,
     ) -> Result<Self, Error> {
+        PreparedDataset::decode(bytes, ctx)?.bind(sources)
+    }
+}
+
+impl PreparedDataset {
+    /// 只解码一次。保留拟合结果，绑定时不对后续样本重新拟合。
+    pub fn decode(bytes: &[u8], ctx: &RunContext) -> Result<Self, Error> {
         let scratch = ctx.reserve(bytes.len())?;
         let config = super::decode::reserve(bytes, ctx)?;
         let Object(state) = serde_json::from_slice::<Object<Saved>>(bytes)
@@ -196,12 +216,27 @@ impl<'a> Dataset<'a> {
         {
             return Err(invalid("fit", "参数版本、统计量或列数无效"));
         }
-        let mut data = Self::index(sources, state.plan, ctx, config)?;
-        data.fit = state.fit;
-        if data.fingerprint()? != state.digest {
-            return Err(invalid("fit", "参数或冻结来源摘要不符"));
+        let index = state.plan.reserve_minimum_index(ctx)?;
+        Ok(Self {
+            plan: state.plan,
+            restored: Some((state.fit, state.digest)),
+            config,
+            index,
+            context: ctx.clone(),
+        })
+    }
+
+    pub fn bind<'a>(self, sources: &'a [&'a Snapshot]) -> Result<Dataset<'a>, Error> {
+        let mut data = Dataset::index(sources, self.plan, &self.context, self.config, self.index)?;
+        if let Some((fit, digest)) = self.restored {
+            data.fit = fit;
+            if data.fingerprint()? != digest {
+                return Err(invalid("fit", "参数或冻结来源摘要不符"));
+            }
+        } else {
+            data.fit = data.fit_training()?;
         }
-        ctx.check()?;
+        self.context.check()?;
         Ok(data)
     }
 }

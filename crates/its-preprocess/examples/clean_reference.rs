@@ -218,15 +218,8 @@ fn process(request: Request) -> Result<Frame> {
     let selected = parameters.columns;
     let time = &constructor.time_column;
     frame.validate(time, &selected)?;
-    let times = match plan.steps()[0] {
-        CleanStep::Linear {
-            consider_trend: true,
-            ..
-        }
-        | CleanStep::ImputeSpline {
-            consider_trend: true,
-            ..
-        } => Some(
+    let times = if plan.steps()[0].requires_time() {
+        Some(
             frame.values[time]
                 .iter()
                 .map(|v| -> Result<i64> {
@@ -234,8 +227,9 @@ fn process(request: Request) -> Result<Frame> {
                     Ok(DateTime::parse_from_rfc3339(text)?.timestamp_micros())
                 })
                 .collect::<Result<Vec<_>>>()?,
-        ),
-        _ => None,
+        )
+    } else {
+        None
     };
     let ctx = RunContext::new(64 << 20, None);
     for i in 0..frame.columns.len() {

@@ -1,0 +1,43 @@
+[package]
+name = "its-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+cpu = [
+    "dep:pyo3", "dep:numpy", "dep:ndarray", "dep:self_cell",
+    "dep:its-core", "dep:its-data", "dep:its-dataset", "dep:its-preprocess",
+    "dep:its-models", "dep:its-train", "dep:candle-core",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+    "dep:rustix", "dep:windows-sys",
+]
+
+[dependencies]
+pyo3 = { workspace = true, optional = true }
+numpy = { workspace = true, optional = true }
+ndarray = { workspace = true, optional = true }
+self_cell = { workspace = true, optional = true }
+its-core = { workspace = true, optional = true }
+its-data = { workspace = true, optional = true }
+its-dataset = { workspace = true, optional = true }
+its-preprocess = { workspace = true, optional = true }
+its-models = { workspace = true, features = ["ridge", "dlinear"], optional = true }
+its-train = { workspace = true, features = ["dlinear"], optional = true }
+candle-core = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
+tempfile = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "std"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"], optional = true }
