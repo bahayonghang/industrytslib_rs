@@ -444,9 +444,9 @@ fn fit_and_trace(
         }
         EnsembleKind::HistGradientBoosting => {
             let params = structure.hist_params()?;
-            NativeEnsemble::HistGradientBoosting(HistGradientBoosting::fit(
+            NativeEnsemble::HistGradientBoosting(Box::new(HistGradientBoosting::fit(
                 train_x, train_rows, cols, train_y, outputs, weights, val, &params, ctx,
-            )?)
+            )?))
         }
     };
     let (model, reloaded) =

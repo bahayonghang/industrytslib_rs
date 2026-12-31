@@ -342,7 +342,7 @@ impl Structure {
 pub enum NativeEnsemble {
     Forest(Forest),
     GradientBoosting(GradientBoosting),
-    HistGradientBoosting(HistGradientBoosting),
+    HistGradientBoosting(Box<HistGradientBoosting>),
 }
 
 #[derive(Debug)]

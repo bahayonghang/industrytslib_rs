@@ -82,8 +82,8 @@ fn export_and_reload_forest_package_and_reject_tamper() {
 fn export_and_reload_hist_with_categorical_and_verify_sha256() {
     let ctx = RunContext::new(1 << 22, None);
     let cols = vec!["cat".to_owned()];
-    let x = vec![10.0, 20.0, 30.0, 40.0, f64::NAN].repeat(12);
-    let y = vec![0.0, 9.0, 0.0, 9.0, 0.0].repeat(12);
+    let x = [10.0, 20.0, 30.0, 40.0, f64::NAN].repeat(12);
+    let y = [0.0, 9.0, 0.0, 9.0, 0.0].repeat(12);
     let hist = HistGradientBoosting::fit(
         &x,
         60,
@@ -132,7 +132,7 @@ fn export_and_reload_hist_with_categorical_and_verify_sha256() {
         cols.clone(),
         structure.clone(),
         TransformSpec::None,
-        NativeEnsemble::HistGradientBoosting(hist),
+        NativeEnsemble::HistGradientBoosting(Box::new(hist)),
     )
     .unwrap();
     let probes = vec![10.0, 20.0, 30.0, 40.0, f64::NAN, 50.0];
