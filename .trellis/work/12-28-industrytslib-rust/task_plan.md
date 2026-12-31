@@ -6,7 +6,43 @@
 
 **已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
-**当前交付：[三端回放 #16](https://github.com/bahayonghang/industrytslib_rs/issues/16)。** 前置 #13 和 #15 均已合入并关闭。沿用 [#15 的 77 项绑定](../../../evidence/issues/15.json)和 [#13 的 3 项求解](../../../evidence/issues/13.json)，逐项复核 16 个规范 ID 的 41 项合成和 39 项原阳泉孪生样本。仅比较各自已批的 CPU 分支。每个项目用相同配置和输入分别运行 Rust SDK、CLI 和安装的 Python 包，核对结果、实验清单、配额、错误和运行成本。缺端、输入摘要不符、重复或漏项均不结算。
+**当前范围与本地验证结果（待远端 CI、双轴评审与维护者审核）：** [PR #80](https://github.com/bahayonghang/industrytslib_rs/pull/80) 合入后，#18、#19、#29、#34、#35 和 #72 的直接前置均已验收并关闭。按原始三表核验连续 64 分钟，不把化验采样时间视作可见时间。两次独立采集的 141 条合成、119 条原阳泉参考和 28 份合成旧格式对象逐文件一致。
+
+- **原生与双工具链对照**：Windows x64 下 Rust `1.95.0` 与 `stable`（`1.100.0`）的 `ci/cpu.sh`（含 6 条正交特性边界与测试、`tests/consumer --features monitoring` 离线扩展核验、12 个示例动态库链接、`publication`、`project`、P1 与 CPU2 公开回放）与 `ci/wheel.sh`（CPython 3.12.12–3.15.3 四版 wheel、`mypy --strict`、153/153 单测含 `test_cpu2.py` 全 22 规范 ID + #72 四分支）均全绿。源码提交 `cfb364c` 下正式受控采集（批次 `20261230T234100Z`）两套工具链各通过 **260/260**（#18: 62、#19: 90、#29: 31、#34: 20、#35: 50、#72: 7），且全 260 条 `result_sha256` 逐位一致（`SHA_DIFFS=0`）。公开索引已归档至 `evidence/{issues,runs}/{18,19,29,34,35,72}.json` 并纳入 `evidence.py` 的 `issue_paths()`，受控三根复算全部 20 个票号均 `受控待复核 0`。
+- **离线转换合成旧对象（28/28，无 Python `PATH`）**：#19 的 15 份 `.safetensors`（`max_weight_diff=0e0`、`max_roundtrip_diff=0e0`）、#34 的 9 份 JSON（`max_abs=7.11e-15`，含 `direct:external:pls` 仅当次拟合管道）、#35 的 4 份 JSON（`max_abs=0e0`）全部通过纯 Rust 独立加载与预测核验；两套转换脚本已补充导入 `torch`/`joblib` 前拦截篡改 SHA-256 的单测。
+- **未验证项（单列不报通过）**：Linux x86_64 CI（待本批 PR 触发实跑）、GPU/CUDA 推理（留 #21）、现场控制、业务真实化验发布时间与 S42（#33 缺原始材料，保持 OPEN）。
+
+维护者 `bahayonghang` 于 2026-12-31 00:54 UTC 复核受控结果，批准[本批 CPU 表](../../../evidence/rules/4.0.1-cpu-2.json)及以下适用范围和例外。剔除 `approval` 后的 SHA-256 为 `13d437c62b438837268e46be8b01f0e4e6030ee4a64a8aa683780d3ff310c890`。929 个数值档按任务、输出、精度和单位适用，每个种子逐项复核，不抵消超差。此批准不放行 GPU、现场控制、S42 或后续 PR。
+
+| 归属 | 独立验收 |
+|---|---|
+| [#18](https://github.com/bahayonghang/industrytslib_rs/issues/18) | 同一多变量切分区分预测 LSTM、软测量 LSTM、GRU 和 Linear。验证别名、递推轴、门序、初态、层间 dropout 和梯度。 |
+| [#19](https://github.com/bahayonghang/industrytslib_rs/issues/19) | Transformer、iTransformer、PatchTST 分别核对可见输入、解码前缀、时间标记、尾部填充和通道扰动，分任务验证。 |
+| [#29](https://github.com/bahayonghang/industrytslib_rs/issues/29) | 固定基、NURBS、保持、规则平滑和虚拟跟踪分验。核对 55 个参数、50 个自由度、30 步 6 块与最终评分输入，复用 #16 独立响应，不代验现场控制。 |
+| [#34](https://github.com/bahayonghang/industrytslib_rs/issues/34) | ElasticNet、Lasso、KNeighbors、LinearRegression、SVR 和直达 PLS 分别比较训练段变换、选参、转换、独立加载与预测。 |
+| [#35](https://github.com/bahayonghang/industrytslib_rs/issues/35) | ExtraTrees、GradientBoosting、HistGradientBoosting 和 RandomForest 分别核对分裂、阈值两侧和等号、缺失路由、样本权重、逐树输出和有效轮数。 |
+| [#72](https://github.com/bahayonghang/industrytslib_rs/issues/72) | 按折重拟合、调参和测试区扰动，独立核对版本化贡献、漂移、物理残差、标签重复与修订，以及断开服务后的第三方注册、训练、重载和评价。不增算法 ID。 |
+
+### 新增六票的能力判据
+
+下表按[清单](../../../docs/算法迁移清单.csv)的规范名定位，依据固定提交 `6e4c6938`，不是通过记录。模型均须独立训练、加载、CPU 推理、重载、调用 Python 绑定并实测性能。Windows x64 和 Linux x86_64 分验。业务验证均保留，先验原阳泉过程窗口的离线输出或决策，不以合成标签代验现场任务。未测平台、设备和真实业务标签单列。无独立求解要求，不涉及 S42。
+
+| 归属与规范名 | 旧权重、设备和任务边界 |
+|---|---|
+| #18 `Forecasting_LSTM`、`Linear` | 分别按预测器具名张量导入，保留分类头。前者把时间轴转到输入宽度，沿变量递推；后者共享线性投影。长短预测、分类、插补、异常重构分验。 |
+| #18 `VanillaLSTM`、`GRU` | 分别按软测量的循环层和末端映射导入。前者是裸 `LSTM` 的唯一归属。4.0.1 的构建器只查名字，不能假定会拦截错误任务。记录实际误调，Rust 在预测构造前就拒绝。后者核对双偏置、重置门内的隐侧偏置和双向输出。 |
+| #19 `Transformer`、`iTransformer`、`PatchTST` | 分别按任务导入，包含适用的位置表和归一化状态。长短预测、分类、插补和异常重构分列。Transformer 按原训练器用已知前缀拼零，不假定掩码能隔离已送入环形卷积的未来真值。iTransformer 核对变量和时间标记，PatchTST 核对右端复制和逐通道还原。未消费的字段作不变性对照。 |
+| #29 `fixed_basis`、`nurbs`、`keep_last`、`rule_smoothing`、`virtual_tracking` | 业务验证各自适用。分别验三种固定基、权重归一化、主动保持、向边界中点平移四分之一、代理跟踪。五项无自有可训练权重、推理包或 GPU 模型，均需绑定和计量。保持与平滑有真实评价但不扣进化搜索预算。 |
+| #34 `ElasticNet`、`Lasso`、`KNeighbors`、`LinearRegression`、`SVR` | 逐项离线转换可信合成 joblib。前两项的默认交叉验证不是时间折，另用显式过去折选参。近邻保留训练行序；最小二乘核对秩亏多输出；SVR 不隐式包装多目标。 |
+| #34 `direct:external:pls` | 原生训练、加载、CPU 推理、重载均适用。按示例转换拟合后的填补器、尺度和 PLS 参数。原脚本只保留内存对象，保存的检查点属于神经模型，不当作 PLS 历史权重。 |
+| #35 `ExtraTrees`、`RandomForest`、`GradientBoosting`、`HistGradientBoosting` | 逐项转换可信合成 joblib。前两项含多目标，后两项核对单目标限制。训练器普通拟合与回归器的加权拟合分验，分别保留随机阈值、自助抽样、残差更新、分箱及有效树范围。 |
+| #72 时间折和监测 | 关联 Ridge 和第三方闭式解，按事件和版本验收。不把手算训练器登记为新模型，不推定真实化验发布时间或历史检查点。 |
+
+#18 和 #19 的 PyTorch 路径均适用 GPU 推理，先验 CPU f32；CUDA 留待 #21 分平台实测。[4.0.1 预测训练器](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/src/industrytslib/core/model_trainers/prediction_trainers/time_series_trainer.py#L609-L619)定义前缀与未来后缀。PatchTST 部分任务和 iTransformer 异常重构对标准差作就地除法，原输入反传报错与保留中间张量的诊断分列，不把诊断结果记为原路径通过。#34 和 #35 的 [MLTrainer 工厂](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/src/industrytslib/core/model_trainers/prediction_trainers/ml_trainer.py#L81-L95)及 [PLS 示例](https://github.com/bahayonghang/industrytslib/blob/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254/examples/scripts/tie_oamnet/audit_fcao_model_baselines.py#L449-L490)使用 sklearn 的 CPU 路径，无 GPU 分派。旧对象不交给在线运行时。
+
+### 三端项目与发布
+
+**[三端回放 #16](https://github.com/bahayonghang/industrytslib_rs/pull/80) 已合入并关闭。** 沿用 [#15 的 77 项绑定](../../../evidence/issues/15.json)和 [#13 的 3 项求解](../../../evidence/issues/13.json)。[三端索引](../../../evidence/issues/16.json)覆盖 16 个规范 ID 的 41 项合成和 39 项原阳泉孪生样本。两套 Windows MSVC 工具链分别通过 240 条。每个项目用相同配置和输入分别运行 Rust SDK、CLI 和安装的 Python 包，核对结果、实验清单、配额、错误和运行成本。缺端、输入摘要不符、重复或漏项均不结算。合入树与[九组 CI](https://github.com/bahayonghang/industrytslib_rs/actions/runs/52783116855) 的受测树一致。
 
 回归组合验证固定历史，只改变独立响应包的动作列。历史 Ridge 和 DLinear 均不能充当候选响应。以单位矩阵、标签 `[1, 2]`、无截距和正则系数 1 标定另一份 Ridge，按 `y=h/2+x` 逐行核对历史 `h` 与动作 `x` 的响应。逐批核对一次预测返回的实际行数、目标与两类约束。组合路径只验证跨端一致性和数学契约，不设新的业务通过阈值。独立验证第三方注册、Python 回调和外部乱序回传；取消、错误或迟到的响应不得推进种群。五种子统计仍只适用于二维合成 ZDT1，不代表现场搜索。
 
@@ -18,7 +54,7 @@ Windows x64 上，Rust 1.95.0 和 1.100.0 分别构建常规 CPython 3.12 至 3.
 
 Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
 
-**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #15。
+**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者于 2026-12-30 改为允许使用 SQL Server 容器，此前的拒绝不再有效。容器只作开发测试，用回环端口、临时证书、合成夹具和临时账户，不接生产库。据此核对加密连接、历史续读、取消、重连和写入分权，实测证据请维护者复核后才能关单。不能用 #6 代验。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
 |---|---|

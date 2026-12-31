@@ -109,7 +109,7 @@ verify() {
     fi
 
     check_workspace workspace Cargo.toml "$artifacts" its-core its-models its-runtime its-cli \
-        its-data its-dataset its-preprocess its-opt its-nn its-ml its-train
+        its-data its-dataset its-preprocess its-opt its-nn its-ml its-train its-decision
     # 未启用 cpu 时 Python 发行成员只剩一个空的动态库，不得向工作区传播链接依赖。
     "${cargo[@]}" tree --locked -p its-python --target "$target" --no-default-features \
         -e normal,build --prefix depth > "$out/its-python.disabled.txt"
@@ -208,16 +208,59 @@ with open(sys.argv[1], encoding="utf-8") as stream:
         echo '模型或网络后端越过特性边界' >&2
         return 1
     fi
-    "$python" -B -S tools/reference/build.py --build-path "$native_path"
+    for spec in \
+        'recurrent:its-train:recurrent:its-ml|faer' \
+        'attention:its-train:attention:its-ml|faer' \
+        'regression:its-models:regression:its-nn|candle-core' \
+        'ensemble:its-models:ensemble:its-nn|candle-core|faer' \
+        'trajectory:its-decision:ridge:its-nn|candle-core|its-data' \
+        'monitoring:its-runtime:monitoring:its-nn|candle-core|its-data'; do
+        IFS=: read -r label pkg feat forbidden <<< "$spec"
+        "${cargo[@]}" tree --locked --no-default-features --target "$target" -p "$pkg" --features "$feat" \
+            -e normal,build --prefix depth --format '{p} [{f}]' > "$out/$label.normal-build.txt"
+        check_dependencies "$out/$label.normal-build.txt"
+        if grep -E "^[0-9]+($forbidden) " "$out/$label.normal-build.txt"; then
+            echo "$label 特性越界引入禁用依赖" >&2
+            return 1
+        fi
+        if [[ "$label" == regression ]]; then
+            "${cargo[@]}" build "${args[@]}" -p "$pkg" --features "$feat" --example regression_reference \
+                --message-format=json-render-diagnostics > "$out/regression-example.debug.jsonl"
+            ITS_REGRESSION_EXAMPLE=$("$python" -B -S -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = map(json.loads, stream)
+    binary, = [e["executable"] for e in entries if e["reason"] == "compiler-artifact"
+               and e["target"]["name"] == "regression_reference" and e["target"]["kind"] == ["example"]]
+    print(binary, end="")
+' "$out/regression-example.debug.jsonl")
+            export ITS_REGRESSION_EXAMPLE
+        fi
+        "${cargo[@]}" test "${args[@]}" -p "$pkg" --features "$feat" --tests --examples
+    done
+    local consumer_mon=(--locked --no-default-features --target "$target"
+        --manifest-path tests/consumer/Cargo.toml --features monitoring)
+    "${cargo[@]}" tree "${consumer_mon[@]}" -e normal,build --prefix depth --format '{p} [{f}]' \
+        > "$out/consumer-monitoring.normal-build.txt"
+    check_dependencies "$out/consumer-monitoring.normal-build.txt"
+    if grep -E '^[0-9]+(its-nn|candle-core|its-data|reqwest) ' "$out/consumer-monitoring.normal-build.txt"; then
+        echo 'consumer monitoring 特性越界引入禁用依赖' >&2
+        return 1
+    fi
+    "${cargo[@]}" test "${consumer_mon[@]}" --target-dir "$artifacts/consumer" --test monitoring_extension
+    "$python" -B -S tools/reference/build.py --group all --build-path "$native_path"
     local bin="$PWD/$artifacts/$target/release/examples" example
-    for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference; do
+    for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference \
+        recurrent_reference attention_reference trajectory_reference regression_reference ensemble_reference monitoring_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
     "$python" -B -S tools/reference/evidence.py
-    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects)
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects test_cpu2_evidence)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
+    "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/cpu2" \
+        --issue 18 --issue 19 --issue 29 --issue 34 --issue 35 --issue 72
 
     # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
     local publication=(-p its-runtime --no-default-features --features ridge,dlinear --locked --target "$target")

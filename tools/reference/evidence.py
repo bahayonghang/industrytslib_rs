@@ -19,17 +19,25 @@ FIELDS = set(IDENTITY) | {'features', 'related_ids', 'applicability', 'reference
 SCOPE = {'id', 'task', 'output', 'precision', 'device', 'unit'}
 
 
+def _check_controlled_root(public, path):
+    private = path.resolve()
+    # 工作树内的 target 可能被构建器重定向到库外缓存；两个方向的链接都不能绕过隔离。
+    for candidate in (Path(os.path.abspath(path)), private):
+        if (any((p / '.git').exists() for p in (candidate, *candidate.parents))
+                or public.is_relative_to(candidate) or candidate.is_relative_to(public)):
+            raise ValueError('受控结果必须与 Git 工作树和公开目录隔离')
+    return private
+
+
 def resolve_output(output, controlled):
     public = output.resolve()
     if controlled is None:
         return public, None
-    private = controlled.resolve()
-    # 工作树内的 target 可能被构建器重定向到库外缓存；两个方向的链接都不能绕过隔离。
-    for path in (Path(os.path.abspath(controlled)), private):
-        if (any((p / '.git').exists() for p in (path, *path.parents))
-                or public.is_relative_to(path) or path.is_relative_to(public)):
-            raise ValueError('受控结果必须与 Git 工作树和公开目录隔离')
-    return public, private
+    if isinstance(controlled, (list, tuple)):
+        if not controlled:
+            return public, None
+        return public, [_check_controlled_root(public, p) for p in controlled]
+    return public, _check_controlled_root(public, controlled)
 
 
 def _unique(pairs):
@@ -113,10 +121,12 @@ def _instant(value):
 
 
 def _approved_at(book):
-    from rules import APPROVAL, VERSION
+    import casebook
+    import rules
+    expected = {rules.VERSION: rules.APPROVAL, casebook.VERSION: casebook.APPROVAL}.get(book.get('version'))
     approval = book.get('approval')
-    if (book.get('version') != VERSION or approval != APPROVAL
-            or APPROVAL['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
+    if (not expected or approval != expected
+            or expected['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
         return None
     frozen, approved = map(_instant, (book.get('frozen_at'), approval.get('date')))
     return approved if frozen and approved and frozen <= approved <= datetime.now(UTC) else None
@@ -147,7 +157,7 @@ def compare(book, scope, reference, actual, *, generated_at=None):
     return 'failed' if difference(reference, actual, 'output', rule, {}) else 'passed'
 
 
-def _record_key(record, ids):
+def _record_key(record, ids, *, allowed_tasks=None):
     if not isinstance(record, dict) or set(record) != FIELDS:
         raise ValueError('记录缺字段或含未声明字段')
     for key in (*IDENTITY[1:], 'applicability', 'reference', 'command'):
@@ -159,7 +169,11 @@ def _record_key(record, ids):
                 or len(set(values)) != len(values)):
             raise ValueError(f'无效集合：{key}')
     name = record['id']
-    if (name is not None and (name not in ids or name.split(':')[1] != record['task'])
+    if allowed_tasks is not None:
+        if (name not in allowed_tasks or record['task'] not in allowed_tasks[name]
+                or not set(record['related_ids']) <= ids or (name is None and not record['related_ids'])):
+            raise ValueError('规范 ID、任务或关联项不符')
+    elif (name is not None and (name not in ids or name.split(':')[1] != record['task'])
             or not set(record['related_ids']) <= ids or (name is None and not record['related_ids'])):
         raise ValueError('规范 ID、任务或关联项不符')
     if record['result'] is None:
@@ -186,21 +200,44 @@ def _record_key(record, ids):
     return tuple(record[k] for k in IDENTITY) + (tuple(sorted(record['features'])),)
 
 
+def _locate_controlled(roots, rel, link):
+    matches = []
+    for root in roots:
+        resolved_root = root.resolve()
+        candidate = (resolved_root / rel).resolve()
+        if not candidate.is_relative_to(resolved_root):
+            raise ValueError(f'失效引用：{link}')
+        if candidate.is_file():
+            matches.append(candidate)
+    if not matches:
+        raise ValueError(f'失效引用：{link}')
+    if len(matches) > 1:
+        first = matches[0].read_bytes()
+        for other in matches[1:]:
+            if other.read_bytes() != first:
+                raise ValueError(f'受控目录冲突：{link}')
+    return matches[0]
+
+
 def _case(link, record, public, controlled, packs, *, branches=None):
     private = link.startswith('controlled:')
     rel = link.removeprefix('controlled:')
-    if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.json', rel):
+    if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.json', rel):
         raise ValueError('引用必须是包内相对路径')
     if private and controlled is None:
         return None
     if link not in packs:
-        root = (controlled if private else public).resolve()
-        source = (root / rel).resolve()
-        if not source.is_relative_to(root) or not source.is_file():
-            raise ValueError(f'失效引用：{link}')
+        if private:
+            roots = controlled if isinstance(controlled, (list, tuple)) else [controlled]
+            source = _locate_controlled(roots, rel, link)
+        else:
+            root = public.resolve()
+            source = (root / rel).resolve()
+            if not source.is_relative_to(root) or not source.is_file():
+                raise ValueError(f'失效引用：{link}')
         pack = load(source)
         if branches is not None:
-            # 项目结果包只含索引登记的原件。逐行查找无法发现改名后另存的回执或多余分组。
+            # 结果包只含索引登记的原件。逐行查找无法发现改名后另存的回执或多余分组。
             items = pack.get('items') if isinstance(pack, dict) else None
             if (not isinstance(items, dict) or pack.keys() != {'items'} or items.keys() != branches.keys()
                     or any(not isinstance(group, dict) or group.keys() != branches[name]
@@ -228,6 +265,17 @@ def _case(link, record, public, controlled, packs, *, branches=None):
     return case
 
 
+def _pack_branches(records):
+    by_result = {}
+    for row in records:
+        result = row['result']
+        if result is None:
+            continue
+        group = row['id'] or row['scenario']
+        by_result.setdefault(result, {}).setdefault(group, set()).add(row['branch'])
+    return by_result
+
+
 def verify(path, ids, controlled=None, *, frozen=None):
     index = load(path)
     if (set(index) != {'schema_version', 'issue', 'records'} or type(index['schema_version']) is not int
@@ -241,28 +289,40 @@ def verify(path, ids, controlled=None, *, frozen=None):
     public = frozen if frozen is not None else results
     from bindings import ISSUE as BINDING_ISSUE
     from bindings import validate_bindings, validate_run
-    from native import TICKETS, validate_index, validate_measurement
+    from casebook import VERSION as CPU2_VERSION
+    from native import CPU2_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
     from services import ISSUES, check_observed, validate_services
     number = index['issue']
+    cpu2 = number in CPU2_TICKETS
     native = number in TICKETS
     service = number in ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
-    book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or binding or project or number == 3 else None
+    if cpu2:
+        book = load(public / f'rules/{CPU2_VERSION}.json')
+        if not _approved_at(book):
+            raise ValueError('4.0.1-cpu-2 规则表缺少有效预批记录')
+        tasks = allowed_tasks(book, number)
+    else:
+        book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or binding or project or number == 3 else None
+        tasks = None
     for record in index['records']:
-        key = _record_key(record, ids)
+        key = _record_key(record, ids, allowed_tasks=tasks)
         if key in seen:
             raise ValueError(f'重复记录：{key}')
         seen.add(key)
         if (record['status'] == 'passed' and not (native or binding or project)
                 or record['status'] == 'contract_verified' and not (service or publication)):
             raise ValueError('参考记录不得代签算法通过')
+    partial = frozen is not None and path.parent.name == 'public' and controlled is None
+    branches = None
     if native:
-        validate_index(public, number, index['records'], book)
+        validate_index(public, number, index['records'], book, partial=partial)
+        branches = _pack_branches(index['records'])
     elif service:
         validate_services(public, number, index['records'])
     elif publication:
@@ -271,7 +331,6 @@ def verify(path, ids, controlled=None, *, frozen=None):
         if controlled is not None:
             resolve_output(results, controlled)
         # 仅独立输出的 public/ 可按合成子集复算。issues/ 必须包含全部受控条目。
-        partial = frozen is not None and path.parent.name == 'public' and controlled is None
         if project:
             branches = validate_projects(public, ids, index['records'], book, partial=partial)
         else:
@@ -288,7 +347,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
             pending += ref is None
             continue
         measured = ref if result == record['reference'] else _case(
-            result, record, results, controlled, packs, branches=branches[result] if project else None)
+            result, record, results, controlled, packs,
+            branches=branches[result] if branches is not None and (project or native) else None)
         if measured is not None:
             if measured is not ref and any(measured.get(field) != record[field]
                                            for field in ('client', 'batch', 'input_sha256', 'comparison_at')):
@@ -296,7 +356,7 @@ def verify(path, ids, controlled=None, *, frozen=None):
             if digest(measured['outputs']) != record['result_sha256']:
                 raise ValueError(f'实际结果摘要不符：{key}')
             if native and ref is not None:
-                validate_measurement(book, record, ref, measured)
+                validate_measurement(book, record, ref, measured, issue=number)
             elif binding and ref is not None:
                 validate_run(book, record, ref, measured)
             elif project and ref is not None:
@@ -348,7 +408,8 @@ SYNTHETIC_JOBLIB = '4aedd1e7687c754e8488525c005baaa4c9587e90c1dfd48050f55e7f9afb
 
 
 def verify_model(root, controlled):
-    model = controlled / 'synthetic.joblib'
+    roots = controlled if isinstance(controlled, (list, tuple)) else [controlled]
+    model = _locate_controlled(roots, 'synthetic.joblib', 'controlled:synthetic.joblib')
     if model.is_symlink() or not model.is_file():
         raise ValueError('受控目录缺少合成 Ridge 的 joblib 普通文件')
     public = load(root / 'references/synthetic.json')
@@ -407,12 +468,12 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from bindings import ISSUE as BINDING_ISSUE
-    from native import TICKETS
+    from native import CPU2_TICKETS, P1_TICKETS
     from projects import ISSUE as PROJECT_ISSUE
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
+    required = {2, 3, *P1_TICKETS, *CPU2_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
@@ -421,22 +482,26 @@ def issue_paths(root):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--controlled', type=Path, help='受控参考包所在目录，不提供时单列待复核数')
+    parser.add_argument('--controlled', type=Path, action='append',
+                        help='受控参考包所在目录（可重复传入多个根），不提供时单列待复核数')
     parser.add_argument('--root', type=Path, default=ROOT / 'evidence')
     parser.add_argument('--catalogs', type=Path, help='核对复算目录 core.json、optional.json')
     args = parser.parse_args()
+    controlled = None
+    if args.controlled:
+        controlled = args.controlled[0] if len(args.controlled) == 1 else args.controlled
     ids = set(inventory())
     verify_freeze(args.root)
     if args.catalogs:
         verify_catalogs(args.root, args.catalogs)
         print('两套目录复算一致')
-    if args.controlled:
-        verify_model(args.root, args.controlled)
+    if controlled:
+        verify_model(args.root, controlled)
         print('合成 Ridge joblib 字节摘要一致')
     else:
         print('合成 Ridge joblib 待受控复核')
     for path in issue_paths(args.root):
-        verified, pending = verify(path, ids, args.controlled)
+        verified, pending = verify(path, ids, controlled)
         print(f'#{path.stem} 摘要核对 {verified}，受控待复核 {pending}')
         if any(row['status'] in ('blocked', 'failed') for row in load(path)['records']):
             parser.error(f'#{path.stem} 仍有失败或受阻项')

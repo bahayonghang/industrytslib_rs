@@ -7,10 +7,18 @@ use its_core::{Error, MemoryPermit, Object, RunContext};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "attention")]
+pub mod attention;
 #[cfg(feature = "dlinear")]
 pub mod dlinear;
+#[cfg(feature = "ensemble")]
+pub mod ensemble;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
 mod payload;
+#[cfg(feature = "recurrent")]
+pub mod recurrent;
+#[cfg(feature = "regression")]
+pub mod regression;
 #[cfg(feature = "ridge")]
 pub mod ridge;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
