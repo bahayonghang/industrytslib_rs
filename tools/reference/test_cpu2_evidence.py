@@ -133,3 +133,27 @@ class Cpu2EvidenceTest(unittest.TestCase):
             save(base / 'issues/101.json', {'schema_version': 1, 'issue': 101, 'records': [rec]})
             with self.assertRaisesRegex(ValueError, '冲突'):
                 verify(base / 'issues/101.json', self.ids, [c1, c2], frozen=base)
+
+    def test_dotted_controlled_reference_allowed_and_traversal_rejected(self):
+        from evidence import _case
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ref_name = 'reference-4.0.1-cpu-2-18.json'
+            pack = {'items': {'synthetic': {'a': {'inputs': {'v': 1}, 'outputs': {'o': 2}}}}}
+            save(base / ref_name, pack)
+            rec = {
+                'id': None, 'scenario': 'synthetic', 'branch': 'a',
+                'reference': f'controlled:{ref_name}', 'reference_sha256': digest(pack),
+            }
+            case = _case(rec['reference'], rec, base, base, {})
+            self.assertEqual(case['outputs'], {'o': 2})
+            for bad in (
+                'controlled:../escape.json',
+                'controlled:dir/../escape.json',
+                'controlled:.hidden.json',
+                'controlled:bad..name.json',
+                'controlled:/abs.json',
+            ):
+                with self.assertRaisesRegex(ValueError, '相对路径'):
+                    _case(bad, rec, base, base, {})

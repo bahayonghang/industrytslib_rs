@@ -222,7 +222,7 @@ def _locate_controlled(roots, rel, link):
 def _case(link, record, public, controlled, packs, *, branches=None):
     private = link.startswith('controlled:')
     rel = link.removeprefix('controlled:')
-    if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.json', rel):
+    if not re.fullmatch(r'(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.json', rel):
         raise ValueError('引用必须是包内相对路径')
     if private and controlled is None:
         return None
