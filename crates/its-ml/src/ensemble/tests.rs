@@ -69,8 +69,8 @@ fn weighted_bootstrap_does_not_double_weight_and_matches_choice() {
     );
 
     let ctx = RunContext::new(1 << 20, None);
-    let x = vec![0., 1., 3., 4., f64::NAN].repeat(3);
-    let y = vec![0., 1., 8., 9., 1.].repeat(3);
+    let x = [0., 1., 3., 4., f64::NAN].repeat(3);
+    let y = [0., 1., 8., 9., 1.].repeat(3);
     let rf = Forest::fit(
         &x,
         15,
@@ -221,9 +221,9 @@ fn boosting_and_hist_reject_multioutput_and_gb_rejects_missing() {
 #[test]
 fn hist_categorical_bitset_and_unseen_route_as_missing() {
     let ctx = RunContext::new(1 << 20, None);
-    let cats = vec![10.0, 20.0, 30.0, 40.0, f64::NAN];
+    let cats = [10.0, 20.0, 30.0, 40.0, f64::NAN];
     let x = cats.repeat(12);
-    let y = vec![0.0, 9.0, 0.0, 9.0, 0.0].repeat(12);
+    let y = [0.0, 9.0, 0.0, 9.0, 0.0].repeat(12);
     let model = HistGradientBoosting::fit(
         &x,
         60,

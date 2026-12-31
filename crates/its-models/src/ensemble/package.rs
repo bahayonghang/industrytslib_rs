@@ -301,7 +301,7 @@ pub(super) fn build_native(
                     )
                 })
                 .collect();
-            Ok(NativeEnsemble::HistGradientBoosting(
+            Ok(NativeEnsemble::HistGradientBoosting(Box::new(
                 HistGradientBoosting::from_parts(
                     &params,
                     bin_seed,
@@ -311,7 +311,7 @@ pub(super) fn build_native(
                     train_score,
                     validation_score,
                 )?,
-            ))
+            )))
         }
     }
 }
