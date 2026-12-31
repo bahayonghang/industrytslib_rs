@@ -8,6 +8,8 @@ publish = false
 [features]
 default = []
 dlinear = ["dep:candle-core"]
+recurrent = ["dep:candle-core"]
+attention = ["dep:candle-core"]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }

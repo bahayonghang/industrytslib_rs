@@ -12,6 +12,20 @@ dlinear = [
     "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/dlinear",
     "dep:tempfile",
 ]
+recurrent = [
+    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/recurrent",
+    "dep:tempfile",
+]
+attention = [
+    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/attention",
+    "dep:tempfile",
+]
+regression = [
+    "dep:its-ml", "its-ml/regression", "serde_json/float_roundtrip", "dep:tempfile",
+]
+ensemble = [
+    "dep:its-ml", "its-ml/ensemble", "serde_json/float_roundtrip", "dep:tempfile",
+]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }
@@ -29,3 +43,11 @@ sha2.workspace = true
 [[example]]
 name = "ridge_reference"
 required-features = ["ridge"]
+
+[[example]]
+name = "regression_reference"
+required-features = ["regression"]
+
+[[example]]
+name = "ensemble_reference"
+required-features = ["ensemble"]

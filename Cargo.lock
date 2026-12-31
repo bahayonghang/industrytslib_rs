@@ -1798,6 +1798,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "its-decision"
+version = "0.1.0"
+dependencies = [
+ "its-core",
+ "its-models",
+ "serde_json",
+]
+
+[[package]]
 name = "its-ml"
 version = "0.1.0"
 dependencies = [
@@ -1884,6 +1893,7 @@ dependencies = [
  "candle-core",
  "chrono",
  "its-core",
+ "its-decision",
  "its-models",
  "its-opt",
  "its-preprocess",

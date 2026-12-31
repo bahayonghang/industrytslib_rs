@@ -8,6 +8,8 @@ publish = false
 [features]
 default = []
 ridge = ["dep:its-core", "dep:faer"]
+regression = ["dep:its-core", "dep:faer"]
+ensemble = ["dep:its-core"]
 
 [dependencies]
 its-core = { workspace = true, optional = true }
