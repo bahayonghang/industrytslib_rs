@@ -31,7 +31,7 @@ INIT_SPEC = {
     'norm_weight_center': 1.0,
     'norm_weight_scale': 0.05,
     'norm_bias_center': 0.0,
-    'norm_bias_scale': 0.0,
+    'norm_bias_scale': 0.02,
     'band_boundaries_center': 0.0,
     'band_boundaries_scale': 1.2,
     'weight_center': 0.0,
@@ -600,6 +600,7 @@ def _run_generic_train(
     c_out: int,
     is_dual: bool = False,
     is_wpmixer: bool = False,
+    adam_eps: float = 1e-8,
 ):
     import torch
     import torch.nn.functional as F
@@ -616,7 +617,7 @@ def _run_generic_train(
 
     model = _build_model(name, config, seed)
     init_sha = _weights_sha256(model)
-    opt = torch.optim.Adam(model.parameters(), lr=_LR)
+    opt = torch.optim.Adam(model.parameters(), lr=_LR, eps=adam_eps)
 
     def _slice_x(batch_indices):
         return torch.tensor([[row[:in_width] for row in xs_all[i]] for i in batch_indices], dtype=torch.float32)
@@ -779,6 +780,7 @@ def _run_generic_train(
         'epochs': _EPOCHS,
         'batch_size': _BATCH,
         'lr': _LR,
+        'adam_eps': adam_eps,
         'optimizer': 'adam',
         'missing_key': missing_key,
     }
@@ -896,7 +898,7 @@ def _freqmoe_branches(series: list[float]) -> dict:
     }
     for s in _SEEDS:
         out[f'train_{s}'] = _run_generic_train(
-            _FREQMOE, series, cfg_c, s, seq_len=9, pred_len=3, in_width=3, c_out=3
+            _FREQMOE, series, cfg_c, s, seq_len=9, pred_len=3, in_width=3, c_out=3, adam_eps=1e-5
         )
     return out
 
@@ -992,8 +994,10 @@ def _waveform_branches(series: list[float]) -> tuple[dict, dict]:
     xz = torch.tensor(xz_l, dtype=torch.float32, requires_grad=True)
     ez = torch.empty(2, 18, 0, dtype=torch.float32)
     dz = torch.empty(2, 2, 0, dtype=torch.float32)
+    grad_weights = [1.0, -1.0]
+    tw = torch.tensor(grad_weights, dtype=torch.float32).view(1, 2, 1)
     yz = mz(xz, ez, dz, dz)
-    yz.sum().backward()
+    (yz * tw).sum().backward()
     igz = xz.grad.detach()
     with torch.no_grad():
         yzs = mzs(xz.detach(), ez, dz, dz)
@@ -1027,7 +1031,13 @@ def _waveform_branches(series: list[float]) -> tuple[dict, dict]:
             },
         },
         'zero_growth': {
-            'inputs': {'config': cfg_z, 'init_spec': INIT_SPEC, 'init_seed': _SEED + 23, 'x_enc': xz_l},
+            'inputs': {
+                'config': cfg_z,
+                'init_spec': INIT_SPEC,
+                'init_seed': _SEED + 23,
+                'x_enc': xz_l,
+                'grad_weights': grad_weights,
+            },
             'outputs': {
                 'initial_weights_sha256': _weights_sha256(mz),
                 'out_dims': [n._out_dim for n in mz.nets],
@@ -1070,7 +1080,12 @@ def _waveform_branches(series: list[float]) -> tuple[dict, dict]:
             },
         },
         'zero_growth': {
-            'inputs': {'config': cfg_z, 'init_spec': INIT_SPEC, 'init_seed': _SEED + 23, 'x_enc': xz_l},
+            'inputs': {
+                'config': cfg_z,
+                'init_spec': INIT_SPEC,
+                'init_seed': _SEED + 23,
+                'x_enc': xz_l,
+            },
             'outputs': {
                 'initial_weights_sha256': _weights_sha256(mzs),
                 'out_dims': [n._out_dim for n in mzs.nets],

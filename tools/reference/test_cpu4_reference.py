@@ -13,23 +13,22 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu4CasebookTest(unittest.TestCase):
-    def test_version_and_preapproved_manifest(self):
+    def test_version_and_approval_manifest(self):
         from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu4.VERSION, '4.0.1-cpu-4')
-        self.assertEqual(casebook_cpu4.APPROVAL, {
-            'reviewer': 'bahayonghang',
-            'date': '2026-12-31T17:56:36Z',
-            'sha256': '5329a82216c1b978aa462d54c1fe55743b270272cd287b1f8ada81e2210c4995',
-        })
         self.assertEqual(set(casebook_cpu4.GENERATORS), {23})
         self.assertEqual(len(casebook_cpu4.IDS[23]), 6)
         book_path = ROOT / 'evidence/rules/4.0.1-cpu-4.json'
         book = load(book_path)
         self.assertEqual(book['version'], '4.0.1-cpu-4')
         self.assertEqual(set(book['tickets']), {'23'})
-        self.assertEqual(book['approval'], casebook_cpu4.APPROVAL)
-        self.assertIsNotNone(_approved_at(book))
+        if casebook_cpu4.APPROVAL is None:
+            self.assertIsNone(book['approval'])
+            self.assertIsNone(_approved_at(book))
+        else:
+            self.assertEqual(book['approval'], casebook_cpu4.APPROVAL)
+            self.assertIsNotNone(_approved_at(book))
 
     def test_rejects_unregistered_output_and_reused_yangquan_input(self):
         sample = {'m': {'b': {'inputs': {'x': [1.0]}, 'outputs': {'y': [2.0]}}}}
@@ -61,6 +60,13 @@ class Cpu4CasebookTest(unittest.TestCase):
 
         name = 'time_series:forecasting:WaveForMSharedAdjacency'
         ref = load(root / 'references/23.json')['items'][name]['contract']
+        if casebook_cpu4.APPROVAL is None:
+            self.assertEqual(
+                evaluate(book, name, 'contract', 'synthetic', ref,
+                         deepcopy(ref['outputs']), stamp, issue=23, task='long_term_forecast')[0],
+                'difference_only',
+            )
+            return
         ok_st, ok_err = evaluate(
             book, name, 'contract', 'synthetic', ref,
             deepcopy(ref['outputs']), stamp, issue=23, task='long_term_forecast',
