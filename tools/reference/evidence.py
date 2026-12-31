@@ -242,7 +242,7 @@ def _case(link, record, public, controlled, packs, *, branches=None):
             if (not isinstance(items, dict) or pack.keys() != {'items'} or items.keys() != branches.keys()
                     or any(not isinstance(group, dict) or group.keys() != branches[name]
                            for name, group in items.items())):
-                raise ValueError(f'结果包与索引分支不符：{link}')
+                raise ValueError(f'项目结果包与索引分支不符：{link}')
         if link == 'controlled:yangquan.json':
             from samples import CHANNEL, SOURCES
             expected = {'files': SOURCES, 'first_line': 2, 'length': 64, 'channel': CHANNEL,
