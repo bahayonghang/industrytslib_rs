@@ -8,8 +8,8 @@ use its_models::conv::classification::{
     validate_regression_target_shape,
 };
 use its_models::conv::{
-    Cnn1dConfig, CnnConfig, ConvModel, ConvModelKind, ForecastingTcnConfig, SoftSensorTcnConfig,
-    resolve_conv_model_for_category,
+    Cnn1dConfig, CnnConfig, ConvErrorKind, ConvModel, ConvModelKind, ForecastingTcnConfig,
+    SoftSensorTcnConfig, resolve_conv_model_for_category,
 };
 
 #[test]
@@ -96,4 +96,17 @@ fn cnn_and_stcn_and_ftcn_and_cnn1d_reject_bad_configs_and_missing_keys() {
         importance: false,
     };
     assert!(ConvModel::from_soft_sensor_tcn(stcn_cfg, BTreeMap::new()).is_err());
+
+    let stcn_imp_cfg = SoftSensorTcnConfig {
+        in_channels: 3,
+        num_channels: vec![4, 3],
+        out_size: 2,
+        dropout_rate: 0.0,
+        importance: true,
+    };
+    let err = ConvModel::from_soft_sensor_tcn(stcn_imp_cfg, BTreeMap::new())
+        .err()
+        .expect("importance=true 必须被拒绝");
+    assert_eq!(err.kind, ConvErrorKind::InvalidConfig);
+    assert_eq!(err.field, "importance");
 }

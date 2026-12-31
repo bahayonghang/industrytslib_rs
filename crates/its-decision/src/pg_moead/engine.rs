@@ -874,6 +874,24 @@ impl PGMOEADIEpsilonSearchEngine {
             .cloned()
             .collect();
         if acceptable.is_empty() && self.config.enable_rescue_search {
+            if let Some(status) = Self::check_status(ctx)? {
+                return Ok(self.interrupted_result(
+                    status,
+                    archive,
+                    ref_dirs,
+                    ref_sources,
+                    neighbor_index,
+                    replay.bootstrap_template_types.clone(),
+                    0,
+                    ideal_point,
+                    epsilon_trace,
+                    generation_entries,
+                    evaluation_entries,
+                    tiebreak_count,
+                    nb_mating,
+                    gl_mating,
+                ));
+            }
             let mut rescue_entries = Vec::with_capacity(replay.rescue_trial_thetas.len());
             for theta in &replay.rescue_trial_thetas {
                 let e = self.eval_entry(

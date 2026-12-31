@@ -10,7 +10,7 @@ use its_models::future_cv::package::{load_inference, save_inference};
 use its_models::future_cv::{
     Buffers, FUTURE_CV_ADAPTER_ITRANSFORMER_ID, FUTURE_CV_ADAPTER_PATCHTST_ID,
     FUTURE_CV_GRU_CONCAT_ID, FUTURE_CV_GRU_ENC_DEC_ID, FutureCvConfig, FutureCvErrorKind,
-    FutureCvInputs, FutureCvModel, FutureCvOutput, Named, PositionSpec,
+    FutureCvInputs, FutureCvModel, FutureCvOutput, Named, PositionSpec, Respond,
 };
 
 fn base_config(seq_len: usize, stage: &str) -> FutureCvConfig {
@@ -527,6 +527,11 @@ fn adapters_padding_defaults_and_safetensors_package_roundtrip() {
         &BTreeMap::new(),
     )
     .unwrap();
+    assert!(!bad_it.can_respond());
+    assert_eq!(
+        bad_it.require_respond().err().unwrap().kind,
+        FutureCvErrorKind::UnsupportedCapability
+    );
     assert_eq!(
         bad_it
             .forward_eval(&FutureCvInputs::new(
@@ -657,6 +662,20 @@ fn strict_config_residual_respond_dropout_and_legacy_hidden_weights() {
         res_zero.require_respond().err().unwrap().kind,
         FutureCvErrorKind::UnsupportedCapability
     );
+    match &res_zero {
+        FutureCvModel::GruConcat(m) => {
+            assert_eq!(
+                Respond::respond_forward(
+                    m,
+                    &FutureCvInputs::new(&x_hist, &q_ctx, &fcv, Some(&y_base), None),
+                )
+                .unwrap_err()
+                .kind,
+                FutureCvErrorKind::UnsupportedCapability
+            );
+        }
+        _ => panic!("expected GruConcat"),
+    }
 
     // 训练态非零 dropout 必须在全部 4 类模型上显式拒绝。
     let mut drop_cfg = base_config(6, "joint");
@@ -716,6 +735,23 @@ fn strict_config_residual_respond_dropout_and_legacy_hidden_weights() {
     // 非法 world_model_stage 与未知 JSON 字段必须拒绝。
     let mut bad_stage = base_config(6, "joint");
     bad_stage.world_model_stage = "unknown_stage".to_owned();
+    assert_eq!(
+        bad_stage.stage().unwrap_err().kind,
+        FutureCvErrorKind::InvalidConfig
+    );
+    assert_eq!(
+        FutureCvModel::from_legacy_compat(
+            FUTURE_CV_GRU_CONCAT_ID,
+            bad_stage.clone(),
+            concat_params(false, true),
+            &Buffers::default(),
+            &BTreeMap::new(),
+        )
+        .err()
+        .unwrap()
+        .kind,
+        FutureCvErrorKind::InvalidConfig
+    );
     assert_eq!(
         FutureCvModel::from_named(
             FUTURE_CV_GRU_CONCAT_ID,

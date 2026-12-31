@@ -216,8 +216,8 @@ pub struct FutureCvConfig {
 }
 
 impl FutureCvConfig {
-    pub fn stage(&self) -> WorldModelStage {
-        WorldModelStage::parse(&self.world_model_stage).expect("validated stage")
+    pub fn stage(&self) -> std::result::Result<WorldModelStage, FutureCvError> {
+        WorldModelStage::parse(&self.world_model_stage)
     }
 
     pub fn quality_dim(&self, origin: &str) -> std::result::Result<usize, FutureCvError> {
@@ -706,7 +706,7 @@ impl FutureCvGruEncDec {
     ) -> std::result::Result<Self, FutureCvError> {
         let origin = FUTURE_CV_GRU_ENC_DEC_ID;
         config.validate(origin)?;
-        let stage = config.stage();
+        let stage = config.stage()?;
         let mut order = Vec::new();
         let (encoder, mut parameters) =
             build_gru_encoder(&raw_params, &config, &mut order, origin)?;
@@ -876,7 +876,7 @@ impl FutureCvGruConcat {
     ) -> std::result::Result<Self, FutureCvError> {
         let origin = FUTURE_CV_GRU_CONCAT_ID;
         config.validate(origin)?;
-        let stage = config.stage();
+        let stage = config.stage()?;
         let qd = config.quality_dim(origin)?;
         let mut order = Vec::new();
         let (encoder, mut parameters) =
@@ -1094,6 +1094,14 @@ impl Respond for FutureCvGruConcat {
         &self,
         inputs: &FutureCvInputs<'_>,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
+        if !self.is_responsive_config() {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::UnsupportedCapability,
+                "Respond",
+                FUTURE_CV_GRU_CONCAT_ID,
+                "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
+            ));
+        }
         self.forward(inputs, false)
     }
 }
@@ -1175,7 +1183,7 @@ impl FutureCvAdapterITransformer {
         config.validate(origin)?;
         check_no_extra_buffers(buffers, origin)?;
         check_no_positions(positions, origin)?;
-        let stage = config.stage();
+        let stage = config.stage()?;
         let qd = config.quality_dim(origin)?;
         let combined = config.combined_in_dim();
 
@@ -1327,6 +1335,14 @@ impl Respond for FutureCvAdapterITransformer {
         &self,
         inputs: &FutureCvInputs<'_>,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
+        if !self.is_responsive_config() {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::UnsupportedCapability,
+                "Respond",
+                FUTURE_CV_ADAPTER_ITRANSFORMER_ID,
+                "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
+            ));
+        }
         self.forward_eval(inputs)
     }
 }
@@ -1351,7 +1367,7 @@ impl FutureCvAdapterPatchTst {
     ) -> std::result::Result<Self, FutureCvError> {
         let origin = FUTURE_CV_ADAPTER_PATCHTST_ID;
         config.validate(origin)?;
-        let stage = config.stage();
+        let stage = config.stage()?;
         let qd = config.quality_dim(origin)?;
         let combined = config.combined_in_dim();
 
@@ -1540,6 +1556,14 @@ impl Respond for FutureCvAdapterPatchTst {
         &self,
         inputs: &FutureCvInputs<'_>,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
+        if !self.is_responsive_config() {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::UnsupportedCapability,
+                "Respond",
+                FUTURE_CV_ADAPTER_PATCHTST_ID,
+                "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
+            ));
+        }
         self.forward_eval(inputs)
     }
 }
@@ -1640,7 +1664,8 @@ impl FutureCvModel {
         positions: &BTreeMap<String, PositionSpec>,
     ) -> std::result::Result<Self, FutureCvError> {
         let origin = Self::canonical_id_for(id)?;
-        if !config.stage().is_process_pretrain() {
+        config.validate(origin)?;
+        if !config.stage()?.is_process_pretrain() {
             let qd = config.quality_dim(origin)?;
             inject_legacy_quality_head(&mut raw_params, config.c_out, qd, config.d_model, origin)?;
         }
