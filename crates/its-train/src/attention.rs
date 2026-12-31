@@ -28,7 +28,7 @@ pub struct Inputs {
     pub dtype: String,
     pub device: String,
     pub loss: String,
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub fit_range: [usize; 2],
     pub scale_epsilon: f32,
     pub lags: Vec<usize>,
@@ -302,8 +302,13 @@ fn standardize(values: &[f32], fit_range: [usize; 2], eps: f32) -> Result<(f32, 
 }
 
 fn build_folds(inputs: &Inputs, task: Task) -> Result<(f32, f32, [FoldData; 3]), Error> {
-    let (mean, scale) = standardize(&inputs.values, inputs.fit_range, inputs.scale_epsilon)?;
-    let n_time = inputs.values.len();
+    if inputs.values.iter().any(|v| !v.is_finite()) {
+        return Err(err("输入序列或拟合区间无效"));
+    }
+    // 与 Python json.loads(f64) -> torch.tensor(..., dtype=torch.float32) 一致，先按 f64 解码再转 f32。
+    let values_f32: Vec<f32> = inputs.values.iter().map(|&v| v as f32).collect();
+    let (mean, scale) = standardize(&values_f32, inputs.fit_range, inputs.scale_epsilon)?;
+    let n_time = values_f32.len();
     let n_ch = inputs.lags.len();
     if inputs.time_marks.len() != n_time || inputs.time_marks.iter().any(|r| r.len() != 5) {
         return Err(err("time_marks 形状不符"));
@@ -312,7 +317,7 @@ fn build_folds(inputs: &Inputs, task: Task) -> Result<(f32, f32, [FoldData; 3]),
     for (t, row) in z.iter_mut().enumerate() {
         for (c, &lag) in inputs.lags.iter().enumerate() {
             let src = t.saturating_sub(lag);
-            row[c] = (inputs.values[src] - mean) / scale;
+            row[c] = (values_f32[src] - mean) / scale;
         }
     }
     let seq_len = inputs.config.seq_len;
@@ -720,7 +725,7 @@ fn evaluate_predictions(
         (Task::LongTermForecast | Task::ShortTermForecast, FoldData::Forecast(_)) => {
             let raw_t = test_pred.affine(scale as f64, mean as f64)?;
             let raw = raw_t.to_vec3::<f32>()?;
-            let target = &inputs.values[56..];
+            let target: Vec<f32> = inputs.values[56..].iter().map(|&v| v as f32).collect();
             let mut preds = Vec::new();
             for seq in &raw {
                 for row in seq {
@@ -731,10 +736,10 @@ fn evaluate_predictions(
                 candle_core::bail!("测试预测长度 {} 与目标 {} 不符", preds.len(), target.len())
             }
             let n = preds.len() as f32;
-            let abs_sum: f32 = preds.iter().zip(target).map(|(p, t)| (p - t).abs()).sum();
+            let abs_sum: f32 = preds.iter().zip(&target).map(|(p, t)| (p - t).abs()).sum();
             let sq_sum: f32 = preds
                 .iter()
-                .zip(target)
+                .zip(&target)
                 .map(|(p, t)| (p - t) * (p - t))
                 .sum();
             out.insert("test_raw".into(), json!(raw));
@@ -1497,5 +1502,14 @@ mod tests {
             / 48.0;
         assert_eq!(mean.to_bits(), (mean_f64 as f32).to_bits());
         assert_eq!(scale.to_bits(), ((var_f64 as f32) + 1e-5).sqrt().to_bits());
+    }
+
+    #[test]
+    fn json_values_use_f64_then_f32_double_rounding() {
+        let raw = "1.0000000596046447753906251";
+        let via_f64: f32 = serde_json::from_str::<f64>(raw).unwrap() as f32;
+        let direct_f32: f32 = serde_json::from_str::<f32>(raw).unwrap();
+        assert_eq!(via_f64, 1.0_f32);
+        assert_ne!(via_f64.to_bits(), direct_f32.to_bits());
     }
 }
