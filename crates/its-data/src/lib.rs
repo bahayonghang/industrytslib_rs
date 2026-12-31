@@ -17,6 +17,9 @@ pub mod influx;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub mod sql;
 
+#[cfg(feature = "mssql")]
+pub mod mssql;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     Read,

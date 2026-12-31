@@ -11,6 +11,7 @@ files = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-csv", "dep:parquet", 
 sqlite = ["dep:sqlx", "sqlx/sqlite-bundled", "dep:tokio", "tokio/macros", "dep:serde"]
 postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs-native-roots", "dep:tokio", "tokio/macros", "dep:serde"]
 influx = ["dep:chrono", "dep:csv", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/net"]
+mssql = ["dep:mssql-rs", "dep:mssql-tds", "dep:uuid", "dep:chrono", "dep:serde", "dep:tokio", "tokio/macros"]
 
 [dependencies]
 its-core.workspace = true
@@ -27,6 +28,14 @@ sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 csv = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+mssql-rs = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+mssql-tds = { workspace = true, optional = true, features = ["tls-schannel-direct-on-windows"] }
+
+[target.'cfg(not(windows))'.dependencies]
+mssql-tds = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
