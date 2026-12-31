@@ -20,6 +20,9 @@ attention = [
     "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/attention",
     "dep:tempfile",
 ]
+conv = [
+    "recurrent", "its-nn/conv",
+]
 regression = [
     "dep:its-ml", "its-ml/regression", "serde_json/float_roundtrip", "dep:tempfile",
 ]

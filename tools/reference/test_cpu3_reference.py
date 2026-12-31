@@ -45,6 +45,93 @@ class Cpu3CasebookTest(unittest.TestCase):
         finally:
             casebook_cpu3.IDS = old_ids
 
+    def test_cpu3_expected_records_and_deterministic_and_stochastic_evaluators(self):
+        from evidence import ROOT, load
+        from native import CPU3_TICKETS, evaluate, expected_records
+
+        root = ROOT / 'evidence'
+        book = load(root / 'rules/4.0.1-cpu-3.json')
+        self.assertEqual(set(CPU3_TICKETS), {17, 20, 30})
+        self.assertEqual(len(expected_records(root, 17)), 52)
+        self.assertEqual(len(expected_records(root, 20)), 42)
+        self.assertEqual(len(expected_records(root, 30)), 10)
+        stamp = '2026-12-31T13:40:00Z'
+
+        # 确定性分支：精确一致通过、离散篡改失败、浮点超差失败、预批前只报 difference_only。
+        ref17 = load(root / 'references/17.json')['items']['time_series:classification:CNN1D']['contract']
+        ok_st, ok_err = evaluate(
+            book, 'time_series:classification:CNN1D', 'contract', 'synthetic', ref17,
+            deepcopy(ref17['outputs']), stamp, issue=17, task='classification',
+        )
+        self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
+        bad_exact = deepcopy(ref17['outputs'])
+        bad_exact['unknown_label_rejected'] = False
+        self.assertEqual(
+            evaluate(book, 'time_series:classification:CNN1D', 'contract', 'synthetic', ref17,
+                     bad_exact, stamp, issue=17, task='classification')[0],
+            'failed',
+        )
+        bad_num = deepcopy(ref17['outputs'])
+        bad_num['logits'][0][0] += 1e-2
+        self.assertEqual(
+            evaluate(book, 'time_series:classification:CNN1D', 'contract', 'synthetic', ref17,
+                     bad_num, stamp, issue=17, task='classification')[0],
+            'failed',
+        )
+        self.assertEqual(
+            evaluate(book, 'time_series:classification:CNN1D', 'contract', 'synthetic', ref17,
+                     deepcopy(ref17['outputs']), book['approval']['date'], issue=17, task='classification')[0],
+            'difference_only',
+        )
+
+        # 随机协议分支：通过、缺种子、预算错、NaN、HV 退化 > 0.01、可行率退化 > 0.05。
+        name30 = 'direct:search:pg_moead_iepsilon'
+        ref30 = load(root / 'references/30.json')['items'][name30]['free_search_multiseed']
+        ok_st, ok_err = evaluate(
+            book, name30, 'free_search_multiseed', 'synthetic', ref30,
+            deepcopy(ref30['outputs']), stamp, issue=30, task='search',
+        )
+        self.assertEqual((ok_st, ok_err['median_hv_delta'], ok_err['median_feasible_rate_delta']), ('passed', 0.0, 0.0))
+
+        miss = deepcopy(ref30['outputs'])
+        miss['free_runs'].pop()
+        self.assertEqual(
+            evaluate(book, name30, 'free_search_multiseed', 'synthetic', ref30, miss, stamp, issue=30, task='search')[0],
+            'failed',
+        )
+        bad_budget = deepcopy(ref30['outputs'])
+        bad_budget['free_runs'][0]['evaluations'] = 16
+        self.assertEqual(
+            evaluate(book, name30, 'free_search_multiseed', 'synthetic', ref30,
+                     bad_budget, stamp, issue=30, task='search')[0],
+            'failed',
+        )
+        bad_nan = deepcopy(ref30['outputs'])
+        bad_nan['free_runs'][0]['hv'] = float('nan')
+        self.assertEqual(
+            evaluate(book, name30, 'free_search_multiseed', 'synthetic', ref30,
+                     bad_nan, stamp, issue=30, task='search')[0],
+            'failed',
+        )
+        hv_drop = deepcopy(ref30['outputs'])
+        for r in hv_drop['free_runs']:
+            r['hv'] -= 0.02
+        hv_drop['free_median_hv'] -= 0.02
+        self.assertEqual(
+            evaluate(book, name30, 'free_search_multiseed', 'synthetic', ref30,
+                     hv_drop, stamp, issue=30, task='search')[0],
+            'failed',
+        )
+        feas_drop = deepcopy(ref30['outputs'])
+        for r in feas_drop['free_runs']:
+            r['feasible_rate'] = max(0.0, r['feasible_rate'] - 0.08)
+        feas_drop['free_median_feasible_rate'] = sorted(r['feasible_rate'] for r in feas_drop['free_runs'])[2]
+        self.assertEqual(
+            evaluate(book, name30, 'free_search_multiseed', 'synthetic', ref30,
+                     feas_drop, stamp, issue=30, task='search')[0],
+            'failed',
+        )
+
 
 @unittest.skipUnless(HAS_TORCH, '需要固定 Python 参考环境中的 PyTorch')
 class Cpu3GeneratorsTest(unittest.TestCase):

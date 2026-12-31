@@ -19,6 +19,10 @@ attention = [
     "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/attention",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
 ]
+conv = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/conv",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
 
 [dependencies]
 its-core.workspace = true

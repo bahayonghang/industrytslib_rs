@@ -3,9 +3,11 @@
 import math
 import re
 from collections import Counter, defaultdict
+from statistics import median
 from typing import NamedTuple
 
 from casebook import VERSION as CPU2_VERSION, scope as cpu2_scope
+from casebook_cpu3 import STOCHASTIC as CPU3_STOCHASTIC, VERSION as CPU3_VERSION, scope as cpu3_scope
 from evidence import difference, digest, load, missing_field, numerical_rule, preapproved
 from freeze import DL, NSGA, RIDGE, SCAN
 from measure import PLATFORMS, statistics
@@ -59,7 +61,23 @@ CPU2_TICKETS = {
     ), 'its-models', 'ensemble_reference', 'train_predict', ('ensemble',)),
     72: Ticket((), 'its-runtime', 'monitoring_reference', 'monitoring', ('monitoring',)),
 }
-TICKETS = {**P1_TICKETS, **CPU2_TICKETS}
+CPU3_TICKETS = {
+    17: Ticket((
+        'time_series:soft_sensor:CNN', 'time_series:classification:CNN1D',
+        'time_series:forecasting:Forecasting_TCN', 'time_series:soft_sensor:TCN',
+    ), 'its-train', 'conv_reference', 'train_predict', ('conv',)),
+    20: Ticket((
+        'time_series:forecasting:FutureCVGRUEncDec',
+        'time_series:forecasting:FutureCVGRUFutureCVConcat',
+        'time_series:forecasting:FutureCVAdapterIRTransformer',
+        'time_series:forecasting:FutureCVAdapterPatchTST',
+        'direct:training:dual_input',
+    ), 'its-train', 'future_cv_reference', 'train_predict', ('future-cv',)),
+    30: Ticket((
+        'direct:search:pg_moead_iepsilon',
+    ), 'its-decision', 'pg_moead_reference', 'search', ('pg-moead',)),
+}
+TICKETS = {**P1_TICKETS, **CPU2_TICKETS, **CPU3_TICKETS}
 SDK_VERSION = '0.1.0'
 ZDT1 = 'synthetic_zdt1_2d'
 ZDT1_SHA = '753d0957632f865ec1b0dd47dc9996f495db79fb8e4874cb2c6c528a096cebb5'
@@ -78,6 +96,19 @@ def allowed_tasks(book, number):
 
 
 def workload(branch, inputs, *, issue=None):
+    if issue in CPU3_TICKETS:
+        if issue == 30:
+            if branch == 'free_search_multiseed':
+                return len(inputs['seeds']) * inputs['budget_per_seed'], 'evaluations'
+            if 'bootstrap_thetas' in inputs and 'children_thetas' in inputs:
+                return len(inputs['bootstrap_thetas']) + sum(len(g) for g in inputs['children_thetas']), 'evaluations'
+            if isinstance(inputs.get('current_point'), list) and inputs['current_point']:
+                return len(inputs['current_point']), 'rows'
+            return 1, 'rows'
+        for key, unit in (('values', 'rows'), ('x', 'windows'), ('x_hist', 'windows'), ('preds', 'rows')):
+            if isinstance(inputs.get(key), list) and inputs[key]:
+                return len(inputs[key]), unit
+        return 1, 'rows'
     if issue in CPU2_TICKETS:
         if isinstance(inputs.get('values'), list) and inputs['values']:
             return len(inputs['values']), 'rows'
@@ -162,7 +193,126 @@ def _evaluate_cpu2(book, issue, name, scenario, case, outputs, task, stamp):
     return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
 
 
+def _evaluate_cpu3_stochastic(book, case, outputs):
+    try:
+        proto = book['statistics']['free_search_protocol']
+        expected_keys = {'free_runs', 'free_median_hv', 'free_median_feasible_rate', 'hv_reference_point'}
+        if not isinstance(outputs, dict) or set(outputs) != expected_keys:
+            raise ValueError('自由搜索输出键不符')
+        if outputs['hv_reference_point'] != proto['hv_reference_point']:
+            raise ValueError('超体积参考点不符')
+        runs = outputs['free_runs']
+        seeds = proto['seeds']
+        if not isinstance(runs, list) or len(runs) != len(seeds):
+            raise ValueError('自由搜索种子数不符')
+        actual_by_seed = {}
+        for run in runs:
+            if not isinstance(run, dict):
+                raise ValueError('单次运行记录须为对象')
+            seed = run['seed']
+            if type(seed) is not int or seed not in seeds or seed in actual_by_seed:
+                raise ValueError('种子不符或重复')
+            evals = run['evaluations']
+            unique = run['unique']
+            duplicates = run['duplicates']
+            cache_hits = run['cache_hits']
+            model_rows = run['model_rows']
+            feas = run['feasible_rate']
+            best_score = run['best_score']
+            hv = run['hv']
+            if type(evals) is not int or evals != proto['budget_per_seed']:
+                raise ValueError('评价预算不符')
+            if type(unique) is not int or not (1 <= unique <= evals):
+                raise ValueError('唯一解计数非法')
+            if type(duplicates) is not int or duplicates != evals - unique:
+                raise ValueError('重复解计数不符')
+            if type(cache_hits) is not int or cache_hits != 0:
+                raise ValueError('缓存命中计数须为 0')
+            if type(model_rows) is not int or model_rows != evals:
+                raise ValueError('模型行数与评价数不符')
+            if type(feas) not in (int, float) or not math.isfinite(feas) or not (0.0 <= feas <= 1.0):
+                raise ValueError('可行率非法')
+            if type(best_score) not in (int, float) or not math.isfinite(best_score):
+                raise ValueError('最优评分非有限')
+            if type(hv) not in (int, float) or not math.isfinite(hv) or hv < 0.0:
+                raise ValueError('超体积非法')
+            actual_by_seed[seed] = run
+        if actual_by_seed.keys() != set(seeds):
+            raise ValueError('未返回所有预登记种子')
+        med_hv = float(median(r['hv'] for r in runs))
+        med_feas = float(median(r['feasible_rate'] for r in runs))
+        if (type(outputs['free_median_hv']) not in (int, float)
+                or not math.isfinite(outputs['free_median_hv'])
+                or abs(float(outputs['free_median_hv']) - med_hv) > 1e-12):
+            raise ValueError('free_median_hv 与逐种子结果中位数不符')
+        if (type(outputs['free_median_feasible_rate']) not in (int, float)
+                or not math.isfinite(outputs['free_median_feasible_rate'])
+                or abs(float(outputs['free_median_feasible_rate']) - med_feas) > 1e-12):
+            raise ValueError('free_median_feasible_rate 与逐种子结果中位数不符')
+        ref_by_seed = {r['seed']: r for r in case['outputs']['free_runs']}
+        by_seed = []
+        for seed in seeds:
+            ref_r = ref_by_seed[seed]
+            act_r = actual_by_seed[seed]
+            by_seed.append({
+                'seed': seed,
+                'reference_hv': ref_r['hv'],
+                'actual_hv': act_r['hv'],
+                'hv_delta': act_r['hv'] - ref_r['hv'],
+                'reference_feasible_rate': ref_r['feasible_rate'],
+                'actual_feasible_rate': act_r['feasible_rate'],
+                'feasible_rate_delta': act_r['feasible_rate'] - ref_r['feasible_rate'],
+            })
+        median_hv_delta = float(median(r['hv_delta'] for r in by_seed))
+        median_feas_delta = float(median(r['feasible_rate_delta'] for r in by_seed))
+        ok = (median_hv_delta >= -proto['max_hv_degradation']
+              and median_feas_delta >= -proto['max_feasible_rate_degradation'])
+        return ('passed' if ok else 'failed'), {
+            'median_hv_delta': median_hv_delta,
+            'median_feasible_rate_delta': median_feas_delta,
+            'by_seed': by_seed,
+        }
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return 'failed', {'first_difference': 'free_runs', 'rejection': str(exc)}
+
+
+def _evaluate_cpu3(book, issue, name, branch, scenario, case, outputs, task, stamp):
+    if not preapproved(book, stamp):
+        return 'difference_only', None
+    if branch in CPU3_STOCHASTIC.get(name, set()):
+        return _evaluate_cpu3_stochastic(book, case, outputs)
+    ticket = book['tickets'][str(issue)]
+    bindings = ticket['bindings'][name]
+    precision = ticket['precision']
+    ref = case['outputs']
+    if not isinstance(outputs, dict):
+        return 'failed', {'max_abs': {}, 'first_difference': 'outputs'}
+    maximum = {}
+    first = missing_field(ref, outputs, '', None)
+    for field, expected in ref.items():
+        if field not in outputs:
+            continue
+        unit = bindings.get(field)
+        if not isinstance(unit, str) or not unit:
+            raise ValueError(f'输出未绑定：{name}/{field}')
+        target = cpu3_scope(name, task, field, unit, scenario, precision)
+        if target is None:
+            issue_path = difference(expected, outputs[field], field, None, maximum, None)
+        else:
+            rule = numerical_rule(book, target)
+            if rule is None:
+                raise ValueError(f'没有唯一的预批档位：{target}')
+            issue_path = difference(expected, outputs[field], field, rule, maximum, None)
+        if issue_path and not first:
+            first = issue_path
+    return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
+
+
 def evaluate(book, name, branch, scenario, case, outputs, stamp, *, issue=None, task=None):
+    if issue in CPU3_TICKETS:
+        if task is None:
+            task = book['tickets'][str(issue)]['references'][scenario]['cases'][name][branch]['task']
+        return _evaluate_cpu3(book, issue, name, branch, scenario, case, outputs, task, stamp)
     if issue in CPU2_TICKETS:
         if task is None:
             lookup = scenario if issue == 72 else name
@@ -219,8 +369,9 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp, *, issue=None, 
 
 
 def expected_records(root, number):
-    if number in CPU2_TICKETS:
-        book = load(root / f'rules/{CPU2_VERSION}.json')
+    if number in CPU2_TICKETS or number in CPU3_TICKETS:
+        version = CPU3_VERSION if number in CPU3_TICKETS else CPU2_VERSION
+        book = load(root / f'rules/{version}.json')
         ticket = book['tickets'][str(number)]
         precision = ticket['precision']
         related = list(ticket.get('related_ids', ()))
@@ -231,7 +382,7 @@ def expected_records(root, number):
                 for branch, meta in branches.items():
                     rows[name, branch, scenario] = dict(
                         id=name, task=meta['task'], capability=TICKETS[number].capability,
-                        device='cpu', precision=precision, rule_version=CPU2_VERSION,
+                        device='cpu', precision=precision, rule_version=version,
                         scenario=scenario, branch=branch, related_ids=related,
                         applicability=f'{scenario}/{branch}',
                         reference=info['reference'], reference_sha256=info['reference_sha256'],
@@ -272,7 +423,7 @@ def validate_index(root, number, records, book, *, partial=False):
     if not batches or any(group != required for group in batches.values()):
         raise ValueError(f'#{number} 分支或场景不完整')
     builds = {}
-    expected_version = CPU2_VERSION if number in CPU2_TICKETS else VERSION
+    expected_version = CPU3_VERSION if number in CPU3_TICKETS else (CPU2_VERSION if number in CPU2_TICKETS else VERSION)
     for row in records:
         source = expected[row['id'], row['branch'], row['scenario']]
         if (any(row[k] != source[k] for k in ('reference', 'reference_sha256', 'input_sha256',

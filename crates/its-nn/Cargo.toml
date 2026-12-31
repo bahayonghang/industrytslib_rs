@@ -10,6 +10,7 @@ default = []
 dlinear = ["dep:candle-core"]
 recurrent = ["dep:candle-core"]
 attention = ["dep:candle-core"]
+conv = ["recurrent"]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }

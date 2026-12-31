@@ -2050,6 +2050,8 @@ version = "0.1.0"
 dependencies = [
  "its-core",
  "its-models",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
  "serde_json",
 ]
 
