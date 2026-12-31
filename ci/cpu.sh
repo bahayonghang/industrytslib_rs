@@ -217,6 +217,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
         'monitoring:its-runtime:monitoring:its-nn|candle-core|its-data' \
         'conv:its-train:conv:its-ml|faer' \
         'future-cv:its-train:future-cv:its-ml|faer' \
+        'frequency:its-train:frequency:its-ml|faer' \
         'pg-moead:its-decision:pg-moead:its-nn|candle-core|its-data|its-ml|faer'; do
         IFS=: read -r label pkg feat forbidden <<< "$spec"
         "${cargo[@]}" tree --locked --no-default-features --target "$target" -p "$pkg" --features "$feat" \
@@ -240,6 +241,10 @@ with open(sys.argv[1], encoding="utf-8") as stream:
             export ITS_REGRESSION_EXAMPLE
         fi
         "${cargo[@]}" test "${args[@]}" -p "$pkg" --features "$feat" --tests --examples
+        if [[ "$label" == frequency ]]; then
+            "${cargo[@]}" test "${args[@]}" -p its-nn -p its-models \
+                --features its-nn/frequency,its-models/frequency --tests
+        fi
     done
     local consumer_mon=(--locked --no-default-features --target "$target"
         --manifest-path tests/consumer/Cargo.toml --features monitoring)
@@ -255,18 +260,20 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     local bin="$PWD/$artifacts/$target/release/examples" example
     for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference \
         recurrent_reference attention_reference trajectory_reference regression_reference ensemble_reference monitoring_reference \
-        conv_reference future_cv_reference pg_moead_reference; do
+        conv_reference future_cv_reference frequency_reference pg_moead_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
     "$python" -B -S tools/reference/evidence.py
-    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects test_cpu2_evidence test_convert_cpu3_pth)
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects test_cpu2_evidence test_convert_cpu3_pth test_cpu4_reference test_convert_cpu4_pth)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/cpu2" \
         --issue 18 --issue 19 --issue 29 --issue 34 --issue 35 --issue 72
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/cpu3" \
         --issue 17 --issue 20 --issue 30
+    "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/cpu4" \
+        --issue 23
 
     # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
     local publication=(-p its-runtime --no-default-features --features ridge,dlinear --locked --target "$target")

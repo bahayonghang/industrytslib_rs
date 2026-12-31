@@ -16,6 +16,9 @@ from .cpu3 import (
     run_future_cv as run_future_cv,
     run_pg_moead as run_pg_moead,
 )
+from .cpu4 import (
+    run_frequency as run_frequency,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess
