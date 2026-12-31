@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 #[cfg(feature = "dlinear")]
 pub mod dlinear;
+#[cfg(feature = "ensemble")]
+pub mod ensemble;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
 mod payload;
 #[cfg(feature = "ridge")]
