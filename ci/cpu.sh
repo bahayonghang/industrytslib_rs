@@ -223,10 +223,22 @@ with open(sys.argv[1], encoding="utf-8") as stream:
             echo "$label 特性越界引入禁用依赖" >&2
             return 1
         fi
+        "${cargo[@]}" test "${args[@]}" -p "$pkg" --features "$feat" --tests --examples
     done
-    "$python" -B -S tools/reference/build.py --build-path "$native_path"
+    local consumer_mon=(--locked --no-default-features --target "$target"
+        --manifest-path tests/consumer/Cargo.toml --features monitoring)
+    "${cargo[@]}" tree "${consumer_mon[@]}" -e normal,build --prefix depth --format '{p} [{f}]' \
+        > "$out/consumer-monitoring.normal-build.txt"
+    check_dependencies "$out/consumer-monitoring.normal-build.txt"
+    if grep -E '^[0-9]+(its-nn|candle-core|its-data|reqwest) ' "$out/consumer-monitoring.normal-build.txt"; then
+        echo 'consumer monitoring 特性越界引入禁用依赖' >&2
+        return 1
+    fi
+    "${cargo[@]}" test "${consumer_mon[@]}" --target-dir "$artifacts/consumer" --test monitoring_extension
+    "$python" -B -S tools/reference/build.py --group all --build-path "$native_path"
     local bin="$PWD/$artifacts/$target/release/examples" example
-    for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference; do
+    for example in preprocess_reference clean_reference ridge_reference dlinear_reference solver_reference scan_reference \
+        recurrent_reference attention_reference trajectory_reference regression_reference ensemble_reference monitoring_reference; do
         check_linkage "$bin/$example$suffix" "$example"
     done
 
@@ -234,6 +246,8 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     "$python" -B -S tools/reference/evidence.py
     (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects test_cpu2_evidence)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
+    "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/cpu2" \
+        --issue 18 --issue 19 --issue 29 --issue 34 --issue 35 --issue 72
 
     # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
     local publication=(-p its-runtime --no-default-features --features ridge,dlinear --locked --target "$target")
