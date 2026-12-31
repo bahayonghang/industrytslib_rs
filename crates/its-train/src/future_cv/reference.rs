@@ -228,13 +228,22 @@ fn input_grad_probe(
 ) -> Result<(&'static str, Tensor, Tensor, bool, f32), FutureCvError> {
     let x_var = Var::from_tensor(&x_hist.detach()).map_err(|e| req_err("x_hist", e.to_string()))?;
     let f_var = Var::from_tensor(&fcv.detach()).map_err(|e| req_err("future_cv", e.to_string()))?;
-    let out = model.forward_eval(&FutureCvInputs::new(
-        x_var.as_tensor(),
-        q_ctx,
-        f_var.as_tensor(),
-        y_base,
-        y_hist,
-    ))?;
+    let inputs = FutureCvInputs::new(x_var.as_tensor(), q_ctx, f_var.as_tensor(), y_base, y_hist);
+    let out = match model {
+        FutureCvModel::GruEncDec(_) | FutureCvModel::GruConcat(_) => {
+            // GruLayer::forward 在 train=false 时会 detach 输入；在无层间 dropout 且无缓冲状态下克隆并保留求导图。
+            let cfg = model.config();
+            if cfg.dropout > 0.0 && cfg.e_layers > 1 {
+                return Err(req_err(
+                    "input_grad_probe",
+                    "多层有 dropout 的 GRU 探测需要显式掩码",
+                ));
+            }
+            let mut probe = model.clone();
+            probe.forward(&inputs, true)?
+        }
+        _ => model.forward_eval(&inputs)?,
+    };
     let FutureCvOutput::Joint {
         y_main, y_quality, ..
     } = out

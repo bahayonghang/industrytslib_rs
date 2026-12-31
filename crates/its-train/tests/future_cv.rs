@@ -266,3 +266,29 @@ fn clip_momentum_steplr_and_strict_resume_rejections() {
     let ctx = RunContext::new(32 << 20, None);
     let _ = ctx.check();
 }
+
+#[test]
+fn gru_train_reference_emits_nonzero_input_gradient_hist() {
+    let ref_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../evidence/references/20.json");
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(ref_path).unwrap()).unwrap();
+    let ctx = RunContext::new(32 << 20, None);
+    for id in [
+        "time_series:forecasting:FutureCVGRUEncDec",
+        "time_series:forecasting:FutureCVGRUFutureCVConcat",
+    ] {
+        let inputs = &raw["items"][id]["train_401"]["inputs"];
+        let req = serde_json::json!({
+            "id": id,
+            "branch": "train_401",
+            "inputs": inputs,
+        });
+        let out =
+            its_train::future_cv::reference::run_reference_json(&req.to_string(), &ctx).unwrap();
+        let row = out["input_gradient_hist"][0][0].as_array().unwrap();
+        assert!(
+            row.iter().any(|v| v.as_f64().unwrap().abs() > 1e-6),
+            "{id} input_gradient_hist 不得全为零: {row:?}"
+        );
+    }
+}
