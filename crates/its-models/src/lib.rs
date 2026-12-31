@@ -15,6 +15,8 @@ pub mod conv;
 pub mod dlinear;
 #[cfg(feature = "ensemble")]
 pub mod ensemble;
+#[cfg(feature = "future-cv")]
+pub mod future_cv;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
 mod payload;
 #[cfg(feature = "recurrent")]

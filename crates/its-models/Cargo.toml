@@ -23,6 +23,9 @@ attention = [
 conv = [
     "recurrent", "its-nn/conv",
 ]
+future-cv = [
+    "recurrent", "attention",
+]
 regression = [
     "dep:its-ml", "its-ml/regression", "serde_json/float_roundtrip", "dep:tempfile",
 ]

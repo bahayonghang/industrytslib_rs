@@ -31,6 +31,9 @@ impl Transformer {
         positions: BTreeMap<String, Tensor>,
     ) -> Result<Self> {
         let task = config.validate_common()?;
+        if config.embed != "timeF" {
+            candle_core::bail!("当前仅实现 timeF 时间嵌入：{}", config.embed)
+        }
         let freq_dim = config.freq_dim()?;
         let dropout = config.dropout as f32;
         let parameters = wrap_vars(raw_params)?;
