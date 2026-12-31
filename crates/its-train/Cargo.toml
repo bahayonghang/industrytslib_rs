@@ -47,3 +47,7 @@ required-features = ["recurrent"]
 [[example]]
 name = "attention_reference"
 required-features = ["attention"]
+
+[[example]]
+name = "conv_reference"
+required-features = ["conv"]
