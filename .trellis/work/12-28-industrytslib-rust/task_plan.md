@@ -6,7 +6,9 @@
 
 **已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
-**当前范围：** [PR #80](https://github.com/bahayonghang/industrytslib_rs/pull/80) 合入后，#18、#19、#29、#34、#35 和 #72 的直接前置均已验收并关闭。六票分别核对 4.0.1 的实际入口、任务和测试，先在 CPU 上冻结合成与原阳泉孪生样本的对照，再请维护者核准新增判据。首批批准不适用于新增规范 ID、任务或监测事件。未取得适用预批前不生成 Rust 对照结果。样本仍用原始三表核验后的连续 64 分钟，不把化验采样时间视作可见时间。
+**当前范围：** [PR #80](https://github.com/bahayonghang/industrytslib_rs/pull/80) 合入后，#18、#19、#29、#34、#35 和 #72 的直接前置均已验收并关闭。按原始三表核验连续 64 分钟，不把化验采样时间视作可见时间。两次独立采集的 141 条合成、119 条原阳泉参考和 28 份合成旧格式对象逐文件一致。
+
+维护者 `bahayonghang` 于 2026-12-31 00:54 UTC 复核受控结果，批准[本批 CPU 表](../../../evidence/rules/4.0.1-cpu-2.json)及以下适用范围和例外。剔除 `approval` 后的 SHA-256 为 `13d437c62b438837268e46be8b01f0e4e6030ee4a64a8aa683780d3ff310c890`。929 个数值档按任务、输出、精度和单位适用，每个种子逐项复核，不抵消超差。此批准不放行 GPU、现场控制、S42 或后续 PR。
 
 | 归属 | 独立验收 |
 |---|---|
@@ -48,7 +50,7 @@ Windows x64 上，Rust 1.95.0 和 1.100.0 分别构建常规 CPython 3.12 至 3.
 
 Windows x64 上，Rust 1.95.0 和 1.100.0 的[公开契约](../../../evidence/issues/12.json)与影子回放均按三次冷启动核对。合成序列选中 Ridge `fit-40` 和 DLinear `lag`，阳泉选中 `fit-48` 和 `last`，均与独立计算一致。受控结果和临时包不进仓库。[复验命令](../../../docs/迁移验收.md#整包发布的证据)区分两类样本和两个平台的计量口径。
 
-**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者暂不接受 SQL Server 2022 Developer 容器许可，不启动本地或 CI 实例。获得许可或有授权的受控实例后，才能核对加密连接、历史续读、取消、重连和写入分权，并请维护者复核。不能用 #6 代验，不阻塞 #15。
+**待实测：[SQL Server #7](https://github.com/bahayonghang/industrytslib_rs/issues/7)。** 维护者于 2026-12-30 改为允许使用 SQL Server 容器，此前的拒绝不再有效。容器只作开发测试，用回环端口、临时证书、合成夹具和临时账户，不接生产库。据此核对加密连接、历史续读、取消、重连和写入分权，实测证据请维护者复核后才能关单。不能用 #6 代验。
 
 | 票和规范 ID | 本票的适用性与验收边界 |
 |---|---|
