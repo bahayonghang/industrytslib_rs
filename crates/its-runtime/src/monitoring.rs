@@ -49,8 +49,9 @@ pub fn run_reference_json(raw: &str, ctx: &RunContext) -> Result<serde_json::Val
         "rolling" | "perturbed" => {
             let parsed: RollingInput = serde_json::from_value(request.inputs)
                 .map_err(|_| static_err("invalid_inputs", "inputs"))?;
+            let before = ctx.used_bytes();
             let result = run_rolling(&parsed, ctx)?;
-            if ctx.used_bytes() != 0 {
+            if ctx.used_bytes() != before {
                 return Err(static_err("resource_leak", "memory"));
             }
             to_json(serde_json::to_value(&result))
