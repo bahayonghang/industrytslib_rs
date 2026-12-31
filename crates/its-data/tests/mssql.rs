@@ -639,7 +639,13 @@ async fn concurrent_insert_and_explicit_resume() {
     );
 
     admin
-        .simple_query("ALTER TABLE its_version ALTER COLUMN token VARBINARY(MAX) NOT NULL; UPDATE its_version SET token = REPLICATE(CAST(0x00 AS VARBINARY(MAX)), 64);")
+        .simple_query("ALTER TABLE its_version ALTER COLUMN token VARBINARY(MAX) NOT NULL;")
+        .await
+        .unwrap();
+    admin
+        .simple_query(
+            "UPDATE its_version SET token = CONVERT(VARBINARY(MAX), REPLICATE(CAST('A' AS VARCHAR(MAX)), 64));",
+        )
         .await
         .unwrap();
     let limited = RunContext::new(4096, None);
@@ -800,9 +806,32 @@ async fn disconnect_reconnect_and_credential_free_diagnostics() {
         .await
         .unwrap()
         .into_first_result();
-    for r in rows {
-        let spid: i32 = r.get("spid").unwrap();
-        let _ = admin.simple_query(format!("KILL {spid}")).await;
+    let spids: Vec<i32> = rows.into_iter().map(|r| r.get("spid").unwrap()).collect();
+    assert!(!spids.is_empty(), "未找到待断开的只读会话");
+    for &spid in &spids {
+        admin.simple_query(format!("KILL {spid}")).await.unwrap();
+    }
+    let spid_list = spids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = admin
+            .simple_query(format!(
+                "SELECT COUNT(*) AS n FROM sys.dm_exec_sessions WHERE session_id IN ({spid_list})"
+            ))
+            .await
+            .unwrap()
+            .into_first_result()[0]
+            .get::<i32, _>("n")
+            .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待服务端 KILL 会话超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(reading.next_page().await.is_err());
     matches_file(&src.scan_async(&req, &ctx).await.unwrap(), &file);
