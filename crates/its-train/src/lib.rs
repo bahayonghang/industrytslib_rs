@@ -2,5 +2,7 @@
 
 #[cfg(feature = "dlinear")]
 pub mod dlinear;
+#[cfg(feature = "attention")]
+pub mod attention;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
