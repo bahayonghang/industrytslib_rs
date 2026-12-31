@@ -1,12 +1,18 @@
 use crate::Error;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+#[derive(Debug)]
+enum Interruption {
+    Cancelled,
+    Timeout,
+}
 
 #[derive(Debug)]
 struct Limits {
     deadline: Option<Instant>,
-    cancelled: AtomicBool,
+    stop: OnceLock<Interruption>,
     limit: usize,
     used: AtomicUsize,
     peak: AtomicUsize,
@@ -89,7 +95,7 @@ impl RunContext {
     pub fn new(limit: usize, deadline: Option<Instant>) -> Self {
         Self(Arc::new(Limits {
             deadline,
-            cancelled: AtomicBool::new(false),
+            stop: OnceLock::new(),
             limit,
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -97,23 +103,24 @@ impl RunContext {
     }
 
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
+        let _ = self.0.stop.set(Interruption::Cancelled);
     }
 
-    /// 启动下一块及提交结果前都应检查，避免迟到结果进入已发布状态。
+    /// 所有调用端共享第一次观察到的停止原因，迟到核账不受后续取消影响。
     pub fn check(&self) -> Result<(), Error> {
-        if self.0.cancelled.load(Ordering::Acquire) {
-            return Err(Error::new("cancelled", "run", "context", "任务已取消"));
-        }
-        if self.0.deadline.is_some_and(|due| Instant::now() >= due) {
-            return Err(Error::new(
-                "deadline_exceeded",
-                "deadline",
-                "context",
-                "任务已超时",
-            ));
-        }
-        Ok(())
+        let reason = match self.0.stop.get() {
+            Some(reason) => reason,
+            None if self.0.deadline.is_some_and(|due| Instant::now() >= due) => {
+                self.0.stop.get_or_init(|| Interruption::Timeout)
+            }
+            None => return Ok(()),
+        };
+        Err(match reason {
+            Interruption::Cancelled => Error::new("cancelled", "run", "context", "任务已取消"),
+            Interruption::Timeout => {
+                Error::new("deadline_exceeded", "deadline", "context", "任务已超时")
+            }
+        })
     }
 
     pub fn reserve(&self, bytes: usize) -> Result<MemoryPermit, Error> {
@@ -164,6 +171,11 @@ impl RunContext {
         }
         self.0.peak.fetch_max(used + bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// 请求开始时冻结的配额，不随临时缓冲区的释放变化。
+    pub fn memory_limit(&self) -> usize {
+        self.0.limit
     }
 
     pub fn used_bytes(&self) -> usize {

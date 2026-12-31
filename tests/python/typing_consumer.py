@@ -1,10 +1,10 @@
 """只用已安装包的公开导入检查数据集、模型工厂及预测类型。"""
 
 from collections import UserList
-from typing import assert_type
+from typing import Any, assert_type
 
 import numpy as np
-from industrytslib_rs import CancelToken, Dataset, DatasetBatch, DLinear, Ridge, capabilities
+from industrytslib_rs import CancelToken, Dataset, DatasetBatch, DLinear, IndustryTSError, Ridge, capabilities, opt, run
 from numpy.typing import NDArray
 
 
@@ -16,6 +16,21 @@ def consume(
 ) -> None:
     assert_type(capabilities()["devices"], list[str])
     token = CancelToken()
+    assert_type(run("project.toml", token=token)["outputs"], dict[str, Any])
+    spec = opt.ProblemSpec(variables=[opt.Real(-1.0, 1.0)], directions=["min"], n_ineq=0, n_eq=0)
+    with opt.NSGA2(population_size=4).start(spec, budget=8, seed=7) as session:
+        if (candidates := session.ask()) is not None:
+            points = candidates.x
+            assert isinstance(points, np.ndarray)
+            try:
+                session.tell(opt.EvaluationBatch(ids=candidates.ids, F=points ** 2))
+            except IndustryTSError as exc:
+                assert_type(exc.batch_id, int | None)
+                assert_type(exc.stage, str | None)
+                assert_type(exc.stats, opt.Stats | None)
+                if exc.stats is not None:
+                    assert_type(exc.stats.actual_rows, int)
+                raise
     data = Dataset.from_numpy(
         values, valid=valid, time=time, columns=["x"], step_ms=1000, token=token,
         features=("x",), targets=["x"], history=3, horizon=1,

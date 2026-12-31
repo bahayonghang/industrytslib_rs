@@ -1,0 +1,175 @@
+use super::{Output, budget, check_budget, coordinates, invalid, reserve_rows};
+use crate::project::number;
+use its_core::{Error, MemoryPermit, RunContext};
+use its_opt::{Nsga2, Report, Solver, Zdt1};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Experiment {
+    id: String,
+    task: String,
+    scope: String,
+    device: String,
+    precision: String,
+    #[serde(deserialize_with = "number::checked::<_, [[f64; 2]; 2]>")]
+    bounds: [[f64; 2]; 2],
+    objectives: [String; 2],
+    seeds: [u64; 5],
+    population: usize,
+    evaluations_per_seed: usize,
+    normalization: String,
+    #[serde(deserialize_with = "number::checked::<_, [f64; 2]>")]
+    reference_point: [f64; 2],
+    metric: String,
+    direction: String,
+    statistic: String,
+    #[serde(deserialize_with = "number::checked::<_, f64>")]
+    max_absolute_degradation: f64,
+    reject_any: [String; 7],
+}
+
+impl Experiment {
+    fn problem(&self) -> Result<Zdt1, Error> {
+        for (field, actual, expected) in [
+            ("id", &self.id, crate::project::NSGA),
+            ("task", &self.task, "solver"),
+            ("scope", &self.scope, "synthetic_zdt1_2d"),
+            ("device", &self.device, "cpu"),
+            ("precision", &self.precision, "float64"),
+            ("normalization", &self.normalization, "none"),
+            ("metric", &self.metric, "hypervolume"),
+            ("direction", &self.direction, "maximize"),
+            (
+                "statistic",
+                &self.statistic,
+                "median(candidate - reference)",
+            ),
+        ] {
+            if actual != expected {
+                return Err(invalid(field, &format!("ZDT1 协议要求该字段为 {expected}")));
+            }
+        }
+        if self.objectives != ["min", "min"] {
+            return Err(invalid("objectives", "ZDT1 两个目标均须最小化"));
+        }
+        let task = Zdt1::new(self.bounds).map_err(|e| invalid(&e.field, &e.reason))?;
+        if self
+            .seeds
+            .iter()
+            .enumerate()
+            .any(|(i, seed)| self.seeds[..i].contains(seed))
+        {
+            return Err(invalid("seeds", "五个种子不能重复"));
+        }
+        // 降幅由独立验收端与参考结果配对计算；求解端不读取基线，也不据此提前停机。
+        if self.max_absolute_degradation < 0. {
+            return Err(invalid(
+                "max_absolute_degradation",
+                "允许的超体积降幅须非负",
+            ));
+        }
+        if let Some(i) = self.reference_point.iter().position(|&v| v <= 0.) {
+            return Err(invalid(
+                &format!("reference_point[{i}]"),
+                "超体积参考点坐标须为正",
+            ));
+        }
+        for rule in [
+            "missing_seed",
+            "budget_mismatch",
+            "empty_front",
+            "nonfinite",
+            "infeasible",
+            "objective_direction_mismatch",
+            "outside_reference_point",
+        ] {
+            if !self.reject_any.iter().any(|name| name == rule) {
+                return Err(invalid("reject_any", "拒绝条件缺失或重复"));
+            }
+        }
+        Ok(task)
+    }
+
+    pub(super) fn run(self, ctx: &RunContext, out: &mut Output) -> Result<(), Error> {
+        let mut task = self.problem()?;
+        super::check_schedule(
+            ctx,
+            self.population,
+            self.evaluations_per_seed,
+            ["population", "evaluations_per_seed"],
+            &self.bounds,
+            invalid,
+        )?;
+        let _runs = reserve_rows(ctx, self.seeds.len(), size_of::<Run<'_>>())?;
+        let mut runs = Vec::with_capacity(self.seeds.len());
+        for seed in self.seeds {
+            let report = Nsga2::new(self.population)
+                .solve(
+                    &mut task,
+                    budget(self.evaluations_per_seed, seed),
+                    ctx.clone(),
+                )
+                .map_err(|e| super::proposal_error(e, "population"))?;
+            check_budget(&report, self.evaluations_per_seed, "evaluations_per_seed")?;
+            runs.push(self.front(seed, &report, ctx)?);
+        }
+        ctx.check()?;
+        out.write(&Results { runs })
+    }
+
+    fn front(&self, seed: u64, report: &Report, ctx: &RunContext) -> Result<Run<'_>, Error> {
+        // 不把跨代档案当作末代；只带走前沿三列，整份历史在下一种子启动前释放。
+        let count = report.final_front().count();
+        if count == 0 {
+            return Err(Error::new(
+                "no_solution",
+                "front",
+                "project.solver",
+                "末代可行前沿为空",
+            ));
+        }
+        let permit = reserve_rows(ctx, count, 2 * size_of::<[f64; 2]>() + size_of::<bool>())?;
+        let mut run = Run {
+            seed,
+            evaluations: report.stats.issued,
+            directions: &self.objectives,
+            x: Vec::with_capacity(count),
+            f: Vec::with_capacity(count),
+            feasible: Vec::with_capacity(count),
+            _permit: permit,
+        };
+        for p in report.final_front() {
+            let f = [p.values.f[0], p.values.f[1]];
+            if f.iter()
+                .zip(self.reference_point)
+                .any(|(&v, limit)| v > limit)
+            {
+                return Err(invalid("reference_point", "末代目标超出超体积参考点"));
+            }
+            run.x.push(coordinates(&p.candidate));
+            run.f.push(f);
+            run.feasible.push(p.cv == 0.);
+        }
+        Ok(run)
+    }
+}
+
+#[derive(Serialize)]
+struct Results<'a> {
+    runs: Vec<Run<'a>>,
+}
+
+#[derive(Serialize)]
+struct Run<'a> {
+    seed: u64,
+    evaluations: usize,
+    directions: &'a [String; 2],
+    #[serde(rename = "X")]
+    x: Vec<[f64; 2]>,
+    #[serde(rename = "F")]
+    f: Vec<[f64; 2]>,
+    feasible: Vec<bool>,
+    #[serde(skip)]
+    _permit: MemoryPermit,
+}

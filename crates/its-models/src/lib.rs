@@ -33,6 +33,41 @@ pub struct PackagePin<'a> {
     pub manifest: [u8; 32],
 }
 
+impl<'a> PackagePin<'a> {
+    /// 固定本地包的当前版本。它不是发布授权；加载时仍须验身份、结构和各分区。
+    pub fn capture(directory: &'a Path, ctx: &RunContext) -> Result<Self, Error> {
+        ctx.check()?;
+        if !metadata(directory, "directory")?.is_dir() {
+            return Err(invalid("directory", "需要普通包目录"));
+        }
+        let version = directory
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("package_id", "包目录名须是有效的版本号"))?;
+        let mut file = open_file(&directory.join(MANIFEST), MANIFEST)?;
+        let io_error = |err: std::io::Error| invalid(MANIFEST, err.to_string());
+        let mut remaining = file.metadata().map_err(io_error)?.len();
+        let mut hash = Sha256::new();
+        let _permit = ctx.reserve(8192)?;
+        let mut buffer = [0u8; 8192];
+        while remaining != 0 {
+            ctx.check()?;
+            let n = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..n]).map_err(io_error)?;
+            hash.update(&buffer[..n]);
+            remaining -= n as u64;
+        }
+        if file.read(&mut buffer[..1]).map_err(io_error)? != 0 {
+            return Err(invalid(MANIFEST, "读取期间清单长度改变"));
+        }
+        ctx.check()?;
+        Ok(Self {
+            version,
+            manifest: hash.finalize().into(),
+        })
+    }
+}
+
 /// 由配置和注册表确定，不能从待验包反推。
 pub struct Expected<'a> {
     pub id: &'a str,

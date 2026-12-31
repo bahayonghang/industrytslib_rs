@@ -43,6 +43,8 @@ verify() {
     done
     cargo build "${args[@]}" --target-dir "$target" --release -p its-models --features ridge --example ridge_reference
     cargo build "${args[@]}" --target-dir "$target" --release -p its-train --features dlinear --example dlinear_reference
+    python -B -S tools/reference/build_projects.py
+    cp "$target/$host/release/examples/projects.json" "$out/"
 
     local version build client run wheels
     for version in 3.12.12 3.13.14 3.14.11 3.15.3; do
@@ -94,6 +96,7 @@ PY
         uv pip list --python "$client" --format freeze > "$run/packages.txt"
         "$client" -I -B -m unittest discover -s tests/python -v
         "$client" -B tools/reference/capture_bindings.py --wheel "${wheels[0]}" --output "$run/measurements"
+        "$client" -B tools/reference/capture_projects.py --wheel "${wheels[0]}" --output "$run/projects"
     done
 }
 

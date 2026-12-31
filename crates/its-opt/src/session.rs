@@ -114,32 +114,30 @@ impl<S: Solver> AskTell<S> {
         spec: std::borrow::Cow<'_, ProblemSpec>,
         config: Config,
         context: RunContext,
+        prepared: Option<MemoryPermit>,
     ) -> Result<Self> {
-        let solver_inputs = context.reserve(solver.retained_bytes())?;
-        let (frozen, columns) = FrozenSpec::freeze(spec, &context)?;
+        let retained = solver.retained_bytes();
+        // 规格容量遍历期间仍须占用原许可，不能先释放再与同一请求的其它工作争抢。
+        let mut prepared = prepared;
+        let solver_inputs = match &mut prepared {
+            Some(permit) => {
+                let inputs = permit.split_off(retained.min(permit.bytes()))?;
+                context.resize(inputs, retained)?
+            }
+            None => context.reserve(retained)?,
+        };
+        let (frozen, columns) = FrozenSpec::freeze(spec, &context, prepared)?;
         let spec = &frozen.spec;
         let iteration = solver.iteration(spec)?;
-        if config.micro_batch == 0
-            || config.budget == 0
-            || config.archive_capacity == Some(0)
-            || matches!(&iteration, Iteration::Fixed(s) if [s.initial, s.offspring, s.population].contains(&0))
-        {
-            return Err(error(
-                "invalid_size",
-                "config",
-                "批次、预算、种群和档案容量必须为正",
-            ));
+        if config.micro_batch == 0 || config.budget == 0 || config.archive_capacity == Some(0) {
+            return Err(solver::invalid_size());
         }
-        if config.exact
-            && let Iteration::Fixed(schedule) = &iteration
-            && (config.budget < schedule.initial
-                || !(config.budget - schedule.initial).is_multiple_of(schedule.offspring))
-        {
-            return Err(error(
-                "budget",
-                "budget",
-                "精确预算必须覆盖初代和整数批后代",
-            ));
+        if let Iteration::Fixed(schedule) = &iteration {
+            if config.exact {
+                schedule.check_exact(config.budget)?;
+            } else {
+                schedule.check_sizes(config.budget)?;
+            }
         }
         if config.cache_capacity > 0
             && (!spec.deterministic
@@ -193,6 +191,10 @@ impl<S: Solver> AskTell<S> {
     }
     pub fn report(&self) -> &Report {
         &self.report
+    }
+    /// 仍有迟到行时，返回已计入评价耗时的截止点。外部接管核账时从该点继续计时。
+    pub fn late_since(&self) -> Option<Instant> {
+        self.late.as_ref().map(|batch| batch.last)
     }
     pub(crate) fn archive_front(&self) -> &[Individual] {
         self.full_archive.as_deref().unwrap_or(&self.report.archive)
@@ -326,13 +328,16 @@ impl<S: Solver> AskTell<S> {
                 + 2 * size_of::<Gene>() * spec.variables.len()
                 + width * size_of::<f64>()
                 + size_of::<ContentId>() * 2;
-            let permit = Arc::new(
+            let permit = protocol::BatchPermit::new(
                 self.context.reserve(
                     count
                         .checked_mul(bytes)
+                        .and_then(|n| n.checked_add(size_of::<protocol::BatchPermit>()))
                         .ok_or_else(|| error("resource_exhausted", "batch", "批次字节数溢出"))?,
                 )?,
-            );
+                count,
+                width,
+            )?;
             let workspace = Update::reserve(self, count, population)?;
             let marks = ShardMarks::new(count, &self.context)?;
             let proposals = solver.propose(
@@ -495,10 +500,26 @@ impl<S: Solver> AskTell<S> {
     }
     /// 先验证整个分片，再写入结果。返回 true 才表示新一代已经可见。
     pub fn tell(&mut self, replies: Vec<Reply>) -> Result<bool> {
-        self.accept(replies, None)
+        self.accept(None, replies, None)
     }
-    fn accept(&mut self, replies: Vec<Reply>, expected: Option<&[Candidate]>) -> Result<bool> {
-        let validation = self.validate(&replies, expected);
+
+    /// 接管由 Problem 直接返回的回复表，不重复申请外部求值期间已持有的许可。
+    pub fn tell_batch(&mut self, batch: ReplyBatch) -> Result<bool> {
+        self.accept(Some(batch.permit), batch.rows, None)
+    }
+
+    fn accept(
+        &mut self,
+        mut permit: Option<MemoryPermit>,
+        replies: Vec<Reply>,
+        expected: Option<&[Candidate]>,
+    ) -> Result<bool> {
+        let validation = self.validate(&replies, expected).and_then(|()| {
+            if let Some(batch) = &permit {
+                protocol::check_request(batch, &self.context)?;
+            }
+            Ok(())
+        });
         if self.pending.is_none() {
             validation?;
             self.record_work(replies.iter().map(|r| r.id), false);
@@ -519,9 +540,10 @@ impl<S: Solver> AskTell<S> {
         for reply in replies {
             let row = reply.id.row;
             let content = &self.report.events[p.start + row].candidate.content;
-            let evaluation = Evaluation::retain(reply, content, &self.context)?;
+            let evaluation = Evaluation::retain(reply, content, &self.context, permit.as_mut())?;
             staged.push((row, Arc::new(evaluation)));
         }
+        drop(permit);
         self.report.stats.calls += 1;
         self.report.stats.actual_rows += staged.len();
         p.remaining -= staged.len();
@@ -615,7 +637,7 @@ impl<S: Solver> AskTell<S> {
             for chunk in batch.chunks(self.config.micro_batch) {
                 self.check()?;
                 let replies = problem.evaluate_batch(chunk, self.spec(), &self.context);
-                let result = replies.and_then(|rows| {
+                let result = replies.and_then(|batch| {
                     if problem.spec() != self.spec() {
                         return Err(error(
                             "context_changed",
@@ -623,7 +645,7 @@ impl<S: Solver> AskTell<S> {
                             "评价期间上下文发生变化",
                         ));
                     }
-                    self.accept(rows, Some(chunk))
+                    self.accept(Some(batch.permit), batch.rows, Some(chunk))
                 });
                 if let Err(e) = result {
                     if self.report.stop.is_none() {

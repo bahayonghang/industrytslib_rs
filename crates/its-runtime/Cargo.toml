@@ -10,10 +10,15 @@ default = []
 publication = ["dep:tempfile", "dep:sha2", "dep:serde_json"]
 ridge = ["publication", "its-models/ridge"]
 dlinear = ["publication", "its-models/dlinear", "dep:candle-core"]
+project = ["ridge", "dlinear", "dep:its-opt", "dep:its-preprocess", "dep:its-train", "dep:chrono", "serde_json/raw_value"]
 
 [dependencies]
 its-core.workspace = true
 its-models.workspace = true
+its-opt = { workspace = true, optional = true }
+its-preprocess = { workspace = true, optional = true }
+its-train = { workspace = true, features = ["dlinear"], optional = true }
+chrono = { workspace = true, optional = true }
 serde.workspace = true
 serde_path_to_error.workspace = true
 toml.workspace = true
@@ -31,3 +36,7 @@ test = false
 [[example]]
 name = "publication_shadow"
 required-features = ["ridge", "dlinear"]
+
+[[example]]
+name = "project_consumer"
+required-features = ["project"]

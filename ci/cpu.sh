@@ -216,7 +216,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
 
     # Python 仅作对照与计量，原生示例运行时仍隔离 PATH，不安装私库，不读取生产数据。
     "$python" -B -S tools/reference/evidence.py
-    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings)
+    (cd tools/reference && "$python" -B -S -m unittest test_public test_evidence test_zdt1 test_native test_catalog test_services test_bindings test_projects)
     "$python" -B -S tools/reference/replay.py --bin "$bin" --output "$out/native"
 
     # 两个后端独立验收后再组合；重载程序与发布测试必须来自同一轮 Cargo 构建。
@@ -229,6 +229,19 @@ with open(sys.argv[1], encoding="utf-8") as stream:
     "$python" -B -S tools/reference/capture_publication.py --build-path "$native_path" --output "$out/publication"
     "$python" -B -S tools/reference/publication_shadow.py --build-path "$native_path" --output "$out/publication-shadow.json"
     check_linkage "$bin/publication_shadow$suffix" publication_shadow
+
+    # 最小构建和分别启用两种模型的检查通过后，才装配项目运行入口。
+    local project=(-p its-runtime -p its-cli --features its-cli/project,its-runtime/project)
+    tree=("${cargo[@]}" tree --locked --no-default-features --target "$target" "${project[@]}")
+    "${tree[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "$out/project.normal-build.txt"
+    "${tree[@]}" -e features > "$out/project.features.txt"
+    "${tree[@]}" -d -e normal,build > "$out/project.duplicates.txt"
+    check_dependencies "$out/project.normal-build.txt"
+    "${cargo[@]}" test "${args[@]}" "${project[@]}" --tests --examples
+    "$python" -B -S tools/reference/build_projects.py --build-path "$native_path"
+    cp "$bin/projects.json" "$out/projects.json"
+    check_linkage "$bin/project_consumer$suffix" project-consumer
+    check_linkage "$cli" project-cli
     check_linkage "$bin/../its-verify$suffix" its-verify
 }
 

@@ -10,11 +10,14 @@ from ._native import (
     IndustryTSError,
     ModelError,
     NumericalError,
+    OptimizationError,
     ResourceError,
     ShapeError,
     TimeoutError,
     capabilities,
+    run,
 )
+from . import opt
 from .dataset import Dataset, DatasetBatch, DatasetPartition
 from .dlinear import DLinear
 from .preprocess import Preprocessor, preprocess
@@ -24,5 +27,6 @@ __all__ = [
     'CancelledError', 'CancelToken', 'ConfigurationError', 'DataQualityError',
     'DataSourceError', 'Dataset', 'DatasetBatch', 'DatasetPartition', 'DeviceError',
     'DLinear', 'IndustryTSError', 'ModelError', 'NumericalError', 'Preprocessor',
-    'ResourceError', 'Ridge', 'ShapeError', 'TimeoutError', 'capabilities', 'preprocess',
+    'OptimizationError', 'ResourceError', 'Ridge', 'ShapeError', 'TimeoutError',
+    'capabilities', 'opt', 'preprocess', 'run',
 ]

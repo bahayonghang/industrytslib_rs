@@ -60,4 +60,7 @@ fn cancellation_prevents_new_work_without_freeing_a_page_in_use() {
     assert_eq!(ctx.used_bytes(), 0);
     let expired = RunContext::new(64, Some(Instant::now()));
     assert_eq!(expired.reserve(1).unwrap_err().code, "deadline_exceeded");
+    expired.clone().cancel();
+    assert_eq!(expired.check().unwrap_err().code, "deadline_exceeded");
+    assert_eq!(expired.reserve(0).unwrap_err().code, "deadline_exceeded");
 }

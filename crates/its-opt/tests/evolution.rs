@@ -312,9 +312,9 @@ fn direct_and_external_generations_agree_even_with_archive_truncation() -> Resul
             &mut self,
             batch: &[Candidate],
             _: &ProblemSpec,
-            _: &RunContext,
-        ) -> Result<Vec<Reply>> {
-            Ok(batch.iter().map(evaluate).collect())
+            ctx: &RunContext,
+        ) -> Result<ReplyBatch> {
+            ReplyBatch::try_collect(ctx, batch.iter().map(|c| Ok(evaluate(c))))
         }
     }
     let mut config = Config::new(32, 19);

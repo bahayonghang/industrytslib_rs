@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+project = ["its-runtime/project"]
+
 [dependencies]
 clap.workspace = true
 its-runtime.workspace = true

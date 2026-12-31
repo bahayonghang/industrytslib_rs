@@ -71,11 +71,17 @@ Ridge 拟合和预测在复制窗口前先预留求解或输出空间。预处�
 
 外部数组即使只读也可能存在可写别名，当前入口都要快照，`copy=False` 会报错。返回的 NumPy 视图只读，保留切片也会占用原缓冲区的许可。分层调用的 `IndustryTSError` 保留 `code`、`field`、`origin`、`reason`，不把模块名当作运行任务标识。
 
-## 后续组合接口
+## 项目回放与组合接口
 
-以下配置、训练器、求解和回调示例是目标接口，不属于当前 wheel。[架构与接口](架构与接口.md)中的 `its-python` 负责绑定和数据转换。按配置运行时调用 `its-runtime`，单独求解时调用 `its-opt`，不要求建数据源、加载模型或初始化 GPU。
+当前 CPU 包可直接[回放项目](../README.md#回放同一个项目)，也可[独立求解](#独立求解和批量评价)。`its.run(path, token=token)` 接收 TOML 文件路径，返回普通字典。`manifest` 记录设备及其来源、配额、版本和输入摘要。`outputs` 是本次操作的结果。只有配置了候选搜索才返回非空的 `search`。`token.copies["project_json"]` 记录结果从 Rust 交给 Python 的一次字节复制。解码后的字典由 Python 持有，不计入 Rust 常驻内存。
 
-### 按配置运行和加载模型
+项目失败时，`IndustryTSError` 保留 `code`、`field`、`origin` 和 `reason`。`stage` 区分配置检查、读取输入、训练、加载、搜索和结果交付等阶段。解析出有效运行标识后，`run_id` 与项目一致。项目尚未解析或标识无效时不填运行标识。SDK 和 CLI 的诊断使用相同字段，缺失的可选项不写入 JSON。
+
+参数错误的 `field` 指向项目中的输入键。例如，移动平均的居中选项报 `parameters.center`，DLinear 的学习率报 `optimizer.lr`。固定初代中，`tol_h` 指等式容差，`H` 指评价矩阵。
+
+### 后续配置和模型接口
+
+下面两节的 `Overrides`、`TrainResult`、`Config`、`Trainer` 和通用模型工厂是目标接口，当前 wheel 尚未提供。
 
 ```python
 from pathlib import Path
@@ -160,10 +166,14 @@ with solver.start(spec, budget=320, seed=7) as session:
 | 达到正常终止条件或用完候选预算 | `SolveResult` 给出终止原因、档案、可行性和统计。不可行候选仅供分析 |
 | 决策层完成复核 | `DecisionResult` 区分建议调整、主动保持、无可执行解，附约束判定和原因。无解没有可执行建议，不能沿用旧建议 |
 | 配置、数据、模型或执行错误 | 统一基类 `IndustryTSError`，按 Rust 类别映射到 `ConfigurationError`、`DataSourceError`、`DataQualityError`、`ShapeError`、`ModelError`、`DeviceError`、`NumericalError`、`OptimizationError`、`ResourceError`。保留错误码、阶段、任务标识和脱敏上下文 |
-| Python 回调抛错 | 停止派发，携带批次标识，在调用线程以原异常及回溯作为 `__cause__` 抛出对应阶段异常，不记为无解 |
+| Python 回调抛错 | 停止派发。在调用线程抛出异常，保留原异常和回溯为 `__cause__`，不记为无解。回调和 `tell` 的批次错误都带 `run_id`、`batch_id` 和 `stage`（初代 `initial`，后代 `offspring`）。两批之间的错误不归到上一批 |
 | 请求取消或超过时限 | 分别抛 `its.CancelledError`、`its.TimeoutError`，保留诊断信息，不发布半包或返回成功建议。用户中断清理后重抛 `KeyboardInterrupt` |
 
-同步 `run` 需要外部取消时，改用 `job = its.submit(config, overrides=...)`，从另一线程调用 `job.cancel()`，由 `job.result()` 取回同型结果或异常。分层训练、预测和求解可显式传入共享的 `CancelToken`，交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。已启动的 GPU 计算或 Python 回调不保证立即停止，等待安全退出后释放资源，迟到结果不提交。同步等待期间定期检查 Python 信号。
+同步 `run`、分层训练、预测和求解都可传入 `CancelToken`，从另一线程调用 `token.cancel()`。交互求解可调用 `session.cancel()`。取消请求幂等，在读取、批次、训练步、求解迭代和发布前检查。同步等待期间定期检查 Python 信号。
+
+已经启动的 Python 回调须等它安全退出。取消或超时后，首次合法回传仍报告会话记录的停止原因，只计一次工作量，不更新种群。会话因超时停止后再调用 `cancel()`，仍报超时。此前传错事件 ID 不占用这次核算，再次提交同一批则报 `closed`。从 `IndustryTSError.batch_id` 读取批次号，从 `stats` 读取求解统计。没有对应批次或求解统计时，相应字段为 `None`。
+
+问题规格从 Python 复制到求解器的过程中持续占用同一份配额。每个事件 ID 单独计费，释放一个就归还一份。提前退出 `with` 会释放种群和求解工作区。外部仍持有在途事件 ID 时，保留该批核账所需的冻结规格、候选身份和应答额度，直到首次合法回传、释放最后一个在途 ID 或销毁会话。
 
 ## GIL 和缓冲区所有权
 

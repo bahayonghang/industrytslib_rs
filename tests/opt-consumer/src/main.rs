@@ -2,13 +2,17 @@
 use its_opt::*;
 
 const BASE: i64 = (1_i64 << 54) + 1;
+const DISPATCH: Registration<'static> = Registration::new("vendor.grid:problem:Dispatch", "1");
+const ENUMERATE: Registration<'static> = Registration::new("vendor.grid:solver:Enumerate", "1");
+const GRID: Registration<'static> = Registration::new("vendor.grid:sampling:Grid", "1");
+
 struct Dispatch(ProblemSpec);
 
 impl Dispatch {
     fn new(constrained: bool) -> Self {
         let mut spec = ProblemSpec::new(
-            "dispatch",
-            "1",
+            DISPATCH.id,
+            DISPATCH.version,
             vec![
                 Variable::new("比例", "", Domain::Real { min: 0., max: 1. }),
                 Variable::new(
@@ -41,11 +45,10 @@ impl Problem for Dispatch {
         batch: &[Candidate],
         spec: &ProblemSpec,
         context: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        context.check()?;
-        batch
-            .iter()
-            .map(|candidate| {
+    ) -> Result<ReplyBatch> {
+        ReplyBatch::try_collect(
+            context,
+            batch.iter().map(|candidate| {
                 let [
                     Gene::Real(ratio),
                     Gene::Integer(id),
@@ -65,8 +68,8 @@ impl Problem for Dispatch {
                     row.h.push(if *kind == 1 { -1.25 } else { -0.25 });
                 }
                 Ok(candidate.reply(row))
-            })
-            .collect()
+            }),
+        )
     }
 }
 
@@ -92,7 +95,7 @@ fn enumerate(_: &ProblemSpec, count: usize, _: &mut Random) -> Result<Vec<Point>
 }
 
 #[derive(Clone)]
-struct Enumerate;
+struct Enumerate(Operator<Sampling>);
 impl Solver for Enumerate {
     fn setup(&self, spec: &ProblemSpec) -> Result<Schedule> {
         if spec.variables != Dispatch::new(false).0.variables {
@@ -110,7 +113,11 @@ impl Solver for Enumerate {
         })
     }
     fn propose(&mut self, state: Search<'_>, rng: &mut Random) -> Result<Proposals> {
-        Ok(Proposals::new(enumerate(state.spec, state.count, rng)?))
+        Ok(Proposals::new((self.0.apply)(
+            state.spec,
+            state.count,
+            rng,
+        )?))
     }
 }
 
@@ -145,11 +152,76 @@ fn verify(report: &Report, constrained: bool) {
     assert_eq!(best.candidate.x()[1], Gene::Integer(BASE + 1));
 }
 
+fn reject<T>(result: Result<T>, code: &str) {
+    assert_eq!(result.err().expect("错误装配必须被拒绝").code, code);
+}
+
 fn main() -> Result<()> {
+    let mut registry = Registry::default();
+    registry.register_problem(DISPATCH, Dispatch::new)?;
+    registry.register_solver(ENUMERATE, Enumerate)?;
+    registry.register_operator::<Sampling>(|| Operator::mixed(GRID.id, GRID.version, enumerate))?;
+
+    // 被拒绝的注册不能替换后面真正用于求解的工厂。
+    reject(
+        registry.register_problem(DISPATCH, |_: bool| Dispatch::new(false)),
+        "duplicate_registration",
+    );
+    reject(
+        registry.register_solver(
+            Registration::new("vendor.other:solver:Enumerate", "1"),
+            Nsga2::new,
+        ),
+        "duplicate_registration",
+    );
+    reject(registry.register_solver(DISPATCH, Enumerate), "wrong_role");
+    reject(
+        registry.register_solver(
+            Registration::new("optimization:solver:NSGA2", "1"),
+            Nsga2::new,
+        ),
+        "invalid_descriptor",
+    );
+    const LATIN: Registration<'static> = Registration::new("vendor.grid:sampling:Latin", "1");
+    registry.register_operator::<Sampling>(|| Operator {
+        id: LATIN.id,
+        ..Operator::latin()
+    })?;
+    let mislabelled = Registration::new(DISPATCH.id, "2");
+    registry.register_problem(mislabelled, Dispatch::new)?;
+    let factories = registry.freeze();
+    reject(
+        factories.problem::<Dispatch, _>(mislabelled, true),
+        "factory_identity",
+    );
+    reject(
+        factories.problem::<Dispatch, _>(DISPATCH, 1_u8),
+        "factory_type",
+    );
+    reject(
+        factories.problem::<Dispatch, _>(Registration::new(DISPATCH.id, "3"), true),
+        "missing_capability",
+    );
+    reject(factories.solver::<Enumerate, _>(GRID, ()), "wrong_role");
+
     for constrained in [true, false] {
-        let mut problem = Dispatch::new(constrained);
+        let mut problem: Dispatch = factories.problem(DISPATCH, constrained)?;
+        reject(
+            factories.operator::<Mutation>(GRID, problem.spec()),
+            "wrong_role",
+        );
+        reject(
+            factories.operator::<Sampling>(LATIN, problem.spec()),
+            "operator_domain",
+        );
+        let sampling = factories.operator::<Sampling>(GRID, problem.spec())?;
+        reject(
+            factories.solver::<Nsga2, _>(ENUMERATE, sampling),
+            "factory_type",
+        );
+        let solver: Enumerate = factories.solver(ENUMERATE, sampling)?;
         let mut nsga = Nsga2::new(16);
-        nsga.operators.sampling = Operator::mixed("dispatch.grid", "1", enumerate);
+        nsga.operators.sampling = sampling;
         let cfg = Config::new(16, 7);
         let ctx = RunContext::new(1 << 20, None);
         verify(
@@ -157,13 +229,14 @@ fn main() -> Result<()> {
             constrained,
         );
         verify(
-            &Enumerate.solve(&mut problem, cfg.clone(), ctx.clone())?,
+            &solver.solve(&mut problem, cfg.clone(), ctx.clone())?,
             constrained,
         );
-        let mut session = Enumerate.start(problem.spec().clone(), cfg, ctx.clone())?;
+        let external: Enumerate = factories.solver(ENUMERATE, sampling)?;
+        let mut session = external.start(problem.spec().clone(), cfg, ctx.clone())?;
         while let Some(batch) = session.ask()? {
             for part in batch.rchunks(3) {
-                session.tell(problem.evaluate_batch(part, session.spec(), &ctx)?)?;
+                session.tell_batch(problem.evaluate_batch(part, session.spec(), &ctx)?)?;
             }
         }
         verify(session.report(), constrained);

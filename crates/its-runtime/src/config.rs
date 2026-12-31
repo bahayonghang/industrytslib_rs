@@ -118,7 +118,27 @@ fn syntax_field(text: &str, error: &toml::de::Error) -> String {
     )
 }
 
-fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
+/// 派生结构体的未知键已经包含在路径中。只补充停在父对象上的错误，
+/// 不从含候选列表的 Serde 未知字段消息中反推键名。
+pub(crate) fn field_path(mut field: String, message: &str) -> String {
+    let key = message
+        .strip_prefix("missing field `")
+        .or_else(|| message.strip_prefix("duplicate field `"))
+        .or_else(|| message.strip_prefix("unknown map key `"))
+        .and_then(|rest| rest.rsplit_once('`'))
+        .map(|(key, _)| key);
+    if let Some(key) = key {
+        if field == "." || field == "?" {
+            return key.to_owned();
+        }
+        field.truncate(field.trim_end_matches(".?").len());
+        field.push('.');
+        field.push_str(key);
+    }
+    field
+}
+
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(text: &str, origin: &Path) -> Result<T, Error> {
     let de = toml::de::Deserializer::parse(text).map_err(|error| {
         Error::new(
             "invalid_toml",
@@ -128,9 +148,8 @@ fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
         )
     })?;
     serde_path_to_error::deserialize(de).map_err(|error| {
-        // 缺失或未识别的键不会总是进入反序列化路径。只提取键名，不暴露配置值。
         let message = error.inner().message();
-        let mut field = error.path().to_string();
+        let field = field_path(error.path().to_string(), message);
         let (code, reason) = if message.starts_with("unknown field") {
             ("unknown_field", "不支持此字段")
         } else if message.starts_with("missing field") {
@@ -138,15 +157,6 @@ fn parse(text: &str, origin: &Path) -> Result<Project, Error> {
         } else {
             ("invalid_type", "字段类型或取值不符")
         };
-        if code != "invalid_type"
-            && let Some(key) = message.split('`').nth(1)
-        {
-            if field == "." || field == "?" {
-                field = key.to_owned();
-            } else if field.rsplit('.').next() != Some(key) {
-                field = format!("{}.{key}", field.trim_end_matches(".?"));
-            }
-        }
         Error::new(code, field, origin.display().to_string(), reason)
     })
 }
@@ -180,7 +190,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn resolve(&self, text: &str, origin: &Path) -> Result<(&Entry<'a>, &'static str), Error> {
-        let project = parse(text, origin)?;
+        let project: Project = parse(text, origin)?;
         let err =
             |code, field, reason| Error::new(code, field, origin.display().to_string(), reason);
         if project.schema_version != 1 {

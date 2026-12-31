@@ -194,6 +194,16 @@ pub(crate) fn compute<T: Send>(
 ) -> PyResult<T> {
     token.ctx.check().map_err(error)?;
     py.check_signals()?;
+    token.deliver(worker(py, token, f)?)
+}
+
+/// 只负责执行、计量和等待期间的信号处理。调用方决定准入和交付检查的位置，
+/// 避免在 SDK 核算已返回的评价或项目层取得运行标识之前丢弃数据。
+pub(super) fn worker<T: Send>(
+    py: Python<'_>,
+    token: &CancelToken,
+    f: impl FnOnce(&RunContext) -> Result<T, Error> + Send,
+) -> PyResult<T> {
     std::thread::scope(|scope| {
         let (done, mut wait) = mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
@@ -232,6 +242,6 @@ pub(crate) fn compute<T: Send>(
         if let Some(signal) = signal {
             return Err(signal);
         }
-        token.deliver(result.map_err(error)?)
+        result.map_err(error)
     })
 }

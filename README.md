@@ -2,7 +2,7 @@
 
 本项目以 [IndustryTSLib 4.0.1](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为功能目标，计划将全部算法迁移到 Rust。Rust 要能在没有 Python 的环境中独立完成工业时序数据读取、预处理、模型训练、推理和决策优化。Python 通过 PyO3 调用同一套实现。
 
-Rust SDK 可从文件、SQLite、PostgreSQL 和 InfluxDB 读取历史，按已确认的分区位点重建决策窗口。预处理区分离线清洗和在线因果变换。CPU 端可训练和重载 Ridge、DLinear，按验证集选优并[整包发布与回滚](docs/模型与实验.md#打包发布与重载)。独立求解器可处理约束问题。短序列选择性扫描试验不能代表整模型。CLI 仍用于目录查询、配置和模型包清单检查。
+Rust SDK 可从文件、SQLite、PostgreSQL 和 InfluxDB 读取历史，按已确认的分区位点重建决策窗口。预处理区分离线清洗和在线因果变换。CPU 端可训练和重载 Ridge、DLinear，按验证集选优并[整包发布与回滚](docs/模型与实验.md#打包发布与重载)。独立求解器可处理约束问题。短序列选择性扫描试验不能代表整模型。CLI 默认提供目录查询、配置和模型包清单检查，启用 `project` 后可运行 CPU 回放。
 
 [迁移规格和子任务 #1](https://github.com/bahayonghang/industrytslib_rs/issues/1) 跟踪各项验收。设计见[总体架构与核心接口](docs/架构与接口.md)、[分阶段实施计划](.trellis/work/12-28-industrytslib-rust/task_plan.md)和[领域术语](GLOSSARY.md)。
 
@@ -31,7 +31,33 @@ python -m pip install ./crates/its-python
 python -c "import industrytslib_rs as its; print(its.capabilities())"
 ```
 
-`industrytslib_rs` 不依赖原 Python 包。可从 NumPy、Arrow 流或 Polars 构造监督窗口，调用 13 项预处理，训练和重载 Ridge、DLinear。见[安装与分层调用](docs/Python接口.md#安装与分层调用)和[绑定复算](docs/迁移验收.md#核对已安装的-python-绑定)。按配置运行和求解回调由 #16 另验。
+`industrytslib_rs` 不依赖原 Python 包。可从 NumPy、Arrow 流或 Polars 构造监督窗口，调用 13 项预处理，训练和重载 Ridge、DLinear，或用 NSGA-II [逐批评价候选](docs/Python接口.md#独立求解和批量评价)。见[安装与分层调用](docs/Python接口.md#安装与分层调用)和[绑定复算](docs/迁移验收.md#核对已安装的-python-绑定)。
+
+## 回放同一个项目
+
+在仓库根目录运行下列命令，生成一份公开合成项目。生成脚本只提取历史、监督和配置，不取参考答案。两个 Rust 程序运行时都不需要 Python。
+
+```bash
+(cd tools/reference && python -B -S - <<'PY'
+from pathlib import Path
+from evidence import ROOT, encode, load
+from project_case import project
+
+row = dict(id="MLTrainer:regressor:Ridge", branch="rank_deficient", scenario="synthetic")
+inputs = load(ROOT / "evidence/references/synthetic.json")["items"][row["id"]][row["branch"]]["inputs"]
+folder = ROOT / "target/ridge-example"
+folder.mkdir(parents=True, exist_ok=True)
+(folder / "input.json").write_bytes(encode(inputs).encode())
+(folder / "project.toml").write_bytes(project(row, inputs))
+PY
+)
+file=target/ridge-example/project.toml
+cargo run --locked -p its-runtime --features project --example project_consumer -- "$file"
+cargo run --locked -p its-cli --features project -- run "$file"
+python -c 'import sys, industrytslib_rs as its; print(its.run(sys.argv[1]))' "$file"
+```
+
+同一份 TOML 可交给 `its_runtime::project::run`、`industryts-rs run` 或已安装的 Python 包。`input` 和 `package` 的相对路径以 TOML 所在目录为准。三端都返回 `manifest`、`outputs` 和 `search`。示例分别训练、保存并重载两个临时 Ridge 包。历史模型只做留出段预测。响应模型固定历史观测，只改变独立的动作列。每代 8 个候选共用一次批预测，24 次评价后停止。临时包不发布，结果不下发到设备。详见[项目回放与复算](docs/迁移验收.md#核对三端项目)。
 
 ## 检查项目
 

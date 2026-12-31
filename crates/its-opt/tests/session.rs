@@ -22,6 +22,109 @@ fn ctx() -> RunContext {
 }
 
 #[test]
+fn reserved_spec_is_not_charged_twice_or_transferred_between_requests() -> Result<()> {
+    let make = || {
+        let mut problem = spec();
+        problem.context = Some("x".repeat(65_536));
+        problem
+    };
+    let probe = ctx();
+    let config = Config::new(6, 0);
+    let baseline = Grid.start(make(), config.clone(), probe.clone())?;
+    let tight = RunContext::new(probe.peak_bytes(), None);
+    let permit = tight.reserve(65_536)?;
+    let session = Grid.start_reserved(make(), config.clone(), tight.clone(), permit)?;
+    assert_eq!(tight.used_bytes(), probe.used_bytes());
+    assert_eq!(session.spec(), baseline.spec());
+    drop(session);
+    assert_eq!(tight.used_bytes(), 0);
+    let foreign = tight.reserve(65_536)?;
+    assert!(matches!(
+        Grid.start_reserved(make(), config, probe.clone(), foreign),
+        Err(e) if e.code == "invalid_config" && e.field == "memory_bytes"
+    ));
+    assert_eq!(tight.used_bytes(), 0);
+    drop(baseline);
+    assert_eq!(probe.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn zdt1_reply_table_follows_the_evaluated_batch_until_handoff() -> Result<()> {
+    let mut problem = Zdt1::new([[0., 1.]; 2])?;
+    let ctx = ctx();
+    let mut session =
+        Nsga2::new(16).start(problem.spec().clone(), Config::new(16, 7), ctx.clone())?;
+    let batch = session.ask()?.unwrap();
+    let bytes = batch.len() * size_of::<Reply>();
+    let before = ctx.used_bytes();
+    let other = ctx.reserve(ctx.memory_limit() - before - bytes + 1)?;
+    let err = problem
+        .evaluate_batch(&batch, session.spec(), &ctx)
+        .unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    assert_eq!(session.report().stats.actual_rows, 0);
+    let other = ctx.resize(other, ctx.memory_limit() - before - bytes)?;
+    let replies = problem.evaluate_batch(&batch, session.spec(), &ctx)?;
+    assert_eq!(ctx.used_bytes(), ctx.memory_limit());
+    drop(replies);
+    assert_eq!(ctx.used_bytes(), ctx.memory_limit() - bytes);
+    drop(other);
+    let replies = problem.evaluate_batch(&batch, session.spec(), &ctx)?;
+    assert!(session.tell_batch(replies)?);
+    assert_eq!(session.report().stats.committed, 16);
+    drop((session, batch));
+    assert_eq!(ctx.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn unsubmitted_and_committed_values_keep_only_their_own_allocation() -> Result<()> {
+    use std::sync::Arc;
+    let mut task = Zdt1::new([[0., 1.]; 2])?;
+    for commit in [false, true] {
+        let ctx = ctx();
+        let mut session =
+            Nsga2::new(16).start(task.spec().clone(), Config::new(16, 1), ctx.clone())?;
+        let batch = session.ask()?.unwrap();
+        let first = task.evaluate_batch(&batch, session.spec(), &ctx)?;
+        let second = task.evaluate_batch(&batch, session.spec(), &ctx)?;
+        let Outcome::Valid(a) = first[0].outcome.clone() else {
+            panic!()
+        };
+        let Outcome::Valid(b) = second[0].outcome.clone() else {
+            panic!()
+        };
+        assert!(!Arc::ptr_eq(&a, &b));
+        if commit {
+            assert!(session.tell_batch(first)?);
+            let evaluation = session.report().events[0].evaluation.as_ref().unwrap();
+            let Outcome::Valid(values) = &evaluation.outcome else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(values, &a));
+        } else {
+            drop(first);
+        }
+        drop((batch, session));
+        assert!(ctx.used_bytes() >= 16 * size_of::<Reply>());
+        drop(second);
+        let one = size_of::<Values>() + 2 * size_of::<f64>();
+        assert_eq!(ctx.used_bytes(), 2 * one);
+        assert_eq!(a.f, b.f);
+        drop(b);
+        assert_eq!(ctx.used_bytes(), one);
+        assert_eq!(
+            ctx.reserve(ctx.memory_limit()).unwrap_err().code,
+            "resource_exhausted"
+        );
+        drop(a);
+        assert_eq!(ctx.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn quota_and_stop_conditions_precede_new_work() -> Result<()> {
     let tiny = RunContext::new(1, None);
     assert!(matches!(
@@ -92,6 +195,7 @@ fn isolated_content_and_reply_keep_their_own_spec_allocations() -> Result<()> {
     drop(session);
     assert!((24000..48000).contains(&context.used_bytes()));
     let columns = reply.columns;
+    drop(reply.outcome);
     assert_eq!(columns.f[0].len(), 24000);
     let copy = columns.as_ref().clone();
     drop(columns);
@@ -521,6 +625,320 @@ fn cache_eviction_and_full_cache_hits_preserve_event_budgets() -> Result<()> {
 }
 
 #[test]
+fn reused_values_return_spare_capacity_even_after_sharing_again() -> Result<()> {
+    use std::sync::Arc;
+    for separate in [false, true] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let before = context.used_bytes();
+        // 保留首次评价时，再次评价要为独立的缓冲区付费，不能复用定长份额。
+        let earlier = separate.then(|| score(&batch[0]));
+        let mut f = Vec::with_capacity(4096);
+        f.push(1.);
+        let make =
+            |values| ReplyBatch::try_collect(&context, [Ok(batch[0].reply(values))].into_iter());
+        let first = make(Values::objectives(f))?;
+        let Outcome::Valid(values) = first[0].outcome.clone() else {
+            panic!()
+        };
+        drop(first);
+        let mut compact = Arc::try_unwrap(values).unwrap();
+        compact.f = vec![1.];
+        let reply = batch[0].reply(compact);
+        let Outcome::Valid(shared) = reply.outcome.clone() else {
+            panic!()
+        };
+        let second = ReplyBatch::try_collect(&context, [Ok(reply)].into_iter())?;
+        let one = size_of::<Values>() + size_of::<f64>();
+        let retained = before + usize::from(separate) * one + size_of::<Reply>();
+        let rest = context.reserve(context.memory_limit() - retained)?;
+        assert!(session.tell_batch(second)?);
+        let evaluation = session.report().events[0].evaluation.as_ref().unwrap();
+        let Outcome::Valid(committed) = &evaluation.outcome else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(committed, &shared));
+        drop((rest, earlier, batch, session));
+        assert_eq!(context.used_bytes(), one);
+        drop(shared);
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn retries_can_use_the_first_replies_reservation_at_handoff() -> Result<()> {
+    for native in [false, true] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let table = if native { size_of::<Reply>() } else { 0 };
+        let other = context.reserve(context.memory_limit() - context.used_bytes() - table)?;
+        let first = score(&batch[0]);
+        let retry = batch[0].reply(Values::objectives(vec![7.]));
+        drop(first);
+        if native {
+            let replies = ReplyBatch::try_collect(&context, [Ok(retry)].into_iter())?;
+            assert!(session.tell_batch(replies)?);
+        } else {
+            assert!(session.tell(vec![retry])?);
+        }
+        assert_eq!(session.report().archive[0].values.f, [7.]);
+        drop((other, session, batch));
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn either_release_order_reclaims_the_extra_retry_allocation() -> Result<()> {
+    for release_first in [true, false] {
+        let context = ctx();
+        let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+        let batch = session.ask()?.unwrap();
+        let before = context.used_bytes();
+        let make = || ReplyBatch::try_collect(&context, [Ok(score(&batch[0]))].into_iter());
+        let first = make()?;
+        let second = make()?;
+        let row = size_of::<Values>() + size_of::<f64>();
+        assert_eq!(context.used_bytes(), before + 2 * size_of::<Reply>() + row);
+        let (discard, keep) = if release_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        drop(discard);
+        let remaining = context.reserve(context.memory_limit() - before - size_of::<Reply>())?;
+        assert!(session.tell_batch(keep)?);
+        drop((batch, session, remaining));
+        assert_eq!(context.used_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn reused_values_can_grow_into_the_destination_batches_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = ctx();
+    let mut wide = spec();
+    wide.objectives = (0..64)
+        .map(|i| Objective::new(&format!("目标{i}"), "", Direction::Min))
+        .collect();
+    let mut a = Nsga2::new(1).start(spec(), Config::new(1, 1), context.clone())?;
+    let mut b = Nsga2::new(1).start(wide, Config::new(1, 2), context.clone())?;
+    let first = a.ask()?.unwrap();
+    let second = b.ask()?.unwrap();
+    let original = ReplyBatch::try_collect(&context, [Ok(score(&first[0]))].into_iter())?;
+    let Outcome::Valid(values) = original[0].outcome.clone() else {
+        panic!()
+    };
+    drop(original);
+    let mut values = Arc::try_unwrap(values).unwrap();
+    values.f = vec![1.; 64];
+    let other =
+        context.reserve(context.memory_limit() - context.used_bytes() - size_of::<Reply>())?;
+    let wide = ReplyBatch::try_collect(&context, [Ok(second[0].reply(values))].into_iter())?;
+    assert!(b.tell_batch(wide)?);
+    assert_eq!(b.report().archive[0].values.f, [1.; 64]);
+    assert!(a.tell(vec![score(&first[0])])?);
+    drop((a, b, first, second, other));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_narrow_result_does_not_keep_a_wider_sessions_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = RunContext::new(8 << 20, None);
+    let mut wide = spec();
+    wide.objectives = (0..4096)
+        .map(|i| Objective::new(&format!("目标{i}"), "", Direction::Min))
+        .collect();
+    let mut a = Nsga2::new(1).start(wide, Config::new(1, 1), context.clone())?;
+    let mut b = Nsga2::new(1).start(spec(), Config::new(1, 2), context.clone())?;
+    let first = a.ask()?.unwrap();
+    let second = b.ask()?.unwrap();
+    let repack = |candidate: &Candidate, values| {
+        ReplyBatch::try_collect(&context, [Ok(candidate.reply(values))].into_iter())
+    };
+    let original = repack(&first[0], Values::objectives(vec![1.; 4096]))?;
+    let Outcome::Valid(values) = original[0].outcome.clone() else {
+        panic!()
+    };
+    drop(original);
+    let mut values = Arc::try_unwrap(values).unwrap();
+    values.f = vec![1.];
+    let narrow = repack(&second[0], values)?;
+    let Outcome::Valid(kept) = narrow[0].outcome.clone() else {
+        panic!()
+    };
+    assert!(b.tell_batch(narrow)?);
+    drop((a, b, first, second));
+    let one = size_of::<Values>() + size_of::<f64>();
+    let remaining = context.reserve(context.memory_limit() - one)?;
+    assert_eq!(context.used_bytes(), context.memory_limit());
+    assert_eq!(kept.f, [1.]);
+    drop((remaining, kept));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn re_expanding_a_short_reply_uses_its_available_reservation() -> Result<()> {
+    use std::sync::Arc;
+    let context = ctx();
+    let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let other =
+        context.reserve(context.memory_limit() - context.used_bytes() - size_of::<Reply>())?;
+    let repack =
+        |values| ReplyBatch::try_collect(&context, [Ok(batch[0].reply(values))].into_iter());
+    let short = repack(Values::objectives(vec![]))?;
+    let Outcome::Valid(v) = short[0].outcome.clone() else {
+        panic!()
+    };
+    drop(short);
+    let mut values = Arc::try_unwrap(v).unwrap();
+    values.f.push(1.);
+    values.f.shrink_to_fit();
+    assert!(session.tell_batch(repack(values)?)?);
+    drop((other, session, batch));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn invalid_short_row_returns_the_whole_fixed_reservation() -> Result<()> {
+    let context = ctx();
+    let mut session = Nsga2::new(1).start(spec(), Config::new(1, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let short = batch[0].reply(Values::objectives(vec![]));
+    let bad = ReplyBatch::try_collect(&context, [Ok(short)].into_iter())?;
+    assert_eq!(session.tell_batch(bad).unwrap_err().code, "shape");
+    let other = context.reserve(context.memory_limit() - before)?;
+    assert!(session.tell(vec![score(&batch[0])])?);
+    drop((other, session, batch));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+fn reserved_text(bytes: usize) -> String {
+    let mut text = String::with_capacity(bytes);
+    text.push('x');
+    text
+}
+
+#[test]
+fn reply_text_follows_unsubmitted_batches_and_transfers_without_a_second_charge() -> Result<()> {
+    let context = RunContext::new(1 << 16, None);
+    let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let mut excessive = score(&batch[1]);
+    excessive.evidence = Some(reserved_text(context.memory_limit()));
+    for bad in [
+        batch[1].invalid(reserved_text(context.memory_limit())),
+        excessive,
+    ] {
+        let rows = [Ok(batch[0].invalid(reserved_text(100))), Ok(bad)];
+        let err = ReplyBatch::try_collect(&context, rows.into_iter()).unwrap_err();
+        assert_eq!(err.code, "resource_exhausted");
+        assert_eq!(context.used_bytes(), before);
+        assert_eq!(session.missing().len(), 3);
+    }
+
+    let make = || {
+        let mut invalid = batch[0].invalid(reserved_text(1024));
+        invalid.evidence = Some(reserved_text(2048));
+        let mut valid = score(&batch[1]);
+        valid.evidence = Some(reserved_text(4096));
+        ReplyBatch::try_collect(
+            &context,
+            [Ok(invalid), Ok(valid), Ok(score(&batch[2]))].into_iter(),
+        )
+    };
+    let bytes = 3 * size_of::<Reply>() + 1024 + 2048 + 4096;
+    let one = make()?;
+    assert_eq!(context.used_bytes(), before + bytes);
+    let two = make()?;
+    // 两次各有两行有效，超过三个候选已预留的空间一行。
+    let extra_row = size_of::<Values>() + size_of::<f64>();
+    assert_eq!(context.used_bytes(), before + 2 * bytes + extra_row);
+    drop((one, two));
+    assert_eq!(context.used_bytes(), before);
+    let other = context.reserve(context.memory_limit() - before - bytes)?;
+    let replies = make()?;
+    assert_eq!(context.used_bytes(), context.memory_limit());
+    assert!(session.tell_batch(replies)?);
+    let events = &session.report().events;
+    let invalid = events[0].evaluation.clone().unwrap();
+    let valid = events[1].evaluation.clone().unwrap();
+    drop((session, batch, other));
+    assert!(context.used_bytes() >= 1024 + 2048 + 4096);
+    assert_eq!(valid.evidence.as_deref(), Some("x"));
+    let retained = context.used_bytes();
+    drop(invalid);
+    assert_eq!(retained - context.used_bytes(), 1024 + 2048);
+    drop(valid);
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn shared_reply_columns_have_one_owner_and_foreign_batches_cannot_pay_for_a_session() -> Result<()>
+{
+    use std::sync::Arc;
+    let context = RunContext::new(1 << 16, None);
+    let foreign = ctx();
+    let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
+    let batch = session.ask()?.unwrap();
+    let before = context.used_bytes();
+    let mut oversized = score(&batch[0]);
+    Arc::make_mut(&mut oversized.columns).f[0] = reserved_text(context.memory_limit());
+    let err = ReplyBatch::try_collect(&context, [Ok(oversized)].into_iter()).unwrap_err();
+    assert_eq!(err.code, "resource_exhausted");
+    assert_eq!(context.used_bytes(), before);
+
+    let columns = Arc::new(Columns::from(session.spec()));
+    let custom = |candidate: &Candidate| {
+        let mut reply = score(candidate);
+        reply.columns = columns.clone();
+        Ok(reply)
+    };
+    let replies = ReplyBatch::try_collect(&context, batch.iter().map(custom))?;
+    let held = context.used_bytes() - before - 3 * size_of::<Reply>();
+    assert_eq!(
+        held,
+        size_of::<Columns>() + size_of::<String>() + "误差".len()
+    );
+    drop(replies);
+    assert_eq!(context.used_bytes(), before + held);
+    let err = ReplyBatch::try_collect(&foreign, batch.iter().map(custom)).unwrap_err();
+    assert_eq!(err.code, "invalid_config");
+    drop(columns);
+    assert_eq!(context.used_bytes(), before);
+
+    let mut reply = batch[0].invalid("无效");
+    reply.columns = Arc::new(Columns::from(session.spec()));
+    let alien = ReplyBatch::try_collect(&foreign, [Ok(reply)].into_iter())?;
+    assert_eq!(
+        session.tell_batch(alien).unwrap_err().code,
+        "invalid_config"
+    );
+    assert_eq!(foreign.used_bytes(), 0);
+    assert_eq!(session.report().stats.actual_rows, 0);
+    assert!(session.tell_batch(ReplyBatch::try_collect(
+        &context,
+        batch.iter().map(|c| Ok(score(c)))
+    )?)?);
+    drop((batch, session));
+    assert_eq!(context.used_bytes(), 0);
+    Ok(())
+}
+
+#[test]
 fn reply_storage_quota_is_atomic_even_for_spare_capacity() -> Result<()> {
     let context = RunContext::new(1 << 16, None);
     let mut session = Grid.start(spec(), Config::new(3, 0), context.clone())?;
@@ -711,13 +1129,19 @@ fn cancelled_driver_counts_malformed_micro_batch_as_failed_work() -> Result<()> 
             batch: &[Candidate],
             _: &ProblemSpec,
             context: &RunContext,
-        ) -> Result<Vec<Reply>> {
-            context.cancel();
-            let mut rows = vec![score(&batch[0])];
-            if self.1 {
-                rows.push(batch[1].reply(Values::objectives(vec![f64::NAN])));
-            }
-            Ok(rows)
+        ) -> Result<ReplyBatch> {
+            let count = if self.1 { 2 } else { 1 };
+            ReplyBatch::try_collect(
+                context,
+                (0..count).map(|i| {
+                    context.cancel();
+                    Ok(if i == 0 {
+                        score(&batch[0])
+                    } else {
+                        batch[1].reply(Values::objectives(vec![f64::NAN]))
+                    })
+                }),
+            )
         }
     }
     for nonfinite in [false, true] {
@@ -778,10 +1202,10 @@ fn failed_micro_batch_does_not_publish_earlier_valid_rows() -> Result<()> {
             &mut self,
             batch: &[Candidate],
             _: &ProblemSpec,
-            _: &RunContext,
-        ) -> Result<Vec<Reply>> {
+            ctx: &RunContext,
+        ) -> Result<ReplyBatch> {
             if batch[0].id.row == 0 {
-                Ok(batch.iter().map(score).collect())
+                ReplyBatch::try_collect(ctx, batch.iter().map(|c| Ok(score(c))))
             } else {
                 Err(Error::new("broken", "F", "external", "评价计算失败"))
             }
@@ -826,9 +1250,8 @@ impl Problem for Square {
         batch: &[Candidate],
         _: &ProblemSpec,
         ctx: &RunContext,
-    ) -> Result<Vec<Reply>> {
-        ctx.check()?;
-        Ok(batch.iter().rev().map(score).collect())
+    ) -> Result<ReplyBatch> {
+        ReplyBatch::try_collect(ctx, batch.iter().rev().map(|c| Ok(score(c))))
     }
 }
 
