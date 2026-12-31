@@ -23,12 +23,9 @@ class Cpu4CasebookTest(unittest.TestCase):
         book = load(book_path)
         self.assertEqual(book['version'], '4.0.1-cpu-4')
         self.assertEqual(set(book['tickets']), {'23'})
-        if casebook_cpu4.APPROVAL is None:
-            self.assertIsNone(book['approval'])
-            self.assertIsNone(_approved_at(book))
-        else:
-            self.assertEqual(book['approval'], casebook_cpu4.APPROVAL)
-            self.assertIsNotNone(_approved_at(book))
+        self.assertIsNotNone(casebook_cpu4.APPROVAL)
+        self.assertEqual(book['approval'], casebook_cpu4.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
 
     def test_rejects_unregistered_output_and_reused_yangquan_input(self):
         sample = {'m': {'b': {'inputs': {'x': [1.0]}, 'outputs': {'y': [2.0]}}}}
