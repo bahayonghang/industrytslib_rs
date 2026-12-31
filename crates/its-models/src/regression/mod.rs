@@ -35,7 +35,12 @@ pub struct Standardize1D {
 }
 
 impl Standardize1D {
-    pub fn fit(raw: &[f64], fit_range: [usize; 2], origin: &str, ctx: &RunContext) -> Result<Self, Error> {
+    pub fn fit(
+        raw: &[f64],
+        fit_range: [usize; 2],
+        origin: &str,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         let [start, end] = fit_range;
         let slice = raw
@@ -285,8 +290,12 @@ impl RegularizedRegressionModel {
         expected: &RegularizedStructure,
         ctx: &RunContext,
     ) -> Result<Self, Error> {
-        let (cols, structure, _, weights): (_, RegularizedStructure, Option<()>, RegularizedWeights) =
-            package::load_bundle(dir, id, "regressor", &columns, expected, None, ctx)?;
+        let (cols, structure, _, weights): (
+            _,
+            RegularizedStructure,
+            Option<()>,
+            RegularizedWeights,
+        ) = package::load_bundle(dir, id, "regressor", &columns, expected, None, ctx)?;
         let model = RegularizedModel::from_parts(
             weights.coefficients,
             weights.intercept,

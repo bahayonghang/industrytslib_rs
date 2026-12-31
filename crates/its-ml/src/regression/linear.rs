@@ -111,7 +111,10 @@ impl LinearRegression {
         }
 
         let kept_actual = actual_bytes(&coefficients, &intercept, &singular)?;
-        let model_permit = ctx.resize(permit.split_off(permit.bytes().min(kept_actual))?, kept_actual)?;
+        let model_permit = ctx.resize(
+            permit.split_off(permit.bytes().min(kept_actual))?,
+            kept_actual,
+        )?;
         drop(permit);
         Ok(Self {
             coefficients,
@@ -213,7 +216,10 @@ fn kept_bytes(cols: usize, outputs: usize, rank_cap: usize) -> Result<usize, Err
     let mut b = vec_bytes::<Vec<f64>>(outputs, ORIGIN)?;
     b = add_bytes(
         b,
-        vec_bytes::<f64>(cols.checked_mul(outputs).ok_or_else(|| overflow(ORIGIN))?, ORIGIN)?,
+        vec_bytes::<f64>(
+            cols.checked_mul(outputs).ok_or_else(|| overflow(ORIGIN))?,
+            ORIGIN,
+        )?,
         ORIGIN,
     )?;
     b = add_bytes(b, vec_bytes::<f64>(outputs, ORIGIN)?, ORIGIN)?;
@@ -254,7 +260,10 @@ fn fit_scratch_bytes(
         let stride = r
             .checked_next_multiple_of(8)
             .ok_or_else(|| overflow(ORIGIN))?;
-        vec_bytes::<f64>(stride.checked_mul(c).ok_or_else(|| overflow(ORIGIN))?, ORIGIN)
+        vec_bytes::<f64>(
+            stride.checked_mul(c).ok_or_else(|| overflow(ORIGIN))?,
+            ORIGIN,
+        )
     };
     let mut svd_vecs = mat_bytes(rows, rank)?;
     svd_vecs = add_bytes(svd_vecs, mat_bytes(cols, rank)?, ORIGIN)?;

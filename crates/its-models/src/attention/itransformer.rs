@@ -56,8 +56,18 @@ impl ITransformer {
             )?);
         }
         let enc_norm = LayerNorm {
-            weight: reg_param(&parameters, &mut order, "encoder.norm.weight", &[config.d_model])?,
-            bias: reg_param(&parameters, &mut order, "encoder.norm.bias", &[config.d_model])?,
+            weight: reg_param(
+                &parameters,
+                &mut order,
+                "encoder.norm.weight",
+                &[config.d_model],
+            )?,
+            bias: reg_param(
+                &parameters,
+                &mut order,
+                "encoder.norm.bias",
+                &[config.d_model],
+            )?,
             eps: 1e-5,
         };
         let encoder = Encoder {

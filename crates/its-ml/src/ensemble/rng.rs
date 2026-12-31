@@ -34,11 +34,8 @@ impl Mt19937 {
         if self.mti >= MT_N {
             for kk in 0..MT_N {
                 let y = (self.mt[kk] & UPPER_MASK) | (self.mt[(kk + 1) % MT_N] & LOWER_MASK);
-                self.mt[kk] = self.mt[(kk + MT_M) % MT_N] ^ (y >> 1) ^ if y & 1 != 0 {
-                    MATRIX_A
-                } else {
-                    0
-                };
+                self.mt[kk] =
+                    self.mt[(kk + MT_M) % MT_N] ^ (y >> 1) ^ if y & 1 != 0 { MATRIX_A } else { 0 };
             }
             self.mti = 0;
         }

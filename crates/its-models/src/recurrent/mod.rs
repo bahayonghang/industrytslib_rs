@@ -337,7 +337,10 @@ impl SoftSensorConfig {
                 ErrorKind::WrongCallType,
                 "task_name",
                 kind.id(),
-                format!("软测量模型 {} 不接受任务字段 task_name={task}", kind.canonical_name()),
+                format!(
+                    "软测量模型 {} 不接受任务字段 task_name={task}",
+                    kind.canonical_name()
+                ),
             ));
         }
         if self.in_channels == 0
@@ -536,12 +539,18 @@ impl RecurrentModel {
         let strip_prefix = |prefix: &str| -> NamedTensors {
             parameters
                 .iter()
-                .filter_map(|(k, v)| k.strip_prefix(prefix).map(|rest| (rest.to_owned(), v.clone())))
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(prefix)
+                        .map(|rest| (rest.to_owned(), v.clone()))
+                })
                 .collect()
         };
         let mut leaves = NamedTensors::new();
         let make_leaf = |key: &str, src: &NamedTensors| -> Result<Tensor, RecurrentError> {
-            let t = src[key].detach().force_contiguous().map_err(|e| tensor_err(origin, e))?;
+            let t = src[key]
+                .detach()
+                .force_contiguous()
+                .map_err(|e| tensor_err(origin, e))?;
             candle_core::Var::from_tensor(&t)
                 .map(|v| v.into_inner())
                 .map_err(|e| tensor_err(origin, e))
@@ -628,10 +637,7 @@ impl RecurrentModel {
                 let fb = make_leaf("fc.bias", &parameters)?;
                 leaves.insert("fc.weight".into(), fw.clone());
                 leaves.insert("fc.bias".into(), fb.clone());
-                Inner::Gru {
-                    gru,
-                    fc: (fw, fb),
-                }
+                Inner::Gru { gru, fc: (fw, fb) }
             }
             _ => unreachable!("配置类别已在 validate 中检查"),
         };
@@ -684,7 +690,12 @@ impl RecurrentModel {
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), RecurrentError> {
         let parent = path.parent().ok_or_else(|| {
-            RecurrentError::new(ErrorKind::Io, "path", self.kind.id(), "检查点路径缺少父目录")
+            RecurrentError::new(
+                ErrorKind::Io,
+                "path",
+                self.kind.id(),
+                "检查点路径缺少父目录",
+            )
         })?;
         let bytes = self.encode_safetensors()?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
@@ -707,9 +718,8 @@ impl RecurrentModel {
         kind: ModelKind,
         config: ModelConfig,
     ) -> Result<Self, RecurrentError> {
-        let bytes = std::fs::read(path).map_err(|e| {
-            RecurrentError::new(ErrorKind::Io, "path", kind.id(), e.to_string())
-        })?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| RecurrentError::new(ErrorKind::Io, "path", kind.id(), e.to_string()))?;
         Self::decode_safetensors_strict(kind, config, &bytes)
     }
 
@@ -829,10 +839,7 @@ impl RecurrentModel {
                         ErrorKind::Width,
                         "x",
                         origin,
-                        format!(
-                            "输入通道数 {channels} 与期望 {} 不符",
-                            cfg.in_channels
-                        ),
+                        format!("输入通道数 {channels} 与期望 {} 不符", cfg.in_channels),
                     ));
                 }
                 let trace = lstm
@@ -852,10 +859,7 @@ impl RecurrentModel {
                         ErrorKind::Width,
                         "x",
                         origin,
-                        format!(
-                            "输入通道数 {channels} 与期望 {} 不符",
-                            cfg.in_channels
-                        ),
+                        format!("输入通道数 {channels} 与期望 {} 不符", cfg.in_channels),
                     ));
                 }
                 let trace = gru
@@ -980,7 +984,10 @@ fn expected_param_shapes(kind: ModelKind, config: &ModelConfig) -> BTreeMap<Stri
             insert_lstm_shapes(&mut map, "lstm.", cfg.seq_len, h, layers);
             if cfg.task_name == "classification" {
                 let nc = cfg.num_class.unwrap();
-                map.insert("projection.weight".into(), vec![nc, cfg.enc_in * cfg.seq_len]);
+                map.insert(
+                    "projection.weight".into(),
+                    vec![nc, cfg.enc_in * cfg.seq_len],
+                );
                 map.insert("projection.bias".into(), vec![nc]);
             }
         }
@@ -990,12 +997,21 @@ fn expected_param_shapes(kind: ModelKind, config: &ModelConfig) -> BTreeMap<Stri
             map.insert("Linear.bias".into(), vec![h]);
             if cfg.task_name == "classification" {
                 let nc = cfg.num_class.unwrap();
-                map.insert("projection.weight".into(), vec![nc, cfg.enc_in * cfg.seq_len]);
+                map.insert(
+                    "projection.weight".into(),
+                    vec![nc, cfg.enc_in * cfg.seq_len],
+                );
                 map.insert("projection.bias".into(), vec![nc]);
             }
         }
         (ModelKind::VanillaLstm, ModelConfig::SoftSensor(cfg)) => {
-            insert_lstm_shapes(&mut map, "lstm.", cfg.in_channels, cfg.hidden_size, cfg.num_layers);
+            insert_lstm_shapes(
+                &mut map,
+                "lstm.",
+                cfg.in_channels,
+                cfg.hidden_size,
+                cfg.num_layers,
+            );
             map.insert("head.weight".into(), vec![cfg.output_size, cfg.hidden_size]);
             map.insert("head.bias".into(), vec![cfg.output_size]);
         }
@@ -1009,13 +1025,28 @@ fn expected_param_shapes(kind: ModelKind, config: &ModelConfig) -> BTreeMap<Stri
                 };
                 for d in 0..dirs {
                     let suffix = if d == 1 { "_reverse" } else { "" };
-                    map.insert(format!("gru.weight_ih_l{l}{suffix}"), vec![3 * cfg.hidden_size, in_dim]);
-                    map.insert(format!("gru.weight_hh_l{l}{suffix}"), vec![3 * cfg.hidden_size, cfg.hidden_size]);
-                    map.insert(format!("gru.bias_ih_l{l}{suffix}"), vec![3 * cfg.hidden_size]);
-                    map.insert(format!("gru.bias_hh_l{l}{suffix}"), vec![3 * cfg.hidden_size]);
+                    map.insert(
+                        format!("gru.weight_ih_l{l}{suffix}"),
+                        vec![3 * cfg.hidden_size, in_dim],
+                    );
+                    map.insert(
+                        format!("gru.weight_hh_l{l}{suffix}"),
+                        vec![3 * cfg.hidden_size, cfg.hidden_size],
+                    );
+                    map.insert(
+                        format!("gru.bias_ih_l{l}{suffix}"),
+                        vec![3 * cfg.hidden_size],
+                    );
+                    map.insert(
+                        format!("gru.bias_hh_l{l}{suffix}"),
+                        vec![3 * cfg.hidden_size],
+                    );
                 }
             }
-            map.insert("fc.weight".into(), vec![cfg.output_size, cfg.hidden_size * dirs]);
+            map.insert(
+                "fc.weight".into(),
+                vec![cfg.output_size, cfg.hidden_size * dirs],
+            );
             map.insert("fc.bias".into(), vec![cfg.output_size]);
         }
         _ => {}
@@ -1063,8 +1094,14 @@ fn insert_lstm_shapes(
 ) {
     for l in 0..num_layers {
         let in_dim = if l == 0 { input_size } else { hidden_size };
-        map.insert(format!("{prefix}weight_ih_l{l}"), vec![4 * hidden_size, in_dim]);
-        map.insert(format!("{prefix}weight_hh_l{l}"), vec![4 * hidden_size, hidden_size]);
+        map.insert(
+            format!("{prefix}weight_ih_l{l}"),
+            vec![4 * hidden_size, in_dim],
+        );
+        map.insert(
+            format!("{prefix}weight_hh_l{l}"),
+            vec![4 * hidden_size, hidden_size],
+        );
         map.insert(format!("{prefix}bias_ih_l{l}"), vec![4 * hidden_size]);
         map.insert(format!("{prefix}bias_hh_l{l}"), vec![4 * hidden_size]);
     }

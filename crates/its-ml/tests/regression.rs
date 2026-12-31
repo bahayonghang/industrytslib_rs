@@ -17,12 +17,8 @@ fn close(actual: &[f64], expected: &[f64], tol: f64) {
 fn linear_regression_handles_rank_deficiency_and_multi_output() {
     let ctx = RunContext::new(1 << 20, None);
     // z, 2*z, constant 7.0 -> 3 columns, rank 1
-    let x_data = [
-        -1.0, -2.0, 7.0, 0.0, 0.0, 7.0, 1.0, 2.0, 7.0, 2.0, 4.0, 7.0,
-    ];
-    let y_data = [
-        1.0, 2.0, 3.0, 6.0, 5.0, 10.0, 7.0, 14.0,
-    ];
+    let x_data = [-1.0, -2.0, 7.0, 0.0, 0.0, 7.0, 1.0, 2.0, 7.0, 2.0, 4.0, 7.0];
+    let y_data = [1.0, 2.0, 3.0, 6.0, 5.0, 10.0, 7.0, 14.0];
     let x = Matrix::new(&x_data, 3, "test", &ctx).unwrap();
     let y = Matrix::new(&y_data, 2, "test", &ctx).unwrap();
     let model = LinearRegression::fit(x, y, true, &ctx).unwrap();
@@ -58,9 +54,7 @@ fn lasso_and_elastic_net_reject_multi_target_and_respect_kkt() {
     assert!(err.reason.contains("multi-task") || err.reason.contains("1d array"));
 
     // Expanding time series split with gap=1, n=36
-    let x_seq: Vec<f64> = (0..36 * 3)
-        .map(|i| ((i as f64) * 0.37).sin())
-        .collect();
+    let x_seq: Vec<f64> = (0..36 * 3).map(|i| ((i as f64) * 0.37).sin()).collect();
     let y_seq: Vec<f64> = (0..36)
         .map(|i| 1.5 + 2.0 * x_seq[3 * i] - 0.5 * x_seq[3 * i + 1])
         .collect();
@@ -127,7 +121,10 @@ fn knn_handles_ties_zero_distances_and_multi_target() {
     close(&pred[0..2], &[3.0, 12.0], 1e-12);
     close(
         &pred[4..6],
-        &[(40.0 * 6.0 + 9.0 * 3.0 + 5.0 * 2.0) / 11.0, (23.0 * 6.0 + 4.0 * 2.0) / 11.0],
+        &[
+            (40.0 * 6.0 + 9.0 * 3.0 + 5.0 * 2.0) / 11.0,
+            (23.0 * 6.0 + 4.0 * 2.0) / 11.0,
+        ],
         1e-12,
     );
 }
@@ -164,7 +161,9 @@ fn svr_rejects_multi_target_and_satisfies_dual_balance() {
 #[test]
 fn pls_summary_imputer_and_fit_preserve_f32_boundary() {
     let ctx = RunContext::new(1 << 20, None);
-    let values: Vec<f64> = (0..20).map(|i| (i as f64) * 0.5 + (i as f64).sin()).collect();
+    let values: Vec<f64> = (0..20)
+        .map(|i| (i as f64) * 0.5 + (i as f64).sin())
+        .collect();
     let summ = summarize_control_windows(&values, 12, 8, &[0, 1, 2, 3, 4], &ctx).unwrap();
     assert_eq!(summ.rows, 8);
     assert_eq!(summ.columns.len(), 30);
@@ -179,7 +178,9 @@ fn pls_summary_imputer_and_fit_preserve_f32_boundary() {
     assert_eq!(transformed, vec![3.0_f32, 9.0_f32]);
 
     // Simple rank-1 PLS fit + portable prediction
-    let x_f32: Vec<f32> = (0..12).flat_map(|i| [i as f32, (2 * i) as f32, 0.0_f32]).collect();
+    let x_f32: Vec<f32> = (0..12)
+        .flat_map(|i| [i as f32, (2 * i) as f32, 0.0_f32])
+        .collect();
     let y: Vec<f64> = (0..12).map(|i| 1.0 + 3.0 * (i as f64)).collect();
     let model = PlsModel::fit(&x_f32, &y, 12, 3, 1, 2, true, 500, 1e-6, &ctx).unwrap();
     assert_eq!(model.x_std()[2], 1.0);

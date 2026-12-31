@@ -283,9 +283,7 @@ impl Structure {
             max_features: self
                 .max_features
                 .ok_or_else(|| invalid("max_features", "缺失"))?,
-            bootstrap: self
-                .bootstrap
-                .ok_or_else(|| invalid("bootstrap", "缺失"))?,
+            bootstrap: self.bootstrap.ok_or_else(|| invalid("bootstrap", "缺失"))?,
             random_state: self.random_state,
         })
     }
@@ -314,9 +312,7 @@ impl Structure {
             return Err(invalid("kind", "不是 HistGradientBoosting 模型"));
         }
         Ok(HistParams {
-            max_iter: self
-                .max_iter
-                .ok_or_else(|| invalid("max_iter", "缺失"))?,
+            max_iter: self.max_iter.ok_or_else(|| invalid("max_iter", "缺失"))?,
             learning_rate: self
                 .learning_rate
                 .ok_or_else(|| invalid("learning_rate", "缺失"))?,
@@ -324,9 +320,7 @@ impl Structure {
             min_samples_leaf: self
                 .min_samples_leaf
                 .ok_or_else(|| invalid("min_samples_leaf", "缺失"))?,
-            max_bins: self
-                .max_bins
-                .ok_or_else(|| invalid("max_bins", "缺失"))?,
+            max_bins: self.max_bins.ok_or_else(|| invalid("max_bins", "缺失"))?,
             categorical_features: self.categorical_features.clone().unwrap_or_default(),
             early_stopping: self
                 .early_stopping

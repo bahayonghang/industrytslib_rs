@@ -63,8 +63,8 @@ fn read_bytes(dir: &Path, spec: &FileSpec, ctx: &RunContext) -> Result<Vec<u8>, 
 fn read_config(dir: &Path, spec: &FileSpec, ctx: &RunContext) -> Result<ModelConfig, Error> {
     let bytes = read_bytes(dir, spec, ctx)?;
     let mut input = serde_json::Deserializer::from_slice(&bytes);
-    let Object(config): Object<ModelConfig> =
-        serde_path_to_error::deserialize(&mut input).map_err(|e| {
+    let Object(config): Object<ModelConfig> = serde_path_to_error::deserialize(&mut input)
+        .map_err(|e| {
             let mut err = parse_error(e);
             if err.field == MANIFEST {
                 err.field = "structure".into();
@@ -72,9 +72,14 @@ fn read_config(dir: &Path, spec: &FileSpec, ctx: &RunContext) -> Result<ModelCon
             err.origin = spec.path.clone();
             err
         })?;
-    input
-        .end()
-        .map_err(|_| Error::new("invalid_package", "structure", &spec.path, "文件末尾存在多余内容"))?;
+    input.end().map_err(|_| {
+        Error::new(
+            "invalid_package",
+            "structure",
+            &spec.path,
+            "文件末尾存在多余内容",
+        )
+    })?;
     Ok(config)
 }
 
@@ -121,8 +126,8 @@ impl RecurrentModel {
         };
         let temporary = tempfile::tempdir_in(parent).map_err(io_err)?;
         let dir = temporary.path();
-        let struct_bytes = serde_json::to_vec(self.config())
-            .map_err(|e| invalid("structure", e.to_string()))?;
+        let struct_bytes =
+            serde_json::to_vec(self.config()).map_err(|e| invalid("structure", e.to_string()))?;
         let structure = write_file(dir, "structure.json", &struct_bytes)?;
         let weights_bytes = self.encode_safetensors()?;
         let weights = write_file(dir, "weights.safetensors", &weights_bytes)?;

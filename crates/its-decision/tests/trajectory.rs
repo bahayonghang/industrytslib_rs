@@ -58,7 +58,11 @@ fn sample_theta(kind: BasisKind, scales: &[f64]) -> Vec<f64> {
     let current = [-0.5_f64, -0.25, 0.0, 0.25, 0.5];
     let dir = [1.0_f64, -1.0, 1.0, -1.0, -1.0];
     let offsets = [1.75_f64, 0.625, 0.6875, 0.71875, 0.75];
-    let free_cp = if kind == BasisKind::PolynomialD4 { 4 } else { 5 };
+    let free_cp = if kind == BasisKind::PolynomialD4 {
+        4
+    } else {
+        5
+    };
     let mut theta = Vec::new();
     for v in 0..4 {
         for &offset in &offsets[..free_cp] {
@@ -132,11 +136,22 @@ fn nurbs_and_fixed_basis_endpoints_and_step5() {
         BasisKind::PolynomialD4,
         BasisKind::PiecewiseLinear,
     ] {
-        let dec = decode_curve(kind, &cfg, &sample_theta(kind, &[]), &current, &lower, &upper)
-            .unwrap();
+        let dec = decode_curve(
+            kind,
+            &cfg,
+            &sample_theta(kind, &[]),
+            &current,
+            &lower,
+            &upper,
+        )
+        .unwrap();
         assert_eq!(dec.full_curve[0], current);
         let p = &dec.control_points[0];
-        let expected_end: Vec<f64> = dec.control_points.iter().map(|r| *r.last().unwrap()).collect();
+        let expected_end: Vec<f64> = dec
+            .control_points
+            .iter()
+            .map(|r| *r.last().unwrap())
+            .collect();
         for (&a, &b) in dec.full_curve[30].iter().zip(&expected_end) {
             assert!((a - b).abs() < 1e-12);
         }
@@ -181,10 +196,20 @@ fn dispatch_projection_move_blocking_and_stepped_violations() {
         &upper,
     )
     .unwrap();
-    let proj = project_curve(&dec.curve, &lower, &upper, Some(&hist), &current, &base_envelope())
-        .unwrap();
+    let proj = project_curve(
+        &dec.curve,
+        &lower,
+        &upper,
+        Some(&hist),
+        &current,
+        &base_envelope(),
+    )
+    .unwrap();
     let plan = build_dispatch_plan(&proj.curve, &current, &cfg).unwrap();
-    assert_eq!(plan.block_ranges, vec![[0, 5], [5, 10], [10, 15], [15, 20], [20, 25], [25, 30]]);
+    assert_eq!(
+        plan.block_ranges,
+        vec![[0, 5], [5, 10], [10, 15], [15, 20], [20, 25], [25, 30]]
+    );
     let mot = evaluate_motion(
         &plan.dense_curve,
         &current,
@@ -204,21 +229,48 @@ fn dispatch_projection_move_blocking_and_stepped_violations() {
         &cfg.dispatch_max_block_jump_per_var,
     )
     .unwrap();
-    assert!(stepped_mot.violations.iter().any(|v| v.kind == ViolationKind::Rate && v.step == 0 && v.channel == 0));
-    assert!(stepped_mot.violations.iter().any(|v| v.kind == ViolationKind::Rate && v.step == 10 && v.channel == 0));
-    assert!(stepped_mot.violations.iter().any(|v| v.kind == ViolationKind::Rate && v.step == 20 && v.channel == 0));
+    assert!(
+        stepped_mot
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::Rate && v.step == 0 && v.channel == 0)
+    );
+    assert!(
+        stepped_mot
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::Rate && v.step == 10 && v.channel == 0)
+    );
+    assert!(
+        stepped_mot
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::Rate && v.step == 20 && v.channel == 0)
+    );
 }
 
 #[test]
 fn decision_status_and_kpi_physical_validation() {
-    assert_eq!(resolve_decision_status(&[], false), DecisionStatus::AcceptedAction);
-    assert_eq!(resolve_decision_status(&[], true), DecisionStatus::AcceptedNoop);
+    assert_eq!(
+        resolve_decision_status(&[], false),
+        DecisionStatus::AcceptedAction
+    );
+    assert_eq!(
+        resolve_decision_status(&[], true),
+        DecisionStatus::AcceptedNoop
+    );
     assert_eq!(
         resolve_decision_status(&["kpi_physical_invalid".to_owned()], false),
         DecisionStatus::NoDeployableCandidate
     );
-    assert_eq!(RuleProfile::parse("apc_nominal_keep_last").unwrap(), RuleProfile::KeepLast);
-    assert_eq!(RuleProfile::parse("rule_based_smoothing").unwrap(), RuleProfile::RuleSmoothing);
+    assert_eq!(
+        RuleProfile::parse("apc_nominal_keep_last").unwrap(),
+        RuleProfile::KeepLast
+    );
+    assert_eq!(
+        RuleProfile::parse("rule_based_smoothing").unwrap(),
+        RuleProfile::RuleSmoothing
+    );
 
     let pred = vec![vec![-0.488_f64, 0.074]; 30];
     let baseline = [-0.613_f64, 0.137];
@@ -387,8 +439,14 @@ fn calibrated_response_uses_its_models_ridge() {
         terminal_target_policy: "candidate_terminal".to_owned(),
         projection_mode: "diagnostic_only".to_owned(),
         variables: vec![
-            EnvelopeVariable { name: "cv_0".to_owned(), max_abs_delta_from_recent_mean: 1.0 },
-            EnvelopeVariable { name: "cv_1".to_owned(), max_abs_delta_from_recent_mean: 1.0 },
+            EnvelopeVariable {
+                name: "cv_0".to_owned(),
+                max_abs_delta_from_recent_mean: 1.0,
+            },
+            EnvelopeVariable {
+                name: "cv_1".to_owned(),
+                max_abs_delta_from_recent_mean: 1.0,
+            },
         ],
     };
     let kpi = KpiPhysicalConfig {

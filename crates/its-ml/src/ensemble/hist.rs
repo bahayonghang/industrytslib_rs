@@ -102,9 +102,7 @@ impl BinMapper {
         let mut cat_sorted = categorical_features.to_vec();
         cat_sorted.sort_unstable();
         cat_sorted.dedup();
-        if cat_sorted.len() != categorical_features.len()
-            || cat_sorted.iter().any(|&c| c >= cols)
-        {
+        if cat_sorted.len() != categorical_features.len() || cat_sorted.iter().any(|&c| c >= cols) {
             return Err(invalid("categorical_features", "类别特征索引重复或越界"));
         }
         let has_cat = !cat_sorted.is_empty();
@@ -179,11 +177,7 @@ impl BinMapper {
         {
             return Err(invalid("bin_thresholds", "分箱器特征维度不一致"));
         }
-        let n_cats = self
-            .is_categorical_remapped
-            .iter()
-            .filter(|&&c| c)
-            .count();
+        let n_cats = self.is_categorical_remapped.iter().filter(|&&c| c).count();
         if self.categories.len() != n_cats {
             return Err(invalid("categories", "类别表数量与类别特征数不符"));
         }
@@ -1138,10 +1132,11 @@ impl HistGradientBoosting {
                 .push(-half_mse(y, &raw_train, &weights));
             let (_, rv, yv, _) = val_state.as_ref().expect("val checked");
             let vw = vec![1.0; *rv];
-            validation_score
-                .as_mut()
-                .expect("some")
-                .push(-half_mse(yv, raw_val.as_ref().expect("some"), &vw));
+            validation_score.as_mut().expect("some").push(-half_mse(
+                yv,
+                raw_val.as_ref().expect("some"),
+                &vw,
+            ));
         }
 
         let weighted = sample_weight.is_some();
@@ -1232,9 +1227,14 @@ impl HistGradientBoosting {
         if params.early_stopping {
             let expected = trees.len() + 1;
             if train_score.as_ref().is_none_or(|v| v.len() != expected)
-                || validation_score.as_ref().is_none_or(|v| v.len() != expected)
+                || validation_score
+                    .as_ref()
+                    .is_none_or(|v| v.len() != expected)
             {
-                return Err(invalid("validation_score", "早停轨迹长度必须为有效轮数加 1"));
+                return Err(invalid(
+                    "validation_score",
+                    "早停轨迹长度必须为有效轮数加 1",
+                ));
             }
         }
         Ok(Self {
@@ -1319,8 +1319,7 @@ impl HistGradientBoosting {
 
         let mut pre_rows = vec![vec![0.0; cols]; rows];
         for (i, pr) in pre_rows.iter_mut().enumerate() {
-            self.mapper
-                .preprocess_row(&x[i * cols..(i + 1) * cols], pr);
+            self.mapper.preprocess_row(&x[i * cols..(i + 1) * cols], pr);
         }
         let mut prev = vec![self.initial; rows];
         let mut trees = Vec::with_capacity(self.trees.len());

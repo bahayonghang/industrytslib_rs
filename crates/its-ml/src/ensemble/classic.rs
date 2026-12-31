@@ -257,7 +257,11 @@ fn best_split_for_feature(
         }
     }
 
-    let directions: &[bool] = if has_missing { &[false, true] } else { &[false] };
+    let directions: &[bool] = if has_missing {
+        &[false, true]
+    } else {
+        &[false]
+    };
     for &miss_left in directions {
         let mut left_sum = if miss_left {
             miss_sum.clone()
@@ -323,15 +327,7 @@ fn best_split_for_feature(
 
     let (thr, mut miss_left, miss_only) = best?;
     let mut cand = eval_partition(
-        data,
-        parent_imp,
-        parent_w,
-        feature,
-        thr,
-        miss_left,
-        miss_only,
-        members,
-        total_sum,
+        data, parent_imp, parent_w, feature, thr, miss_left, miss_only, members, total_sum,
         total_sq,
     )?;
     if !has_missing {
@@ -481,13 +477,19 @@ impl ClassicTree {
             return Err(invalid("nodes", "节点属性数组长度不一致"));
         }
         if !candidate_features.is_empty() && candidate_features.len() != n {
-            return Err(invalid("candidate_features", "候选特征数组长度与节点数不符"));
+            return Err(invalid(
+                "candidate_features",
+                "候选特征数组长度与节点数不符",
+            ));
         }
         if let Some(ct) = &candidate_thresholds
             && !ct.is_empty()
             && ct.len() != n
         {
-            return Err(invalid("candidate_threshold", "候选阈值数组长度与节点数不符"));
+            return Err(invalid(
+                "candidate_threshold",
+                "候选阈值数组长度与节点数不符",
+            ));
         }
         let mut raw_thresholds = Vec::with_capacity(n);
         let mut seen = vec![false; n];
@@ -544,8 +546,8 @@ impl ClassicTree {
                 }
                 f64::INFINITY
             } else {
-                let t = thresholds[i]
-                    .ok_or_else(|| invalid("threshold", "普通分裂节点缺少阈值"))?;
+                let t =
+                    thresholds[i].ok_or_else(|| invalid("threshold", "普通分裂节点缺少阈值"))?;
                 if !t.is_finite() {
                     return Err(invalid("threshold", "普通分裂节点阈值必须有限"));
                 }
@@ -773,16 +775,7 @@ fn build_node(
                     cuts.push(cut);
                 }
                 eval_partition(
-                    data,
-                    node_imp,
-                    w_sum,
-                    feature,
-                    cut,
-                    miss_left,
-                    false,
-                    &members,
-                    &sum,
-                    sq_sum,
+                    data, node_imp, w_sum, feature, cut, miss_left, false, &members, &sum, sq_sum,
                 )
                 .map(|mut c| {
                     if !has_missing {
@@ -816,7 +809,12 @@ fn build_node(
     }
 
     let left_imp = impurity(split.left_sq, &split.left_sum, split.left_w, data.outputs);
-    let right_imp = impurity(split.right_sq, &split.right_sum, split.right_w, data.outputs);
+    let right_imp = impurity(
+        split.right_sq,
+        &split.right_sum,
+        split.right_w,
+        data.outputs,
+    );
     let left_id = build_node(
         data,
         rng,

@@ -77,8 +77,18 @@ impl Transformer {
             )?);
         }
         let enc_norm = LayerNorm {
-            weight: reg_param(&parameters, &mut order, "encoder.norm.weight", &[config.d_model])?,
-            bias: reg_param(&parameters, &mut order, "encoder.norm.bias", &[config.d_model])?,
+            weight: reg_param(
+                &parameters,
+                &mut order,
+                "encoder.norm.weight",
+                &[config.d_model],
+            )?,
+            bias: reg_param(
+                &parameters,
+                &mut order,
+                "encoder.norm.bias",
+                &[config.d_model],
+            )?,
             eps: 1e-5,
         };
         let encoder = Encoder {
@@ -87,7 +97,11 @@ impl Transformer {
         };
 
         let (dec_embedding, decoder, projection) = if task.is_forecast() {
-            if config.pred_len == 0 || config.dec_in == 0 || config.c_out == 0 || config.d_layers == 0 {
+            if config.pred_len == 0
+                || config.dec_in == 0
+                || config.c_out == 0
+                || config.d_layers == 0
+            {
                 candle_core::bail!("预测任务要求 pred_len、dec_in、c_out、d_layers 为正整数")
             }
             let dec_pe = position_or_default(
@@ -130,8 +144,18 @@ impl Transformer {
                 )?);
             }
             let dec_norm = LayerNorm {
-                weight: reg_param(&parameters, &mut order, "decoder.norm.weight", &[config.d_model])?,
-                bias: reg_param(&parameters, &mut order, "decoder.norm.bias", &[config.d_model])?,
+                weight: reg_param(
+                    &parameters,
+                    &mut order,
+                    "decoder.norm.weight",
+                    &[config.d_model],
+                )?,
+                bias: reg_param(
+                    &parameters,
+                    &mut order,
+                    "decoder.norm.bias",
+                    &[config.d_model],
+                )?,
                 eps: 1e-5,
             };
             let dec_proj = reg_linear(
@@ -208,16 +232,23 @@ impl Transformer {
         let (batch, seq_len, _) = x_enc.dims3()?;
         match self.task {
             Task::LongTermForecast | Task::ShortTermForecast => {
-                let x_dec = x_dec.ok_or_else(|| candle_core::Error::Msg("预测任务缺少 x_dec".into()))?;
+                let x_dec =
+                    x_dec.ok_or_else(|| candle_core::Error::Msg("预测任务缺少 x_dec".into()))?;
                 let enc_out = self.enc_embedding.forward(x_enc, x_mark_enc, opts)?;
                 let enc_out = self.encoder.forward_eval(&enc_out, opts)?;
-                let dec_emb = self.dec_embedding.as_ref().expect("forecast has dec_embedding");
+                let dec_emb = self
+                    .dec_embedding
+                    .as_ref()
+                    .expect("forecast has dec_embedding");
                 let dec_out = dec_emb.forward(x_dec, x_mark_dec, opts)?;
                 let dec = self.decoder.as_ref().expect("forecast has decoder");
                 let full = dec.forward(&dec_out, &enc_out, opts)?;
                 let total = full.dim(1)?;
                 if total < self.config.pred_len {
-                    candle_core::bail!("解码输出长度 {total} 小于 pred_len {}", self.config.pred_len)
+                    candle_core::bail!(
+                        "解码输出长度 {total} 小于 pred_len {}",
+                        self.config.pred_len
+                    )
                 }
                 full.narrow(1, total - self.config.pred_len, self.config.pred_len)
             }
@@ -234,13 +265,17 @@ impl Transformer {
                 proj.forward(&enc_out)
             }
             Task::Classification => {
-                let valid = x_mark_enc.ok_or_else(|| candle_core::Error::Msg("分类任务缺少有效掩码".into()))?;
+                let valid = x_mark_enc
+                    .ok_or_else(|| candle_core::Error::Msg("分类任务缺少有效掩码".into()))?;
                 let enc_out = self.enc_embedding.forward(x_enc, None, opts)?;
                 let enc_out = self.encoder.forward_eval(&enc_out, opts)?;
                 let act = enc_out.gelu_erf()?;
                 let masked = act.broadcast_mul(&valid.unsqueeze(2)?)?;
                 let flat = masked.reshape((batch, seq_len * self.config.d_model))?;
-                let proj = self.projection.as_ref().expect("classification has projection");
+                let proj = self
+                    .projection
+                    .as_ref()
+                    .expect("classification has projection");
                 proj.forward(&flat)
             }
         }
@@ -257,16 +292,23 @@ impl Transformer {
         let (batch, seq_len, _) = x_enc.dims3()?;
         match self.task {
             Task::LongTermForecast | Task::ShortTermForecast => {
-                let x_dec = x_dec.ok_or_else(|| candle_core::Error::Msg("预测任务缺少 x_dec".into()))?;
+                let x_dec =
+                    x_dec.ok_or_else(|| candle_core::Error::Msg("预测任务缺少 x_dec".into()))?;
                 let enc_out = self.enc_embedding.forward(x_enc, x_mark_enc, opts)?;
                 let enc_out = self.encoder.forward(&enc_out, opts)?;
-                let dec_emb = self.dec_embedding.as_ref().expect("forecast has dec_embedding");
+                let dec_emb = self
+                    .dec_embedding
+                    .as_ref()
+                    .expect("forecast has dec_embedding");
                 let dec_out = dec_emb.forward(x_dec, x_mark_dec, opts)?;
                 let dec = self.decoder.as_ref().expect("forecast has decoder");
                 let full = dec.forward(&dec_out, &enc_out, opts)?;
                 let total = full.dim(1)?;
                 if total < self.config.pred_len {
-                    candle_core::bail!("解码输出长度 {total} 小于 pred_len {}", self.config.pred_len)
+                    candle_core::bail!(
+                        "解码输出长度 {total} 小于 pred_len {}",
+                        self.config.pred_len
+                    )
                 }
                 full.narrow(1, total - self.config.pred_len, self.config.pred_len)
             }
@@ -295,7 +337,8 @@ impl Transformer {
                 Ok(out)
             }
             Task::Classification => {
-                let valid = x_mark_enc.ok_or_else(|| candle_core::Error::Msg("分类任务缺少有效掩码".into()))?;
+                let valid = x_mark_enc
+                    .ok_or_else(|| candle_core::Error::Msg("分类任务缺少有效掩码".into()))?;
                 let enc_out = self.enc_embedding.forward(x_enc, None, opts)?;
                 let enc_out = self.encoder.forward(&enc_out, opts)?;
                 let act = enc_out.gelu_erf()?;
@@ -308,7 +351,10 @@ impl Transformer {
                 )?;
                 let masked = dropped.broadcast_mul(&valid.unsqueeze(2)?)?;
                 let flat = masked.reshape((batch, seq_len * self.config.d_model))?;
-                let proj = self.projection.as_ref().expect("classification has projection");
+                let proj = self
+                    .projection
+                    .as_ref()
+                    .expect("classification has projection");
                 let out = proj.forward(&flat)?;
                 let out = if let Some(cap) = opts.capture.as_deref_mut() {
                     cap.record_layer("projection", &out)?

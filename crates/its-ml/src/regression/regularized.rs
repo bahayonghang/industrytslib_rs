@@ -4,7 +4,9 @@ use super::{Matrix, add_bytes, checkpoint, column_mean, dot_raw, invalid, overfl
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CvSplit {
-    KFold { n_splits: usize },
+    KFold {
+        n_splits: usize,
+    },
     TimeSeriesSplit {
         n_splits: usize,
         test_size: usize,
@@ -81,7 +83,11 @@ impl RegularizedModel {
             ));
         }
         if config.max_iter == 0 || !config.tol.is_finite() || config.tol <= 0.0 {
-            return Err(invalid("tol", origin, "max_iter 必须大于 0 且 tol 为正有限数"));
+            return Err(invalid(
+                "tol",
+                origin,
+                "max_iter 必须大于 0 且 tol 为正有限数",
+            ));
         }
 
         let mut alphas = config.alphas.clone();
@@ -197,7 +203,16 @@ impl RegularizedModel {
             .enumerate()
             .filter_map(|(i, &w)| if w != 0.0 { Some(i) } else { None })
             .collect();
-        let permit = ctx.reserve(kept_bytes(&coefficients, &alphas, &ratios, &folds, &coefficient_path, &mse_path, &active, origin)?)?;
+        let permit = ctx.reserve(kept_bytes(
+            &coefficients,
+            &alphas,
+            &ratios,
+            &folds,
+            &coefficient_path,
+            &mse_path,
+            &active,
+            origin,
+        )?)?;
         Ok(Self {
             coefficients,
             intercept,
@@ -222,13 +237,21 @@ impl RegularizedModel {
     ) -> Result<Self, Error> {
         ctx.check()?;
         if coefficients.is_empty() || !coefficients.iter().all(|v| v.is_finite()) {
-            return Err(invalid("coefficients", "Regularized", "系数必须非空且为有限数"));
+            return Err(invalid(
+                "coefficients",
+                "Regularized",
+                "系数必须非空且为有限数",
+            ));
         }
         if !intercept.is_finite() || !alpha.is_finite() || alpha <= 0.0 {
             return Err(invalid("alpha", "Regularized", "截距或 alpha 无效"));
         }
         if !l1_ratio.is_finite() || l1_ratio <= 0.0 || l1_ratio > 1.0 {
-            return Err(invalid("l1_ratio", "Regularized", "l1_ratio 必须位于 (0, 1]"));
+            return Err(invalid(
+                "l1_ratio",
+                "Regularized",
+                "l1_ratio 必须位于 (0, 1]",
+            ));
         }
         let active: Vec<usize> = coefficients
             .iter()
@@ -507,7 +530,11 @@ fn solve_cd_path(
             }
         }
         if !w.iter().all(|v| v.is_finite()) {
-            return Err(invalid("coefficients", "Regularized", "坐标下降出现非有限系数"));
+            return Err(invalid(
+                "coefficients",
+                "Regularized",
+                "坐标下降出现非有限系数",
+            ));
         }
         path.push(w.clone());
     }
@@ -560,7 +587,11 @@ fn kept_bytes(
     bytes = add_bytes(bytes, vec_bytes::<f64>(ratios.len(), origin)?, origin)?;
     bytes = add_bytes(bytes, vec_bytes::<usize>(active.len(), origin)?, origin)?;
     for fold in folds {
-        bytes = add_bytes(bytes, vec_bytes::<usize>(fold.train.len() + fold.validation.len(), origin)?, origin)?;
+        bytes = add_bytes(
+            bytes,
+            vec_bytes::<usize>(fold.train.len() + fold.validation.len(), origin)?,
+            origin,
+        )?;
     }
     for r in coefficient_path {
         for a in r {

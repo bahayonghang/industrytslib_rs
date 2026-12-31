@@ -125,11 +125,7 @@ pub fn linear_forward(
         weight.detach()
     };
     let b = bias.map(|t| if train { t.clone() } else { t.detach() });
-    let x = if train {
-        input.clone()
-    } else {
-        input.detach()
-    };
+    let x = if train { input.clone() } else { input.detach() };
     let (out_dim, in_dim) = w.dims2()?;
     match x.dims() {
         [_batch, width] => {
@@ -345,11 +341,7 @@ impl LstmLayer {
             ),
         };
 
-        let mut layer_in = if train {
-            input.clone()
-        } else {
-            input.detach()
-        };
+        let mut layer_in = if train { input.clone() } else { input.detach() };
         let mut h_outs = Vec::with_capacity(self.config.num_layers);
         let mut c_outs = Vec::with_capacity(self.config.num_layers);
 
@@ -504,20 +496,12 @@ impl GruLayer {
                     );
                 }
                 check_finite(state, "initial_hidden")?;
-                if train {
-                    state.clone()
-                } else {
-                    state.detach()
-                }
+                if train { state.clone() } else { state.detach() }
             }
             None => Tensor::zeros(&expected_state, DType::F32, &Device::Cpu)?,
         };
 
-        let mut layer_in = if train {
-            input.clone()
-        } else {
-            input.detach()
-        };
+        let mut layer_in = if train { input.clone() } else { input.detach() };
         let mut h_outs = Vec::with_capacity(self.config.num_layers * directions);
 
         for (layer_idx, layer_cells) in self.cells.chunks(directions).enumerate() {
@@ -534,7 +518,8 @@ impl GruLayer {
                 } else {
                     cell.bias_hh.detach()
                 };
-                let x_proj = linear_forward(&layer_in, &cell.weight_ih, Some(&cell.bias_ih), train)?;
+                let x_proj =
+                    linear_forward(&layer_in, &cell.weight_ih, Some(&cell.bias_ih), train)?;
                 let mut h = h0.narrow(0, state_idx, 1)?.squeeze(0)?;
                 let mut steps = Vec::with_capacity(seq_len);
                 for idx in 0..seq_len {
@@ -624,7 +609,10 @@ mod tests {
             };
             m.insert(
                 format!("weight_ih_l{l}"),
-                tensor_from_vec(fill(4 * hidden_size * in_dim, 0.05), &[4 * hidden_size, in_dim]),
+                tensor_from_vec(
+                    fill(4 * hidden_size * in_dim, 0.05),
+                    &[4 * hidden_size, in_dim],
+                ),
             );
             m.insert(
                 format!("weight_hh_l{l}"),
@@ -669,7 +657,10 @@ mod tests {
                 };
                 m.insert(
                     format!("weight_ih_l{l}{suffix}"),
-                    tensor_from_vec(fill(3 * hidden_size * in_dim, 0.04), &[3 * hidden_size, in_dim]),
+                    tensor_from_vec(
+                        fill(3 * hidden_size * in_dim, 0.04),
+                        &[3 * hidden_size, in_dim],
+                    ),
                 );
                 m.insert(
                     format!("weight_hh_l{l}{suffix}"),
@@ -700,29 +691,74 @@ mod tests {
             dropout: 0.0,
         };
         let mut params = NamedTensors::new();
-        params.insert("weight_ih_l0".into(), tensor_from_vec(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], &[4, 2]));
-        params.insert("weight_hh_l0".into(), tensor_from_vec(vec![0.2, -0.1, 0.4, 0.3], &[4, 1]));
-        params.insert("bias_ih_l0".into(), tensor_from_vec(vec![0.1, -0.2, 0.05, 0.15], &[4]));
-        params.insert("bias_hh_l0".into(), tensor_from_vec(vec![-0.05, 0.1, 0.2, -0.1], &[4]));
+        params.insert(
+            "weight_ih_l0".into(),
+            tensor_from_vec(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], &[4, 2]),
+        );
+        params.insert(
+            "weight_hh_l0".into(),
+            tensor_from_vec(vec![0.2, -0.1, 0.4, 0.3], &[4, 1]),
+        );
+        params.insert(
+            "bias_ih_l0".into(),
+            tensor_from_vec(vec![0.1, -0.2, 0.05, 0.15], &[4]),
+        );
+        params.insert(
+            "bias_hh_l0".into(),
+            tensor_from_vec(vec![-0.05, 0.1, 0.2, -0.1], &[4]),
+        );
         let layer = LstmLayer::from_named(cfg, params).unwrap();
         let x = tensor_from_vec(vec![1.0, -0.5], &[1, 1, 2]);
         let h0 = tensor_from_vec(vec![0.3], &[1, 1, 1]);
         let c0 = tensor_from_vec(vec![-0.2], &[1, 1, 1]);
         let out = layer
-            .forward(&x, Some(&LstmState { hidden: h0, cell: c0 }), false, &[])
+            .forward(
+                &x,
+                Some(&LstmState {
+                    hidden: h0,
+                    cell: c0,
+                }),
+                false,
+                &[],
+            )
             .unwrap();
         let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
-        let gi = [0.1 * 1.0 + 0.2 * -0.5 + 0.1, 0.3 * 1.0 + 0.4 * -0.5 - 0.2, 0.5 * 1.0 + 0.6 * -0.5 + 0.05, 0.7 * 1.0 + 0.8 * -0.5 + 0.15];
-        let gh = [0.2 * 0.3 - 0.05, -0.1 * 0.3 + 0.1, 0.4 * 0.3 + 0.2, 0.3 * 0.3 - 0.1];
+        let gi = [
+            0.1 * 1.0 + 0.2 * -0.5 + 0.1,
+            0.3 * 1.0 + 0.4 * -0.5 - 0.2,
+            0.5 * 1.0 + 0.6 * -0.5 + 0.05,
+            0.7 * 1.0 + 0.8 * -0.5 + 0.15,
+        ];
+        let gh = [
+            0.2 * 0.3 - 0.05,
+            -0.1 * 0.3 + 0.1,
+            0.4 * 0.3 + 0.2,
+            0.3 * 0.3 - 0.1,
+        ];
         let i = sig(gi[0] + gh[0]);
         let f = sig(gi[1] + gh[1]);
         let g = (gi[2] + gh[2]).tanh();
         let o = sig(gi[3] + gh[3]);
         let c1 = f * -0.2 + i * g;
         let h1 = o * c1.tanh();
-        approx_eq(out.cell.to_vec3::<f32>().unwrap()[0][0][0], c1, 1e-6, "cell");
-        approx_eq(out.hidden.to_vec3::<f32>().unwrap()[0][0][0], h1, 1e-6, "hidden");
-        approx_eq(out.sequence.to_vec3::<f32>().unwrap()[0][0][0], h1, 1e-6, "sequence");
+        approx_eq(
+            out.cell.to_vec3::<f32>().unwrap()[0][0][0],
+            c1,
+            1e-6,
+            "cell",
+        );
+        approx_eq(
+            out.hidden.to_vec3::<f32>().unwrap()[0][0][0],
+            h1,
+            1e-6,
+            "hidden",
+        );
+        approx_eq(
+            out.sequence.to_vec3::<f32>().unwrap()[0][0][0],
+            h1,
+            1e-6,
+            "sequence",
+        );
     }
 
     #[test]
@@ -735,24 +771,50 @@ mod tests {
             bidirectional: false,
         };
         let mut params = NamedTensors::new();
-        params.insert("weight_ih_l0".into(), tensor_from_vec(vec![0.2, -0.1, 0.3, 0.4, -0.2, 0.5], &[3, 2]));
-        params.insert("weight_hh_l0".into(), tensor_from_vec(vec![0.1, -0.3, 0.6], &[3, 1]));
-        params.insert("bias_ih_l0".into(), tensor_from_vec(vec![0.05, -0.1, 0.15], &[3]));
+        params.insert(
+            "weight_ih_l0".into(),
+            tensor_from_vec(vec![0.2, -0.1, 0.3, 0.4, -0.2, 0.5], &[3, 2]),
+        );
+        params.insert(
+            "weight_hh_l0".into(),
+            tensor_from_vec(vec![0.1, -0.3, 0.6], &[3, 1]),
+        );
+        params.insert(
+            "bias_ih_l0".into(),
+            tensor_from_vec(vec![0.05, -0.1, 0.15], &[3]),
+        );
         // 显著非零的 bias_hh_n，如果漏放进重置门内结果会明显偏离。
-        params.insert("bias_hh_l0".into(), tensor_from_vec(vec![-0.2, 0.1, 0.9], &[3]));
+        params.insert(
+            "bias_hh_l0".into(),
+            tensor_from_vec(vec![-0.2, 0.1, 0.9], &[3]),
+        );
         let layer = GruLayer::from_named(cfg, params).unwrap();
         let x = tensor_from_vec(vec![0.7, -0.4], &[1, 1, 2]);
         let h0 = tensor_from_vec(vec![0.5], &[1, 1, 1]);
         let out = layer.forward(&x, Some(&h0), false, &[]).unwrap();
         let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
-        let gi = [0.2 * 0.7 - 0.1 * -0.4 + 0.05, 0.3 * 0.7 + 0.4 * -0.4 - 0.1, -0.2 * 0.7 + 0.5 * -0.4 + 0.15];
+        let gi = [
+            0.2 * 0.7 - 0.1 * -0.4 + 0.05,
+            0.3 * 0.7 + 0.4 * -0.4 - 0.1,
+            -0.2 * 0.7 + 0.5 * -0.4 + 0.15,
+        ];
         let gh = [0.1 * 0.5 - 0.2, -0.3 * 0.5 + 0.1, 0.6 * 0.5 + 0.9];
         let r = sig(gi[0] + gh[0]);
         let z = sig(gi[1] + gh[1]);
         let n = (gi[2] + r * gh[2]).tanh();
         let h1 = (1.0 - z) * n + z * 0.5;
-        approx_eq(out.hidden.to_vec3::<f32>().unwrap()[0][0][0], h1, 1e-6, "gru hidden");
-        approx_eq(out.sequence.to_vec3::<f32>().unwrap()[0][0][0], h1, 1e-6, "gru seq");
+        approx_eq(
+            out.hidden.to_vec3::<f32>().unwrap()[0][0][0],
+            h1,
+            1e-6,
+            "gru hidden",
+        );
+        approx_eq(
+            out.sequence.to_vec3::<f32>().unwrap()[0][0][0],
+            h1,
+            1e-6,
+            "gru seq",
+        );
     }
 
     #[test]
@@ -805,10 +867,18 @@ mod tests {
             let b = idx / 9;
             let s = (idx % 9) / 3;
             let d = idx % 3;
-            approx_eq(grad_x[b][s][d], fd, 5e-4, &format!("lstm grad_x[{b}][{s}][{d}]"));
+            approx_eq(
+                grad_x[b][s][d],
+                fd,
+                5e-4,
+                &format!("lstm grad_x[{b}][{s}][{d}]"),
+            );
         }
         for name in layer.parameters().keys() {
-            assert!(grads.get(&layer.parameters()[name]).is_some(), "missing grad for {name}");
+            assert!(
+                grads.get(&layer.parameters()[name]).is_some(),
+                "missing grad for {name}"
+            );
         }
     }
 
@@ -825,8 +895,16 @@ mod tests {
         let x_data: Vec<f32> = (0..18).map(|i| (i as f32 * 0.27).cos() * 0.4).collect();
         let x = Var::from_tensor(&tensor_from_vec(x_data.clone(), &[2, 3, 3])).unwrap();
         let mask = mask_from_bool_3d(&[
-            vec![vec![true, false, true, true], vec![false, true, true, false], vec![true, true, false, true]],
-            vec![vec![true, true, false, true], vec![true, false, true, true], vec![false, true, true, false]],
+            vec![
+                vec![true, false, true, true],
+                vec![false, true, true, false],
+                vec![true, true, false, true],
+            ],
+            vec![
+                vec![true, true, false, true],
+                vec![true, false, true, true],
+                vec![false, true, true, false],
+            ],
         ])
         .unwrap();
         let out = layer
@@ -860,10 +938,18 @@ mod tests {
             let b = idx / 9;
             let s = (idx % 9) / 3;
             let d = idx % 3;
-            approx_eq(grad_x[b][s][d], fd, 5e-4, &format!("gru grad_x[{b}][{s}][{d}]"));
+            approx_eq(
+                grad_x[b][s][d],
+                fd,
+                5e-4,
+                &format!("gru grad_x[{b}][{s}][{d}]"),
+            );
         }
         for name in layer.parameters().keys() {
-            assert!(grads.get(&layer.parameters()[name]).is_some(), "missing grad for {name}");
+            assert!(
+                grads.get(&layer.parameters()[name]).is_some(),
+                "missing grad for {name}"
+            );
         }
     }
 

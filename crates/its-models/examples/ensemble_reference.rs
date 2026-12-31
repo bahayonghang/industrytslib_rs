@@ -215,8 +215,11 @@ fn format_forest_outputs(
     let thresholds: Vec<Vec<Option<f64>>> = tr.trees.iter().map(|t| t.thresholds.clone()).collect();
     let node_weight: Vec<Vec<f64>> = tr.trees.iter().map(|t| t.node_weights.clone()).collect();
     let leaf: Vec<Vec<usize>> = tr.trees.iter().map(|t| t.leaves.clone()).collect();
-    let candidate_features: Vec<Vec<Vec<usize>>> =
-        tr.trees.iter().map(|t| t.candidate_features.clone()).collect();
+    let candidate_features: Vec<Vec<Vec<usize>>> = tr
+        .trees
+        .iter()
+        .map(|t| t.candidate_features.clone())
+        .collect();
 
     out.insert("nodes".into(), serde_json::to_value(nodes)?);
     out.insert("threshold".into(), serde_json::to_value(thresholds)?);
@@ -312,8 +315,11 @@ fn format_gb_outputs(
         .iter()
         .map(|t| t.tree_prediction.iter().map(|v| v[0]).collect())
         .collect();
-    let cf: Vec<Vec<Vec<usize>>> =
-        tr.trees.iter().map(|t| t.candidate_features.clone()).collect();
+    let cf: Vec<Vec<Vec<usize>>> = tr
+        .trees
+        .iter()
+        .map(|t| t.candidate_features.clone())
+        .collect();
     let rpred: Vec<f64> = reloaded_pred.iter().map(|v| v[0]).collect();
 
     out.insert("nodes".into(), serde_json::to_value(nodes)?);

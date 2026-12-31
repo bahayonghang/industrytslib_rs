@@ -104,14 +104,28 @@ impl PatchTST {
             )?);
         }
 
-        let bn_w = reg_param(&parameters, &mut order, "encoder.norm.1.weight", &[config.d_model])?;
-        let bn_b = reg_param(&parameters, &mut order, "encoder.norm.1.bias", &[config.d_model])?;
+        let bn_w = reg_param(
+            &parameters,
+            &mut order,
+            "encoder.norm.1.weight",
+            &[config.d_model],
+        )?;
+        let bn_b = reg_param(
+            &parameters,
+            &mut order,
+            "encoder.norm.1.bias",
+            &[config.d_model],
+        )?;
         let running_mean = match buffers.floats.get("encoder.norm.1.running_mean") {
             Some(t) if t.dims() == [config.d_model] && t.dtype() == DType::F32 => {
                 its_nn::attention::check_finite(t, "encoder.norm.1.running_mean")?;
                 t.detach().contiguous()?
             }
-            Some(t) => candle_core::bail!("running_mean 形状或类型不符：{:?} {:?}", t.dims(), t.dtype()),
+            Some(t) => candle_core::bail!(
+                "running_mean 形状或类型不符：{:?} {:?}",
+                t.dims(),
+                t.dtype()
+            ),
             None => candle_core::bail!("PatchTST 缺少 encoder.norm.1.running_mean 缓冲"),
         };
         let running_var = match buffers.floats.get("encoder.norm.1.running_var") {
@@ -119,13 +133,17 @@ impl PatchTST {
                 its_nn::attention::check_finite(t, "encoder.norm.1.running_var")?;
                 t.detach().contiguous()?
             }
-            Some(t) => candle_core::bail!("running_var 形状或类型不符：{:?} {:?}", t.dims(), t.dtype()),
+            Some(t) => {
+                candle_core::bail!("running_var 形状或类型不符：{:?} {:?}", t.dims(), t.dtype())
+            }
             None => candle_core::bail!("PatchTST 缺少 encoder.norm.1.running_var 缓冲"),
         };
         let num_batches_tracked = *buffers
             .ints
             .get("encoder.norm.1.num_batches_tracked")
-            .ok_or_else(|| candle_core::Error::Msg("PatchTST 缺少 encoder.norm.1.num_batches_tracked".into()))?;
+            .ok_or_else(|| {
+                candle_core::Error::Msg("PatchTST 缺少 encoder.norm.1.num_batches_tracked".into())
+            })?;
         if buffers.floats.len() != 2 || buffers.ints.len() != 1 {
             candle_core::bail!("PatchTST 缓冲集合包含多余项")
         }
@@ -265,7 +283,8 @@ impl PatchTST {
     ) -> Result<Tensor> {
         let (batch, seq_len, n_vars) = x_enc.dims3()?;
         let (normalized, means, stdev) = if self.task == Task::Imputation {
-            let valid = mask.ok_or_else(|| candle_core::Error::Msg("PatchTST 插补任务缺少有效掩码".into()))?;
+            let valid = mask
+                .ok_or_else(|| candle_core::Error::Msg("PatchTST 插补任务缺少有效掩码".into()))?;
             let valid_f = valid.to_dtype(DType::F32)?;
             let count = valid_f.sum_keepdim(1)?;
             let counts = count.to_vec3::<f32>()?;
@@ -306,7 +325,10 @@ impl PatchTST {
         let (_, patch_num, d_model) = enc_out.dims3()?;
         let actual_nf = d_model * patch_num;
         if actual_nf != self.head_nf {
-            candle_core::bail!("head_width_mismatch: actual {actual_nf}, expected {}", self.head_nf)
+            candle_core::bail!(
+                "head_width_mismatch: actual {actual_nf}, expected {}",
+                self.head_nf
+            )
         }
         let reshaped = enc_out
             .reshape((batch, n_vars, patch_num, d_model))?
@@ -323,7 +345,10 @@ impl PatchTST {
                 opts.replay.as_deref_mut(),
             )?;
             let all_flat = dropped.reshape((batch, n_vars * actual_nf))?;
-            let proj = self.projection.as_ref().expect("classification has projection");
+            let proj = self
+                .projection
+                .as_ref()
+                .expect("classification has projection");
             let out = proj.forward(&all_flat)?;
             let out = if let Some(cap) = opts.capture.as_deref_mut() {
                 cap.record_layer("projection", &out)?

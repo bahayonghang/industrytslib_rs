@@ -301,8 +301,7 @@ pub mod calibrated {
             if n_feat != 2 || spec.design.iter().any(|row| row.len() != n_feat) {
                 return Err(err("design", "标定响应特征列数须为 2"));
             }
-            let hist_rows: Vec<Vec<f64>> =
-                spec.history_samples.iter().map(|&v| vec![v]).collect();
+            let hist_rows: Vec<Vec<f64>> = spec.history_samples.iter().map(|&v| vec![v]).collect();
             let std = Standardize::fit(&hist_rows, spec.fit_range, ctx)?;
             let history = (spec.history_samples[spec.history_index] - std.mean[0]) / std.scale[0];
 
@@ -449,7 +448,14 @@ pub mod calibrated {
         ctx: &RunContext,
     ) -> Result<CurveDecisionOutput, Error> {
         let decoded = decode_curve(kind, cfg, theta, current, lower, upper)?;
-        let projected = project_curve(&decoded.curve, lower, upper, Some(history), current, envelope)?;
+        let projected = project_curve(
+            &decoded.curve,
+            lower,
+            upper,
+            Some(history),
+            current,
+            envelope,
+        )?;
         let plan = build_dispatch_plan(&projected.curve, current, cfg)?;
         let limits = &cfg.dispatch_max_block_jump_per_var;
         let mut scored_curve = plan.dense_curve.clone();
@@ -542,12 +548,7 @@ pub mod calibrated {
         score_output.work.generations = Some(0);
 
         let denom = (horizon * n_vars) as f64;
-        let tracking = score_output
-            .prediction
-            .iter()
-            .flatten()
-            .sum::<f64>()
-            / denom;
+        let tracking = score_output.prediction.iter().flatten().sum::<f64>() / denom;
         let quality = score_output.cv.iter().flatten().sum::<f64>() / denom;
         let movement = scored_curve
             .iter()

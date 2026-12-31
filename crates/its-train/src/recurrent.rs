@@ -63,14 +63,22 @@ fn tensor_err(origin: &str, err: candle_core::Error) -> RecurrentError {
 /// 前 `train_end` 点的总体均值与总体标准差（`pstdev`，分母为 `n`），用 `f64` 计算以对齐 Python `statistics`。
 pub fn population_mean_std(values: &[f64]) -> Result<(f64, f64), RecurrentError> {
     if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
-        return Err(cfg_err("recurrent_train", "values", "训练段必须非空且全为有限值"));
+        return Err(cfg_err(
+            "recurrent_train",
+            "values",
+            "训练段必须非空且全为有限值",
+        ));
     }
     let n = values.len() as f64;
     let mean = values.iter().sum::<f64>() / n;
     let var = values.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
     let scale = var.sqrt();
     if !scale.is_finite() || scale == 0.0 {
-        return Err(cfg_err("recurrent_train", "values", "训练段没有可用的标准差"));
+        return Err(cfg_err(
+            "recurrent_train",
+            "values",
+            "训练段没有可用的标准差",
+        ));
     }
     Ok((mean, scale))
 }
@@ -85,7 +93,11 @@ fn build_windows_and_targets(
         return Err(cfg_err(origin, "values", "需要连续 64 分钟的有限单通道值"));
     }
     if history_length != 5 {
-        return Err(cfg_err(origin, "history_length", "仅支持 history_length = 5"));
+        return Err(cfg_err(
+            origin,
+            "history_length",
+            "仅支持 history_length = 5",
+        ));
     }
     // channels[j] = [series[j], series[j+1], series[j+2]]（滞后 [2, 1, 0]）。
     let n_ch = series.len() - 2; // 62
@@ -141,8 +153,13 @@ fn evaluate_split(
     }
     let first = starts[0];
     let last = *starts.last().unwrap();
-    if first < 7 || last - first + 1 != starts.len() || starts.windows(2).any(|w| w[1] != w[0] + 1) {
-        return Err(cfg_err(origin, "target_starts", "评估起点必须连续且不小于 7"));
+    if first < 7 || last - first + 1 != starts.len() || starts.windows(2).any(|w| w[1] != w[0] + 1)
+    {
+        return Err(cfg_err(
+            origin,
+            "target_starts",
+            "评估起点必须连续且不小于 7",
+        ));
     }
     let x = windows
         .narrow(0, first - 7, starts.len())
@@ -194,9 +211,16 @@ pub fn train_synthetic(
 ) -> Result<TrainTrace, RecurrentError> {
     ctx.check()?;
     let origin = model.kind().id();
-    if cfg.split != [0, 48, 56, 64] || cfg.lags != [2, 1, 0] || cfg.batch_size == 0 || cfg.epochs == 0
+    if cfg.split != [0, 48, 56, 64]
+        || cfg.lags != [2, 1, 0]
+        || cfg.batch_size == 0
+        || cfg.epochs == 0
     {
-        return Err(cfg_err(origin, "config", "训练划分、滞后、轮数或批次配置不符"));
+        return Err(cfg_err(
+            origin,
+            "config",
+            "训练划分、滞后、轮数或批次配置不符",
+        ));
     }
     if !cfg.lr.is_finite() || cfg.lr <= 0.0 {
         return Err(cfg_err(origin, "optimizer.lr", "SGD 学习率必须为有限正数"));
@@ -212,7 +236,10 @@ pub fn train_synthetic(
         return Err(cfg_err(
             origin,
             "dropout_masks",
-            format!("需要 {total_steps} 组 dropout 掩码，收到 {}", dropout_masks.len()),
+            format!(
+                "需要 {total_steps} 组 dropout 掩码，收到 {}",
+                dropout_masks.len()
+            ),
         ));
     }
 
@@ -240,7 +267,11 @@ pub fn train_synthetic(
             let start = chunk[0];
             let count = chunk.len();
             if chunk.windows(2).any(|w| w[1] != w[0] + 1) || start < 7 {
-                return Err(cfg_err(origin, "target_starts.train", "训练批次起点必须连续且不小于 7"));
+                return Err(cfg_err(
+                    origin,
+                    "target_starts.train",
+                    "训练批次起点必须连续且不小于 7",
+                ));
             }
             let x = windows
                 .narrow(0, start - 7, count)
@@ -255,7 +286,8 @@ pub fn train_synthetic(
             let prediction =
                 model.forward_train(x_var.as_tensor(), None, &dropout_masks[step_idx], ctx)?;
             step_idx += 1;
-            let loss = candle_nn::loss::mse(&prediction, &target).map_err(|e| tensor_err(origin, e))?;
+            let loss =
+                candle_nn::loss::mse(&prediction, &target).map_err(|e| tensor_err(origin, e))?;
             let loss_val = loss.to_scalar::<f32>().map_err(|e| tensor_err(origin, e))?;
             if !loss_val.is_finite() {
                 return Err(RecurrentError::new(
@@ -344,9 +376,8 @@ pub fn train_synthetic(
     )?;
 
     // 真实落盘 safetensors 检查点并执行 strict=True 重载验证。
-    let tmp = tempfile::tempdir().map_err(|e| {
-        RecurrentError::new(ErrorKind::Io, "checkpoint", origin, e.to_string())
-    })?;
+    let tmp = tempfile::tempdir()
+        .map_err(|e| RecurrentError::new(ErrorKind::Io, "checkpoint", origin, e.to_string()))?;
     let ckpt_path = tmp.path().join("best.safetensors");
     best.save_checkpoint(&ckpt_path)?;
     let kind = model.kind();
@@ -371,9 +402,8 @@ pub fn train_synthetic(
     }
 
     // 删除 missing_key 后严格重载必须拒绝并报不兼容错误。
-    let raw_bytes = std::fs::read(&ckpt_path).map_err(|e| {
-        RecurrentError::new(ErrorKind::Io, "checkpoint", origin, e.to_string())
-    })?;
+    let raw_bytes = std::fs::read(&ckpt_path)
+        .map_err(|e| RecurrentError::new(ErrorKind::Io, "checkpoint", origin, e.to_string()))?;
     let mut corrupt = decode_named_safetensors(&raw_bytes, origin)?;
     if corrupt.remove(missing_key).is_none() {
         return Err(cfg_err(
@@ -383,22 +413,19 @@ pub fn train_synthetic(
         ));
     }
     let corrupt_bytes = encode_named_safetensors(&corrupt, origin)?;
-    let incompatible_checkpoint = match RecurrentModel::decode_safetensors_strict(
-        kind,
-        model_cfg,
-        &corrupt_bytes,
-    ) {
-        Ok(_) => {
-            return Err(RecurrentError::new(
-                ErrorKind::IncompatibleCheckpoint,
-                "checkpoint",
-                origin,
-                "缺键检查点未被严格重载拒绝",
-            ));
-        }
-        Err(err) if err.kind == ErrorKind::IncompatibleCheckpoint => err.python_error_name(),
-        Err(err) => return Err(err),
-    };
+    let incompatible_checkpoint =
+        match RecurrentModel::decode_safetensors_strict(kind, model_cfg, &corrupt_bytes) {
+            Ok(_) => {
+                return Err(RecurrentError::new(
+                    ErrorKind::IncompatibleCheckpoint,
+                    "checkpoint",
+                    origin,
+                    "缺键检查点未被严格重载拒绝",
+                ));
+            }
+            Err(err) if err.kind == ErrorKind::IncompatibleCheckpoint => err.python_error_name(),
+            Err(err) => return Err(err),
+        };
 
     Ok(TrainTrace {
         mean,

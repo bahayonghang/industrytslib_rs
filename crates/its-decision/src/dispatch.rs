@@ -99,13 +99,19 @@ pub fn project_curve(
         }
         let band = envelope.variables[v].max_abs_delta_from_recent_mean;
         if !band.is_finite() || band < 0.0 {
-            return Err(err("max_abs_delta_from_recent_mean", "包络带宽须为非负有限数"));
+            return Err(err(
+                "max_abs_delta_from_recent_mean",
+                "包络带宽须为非负有限数",
+            ));
         }
     }
 
     let recent_mean: Vec<f64> = if let Some(hist) = history {
         if hist.is_empty() || envelope.baseline_window_points == 0 {
-            return Err(err("history", "历史窗口不能为空且 baseline_window_points 须大于 0"));
+            return Err(err(
+                "history",
+                "历史窗口不能为空且 baseline_window_points 须大于 0",
+            ));
         }
         let start = hist.len().saturating_sub(envelope.baseline_window_points);
         let slice = &hist[start..];
@@ -147,7 +153,10 @@ pub fn project_curve(
 
     if envelope.projection_mode == "clip_then_smooth" && envelope.terminal_window_points > 1 {
         if envelope.terminal_target_policy != "candidate_terminal" {
-            return Err(err("terminal_target_policy", "仅支持 candidate_terminal 终端策略"));
+            return Err(err(
+                "terminal_target_policy",
+                "仅支持 candidate_terminal 终端策略",
+            ));
         }
         let tw = envelope.terminal_window_points.min(horizon);
         if tw > 1 {
@@ -194,7 +203,10 @@ pub fn build_dispatch_plan(
     let n_vars = current.len();
     let n_blocks = cfg.action_block_count;
     if horizon == 0 || n_vars == 0 || n_blocks == 0 || n_blocks > horizon {
-        return Err(err("action_block_count", "预测步长、变量数与分块数必须合法"));
+        return Err(err(
+            "action_block_count",
+            "预测步长、变量数与分块数必须合法",
+        ));
     }
     if cfg.dispatch_max_block_jump_per_var.len() != n_vars
         || cfg

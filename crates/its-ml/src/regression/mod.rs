@@ -123,7 +123,12 @@ pub struct Matrix<'a> {
 }
 
 impl<'a> Matrix<'a> {
-    pub fn new(data: &'a [f64], cols: usize, origin: &str, ctx: &RunContext) -> Result<Self, Error> {
+    pub fn new(
+        data: &'a [f64],
+        cols: usize,
+        origin: &str,
+        ctx: &RunContext,
+    ) -> Result<Self, Error> {
         ctx.check()?;
         if cols == 0 || data.is_empty() || !data.len().is_multiple_of(cols) {
             return Err(invalid("shape", origin, "矩阵行列必须非空，且每行等长"));

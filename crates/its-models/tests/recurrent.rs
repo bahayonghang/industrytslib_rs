@@ -13,7 +13,9 @@ fn t(vals: Vec<f32>, shape: &[usize]) -> Tensor {
 }
 
 fn fill(n: usize, seed: f32) -> Vec<f32> {
-    (0..n).map(|i| ((i as f32 * 0.23 + seed).sin()) * 0.3).collect()
+    (0..n)
+        .map(|i| ((i as f32 * 0.23 + seed).sin()) * 0.3)
+        .collect()
 }
 
 fn linear_params(seq_len: usize, pred_len: usize) -> NamedTensors {
@@ -36,7 +38,10 @@ fn lstm_params(prefix: &str, in_dim: usize, hidden: usize, layers: usize) -> Nam
         );
         m.insert(
             format!("{prefix}weight_hh_l{l}"),
-            t(fill(4 * hidden * hidden, 0.2 + l as f32), &[4 * hidden, hidden]),
+            t(
+                fill(4 * hidden * hidden, 0.2 + l as f32),
+                &[4 * hidden, hidden],
+            ),
         );
         m.insert(
             format!("{prefix}bias_ih_l{l}"),
@@ -53,10 +58,7 @@ fn lstm_params(prefix: &str, in_dim: usize, hidden: usize, layers: usize) -> Nam
 #[test]
 fn bare_lstm_alias_and_cross_category_guards() {
     assert_eq!(resolve_model("LSTM").unwrap(), ModelKind::VanillaLstm);
-    assert_eq!(
-        resolve_model("VanillaLSTM").unwrap().id(),
-        VANILLA_LSTM_ID
-    );
+    assert_eq!(resolve_model("VanillaLSTM").unwrap().id(), VANILLA_LSTM_ID);
     assert_eq!(
         resolve_model("Forecasting_LSTM").unwrap().id(),
         FORECASTING_LSTM_ID
@@ -95,9 +97,8 @@ fn bare_lstm_alias_and_cross_category_guards() {
         bidirectional: None,
         task_name: Some("short_term_forecast".into()),
     });
-    let err =
-        RecurrentModel::from_named(ModelKind::VanillaLstm, wrong_sensor, BTreeMap::new())
-            .unwrap_err();
+    let err = RecurrentModel::from_named(ModelKind::VanillaLstm, wrong_sensor, BTreeMap::new())
+        .unwrap_err();
     assert_eq!(err.python_error_name(), "TypeError");
 }
 

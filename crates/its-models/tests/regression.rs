@@ -16,7 +16,9 @@ use its_models::regression::{
 #[test]
 fn package_roundtrip_rejects_column_reorder_and_tampering() {
     let ctx = RunContext::new(4 << 20, None);
-    let raw: Vec<f64> = (0..64).map(|i| 1.5 + (i as f64) * 0.1 + (i as f64 * 0.5).sin()).collect();
+    let raw: Vec<f64> = (0..64)
+        .map(|i| 1.5 + (i as f64) * 0.1 + (i as f64 * 0.5).sin())
+        .collect();
     let std = Standardize1D::fit(&raw, [0, 47], LINEAR_ID, &ctx).unwrap();
     let train: Vec<usize> = (6..47).collect();
     let (x, x_cols, y, y_cols) = build_windows(&raw, &train, 6, 2, std.mean, std.scale).unwrap();
@@ -74,7 +76,9 @@ fn cross_process_export_and_reload_for_all_models() {
     assert!(bin.is_file(), "缺少示例可执行文件：{}", bin.display());
     // Ensure all 6 package types round-trip cleanly via direct API & cross-process for Linear + PLS
     let ctx = RunContext::new(4 << 20, None);
-    let raw: Vec<f64> = (0..64).map(|i| 2.0 + (i as f64) * 0.05 + (i as f64 * 0.4).cos()).collect();
+    let raw: Vec<f64> = (0..64)
+        .map(|i| 2.0 + (i as f64) * 0.05 + (i as f64 * 0.4).cos())
+        .collect();
 
     // Regularized
     let train: Vec<usize> = (12..48).collect();
@@ -111,7 +115,14 @@ fn cross_process_export_and_reload_for_all_models() {
         model: rmodel,
     };
     rwrap.save(&rpkg, "lasso-v1").unwrap();
-    let rloaded = RegularizedRegressionModel::load(&rpkg, "MLTrainer:regressor:Lasso", vec!["value".to_owned()], &rstruct, &ctx).unwrap();
+    let rloaded = RegularizedRegressionModel::load(
+        &rpkg,
+        "MLTrainer:regressor:Lasso",
+        vec!["value".to_owned()],
+        &rstruct,
+        &ctx,
+    )
+    .unwrap();
     assert_eq!(rloaded.model.coefficients(), rwrap.model.coefficients());
 
     // KNN
@@ -239,7 +250,11 @@ fn cross_process_export_and_reload_for_all_models() {
         .write_all(&serde_json::to_vec(&req).unwrap())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["prediction"].as_array().unwrap().len(), 8);
 }

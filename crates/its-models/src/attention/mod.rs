@@ -251,7 +251,11 @@ impl AttentionModel {
         )
     }
 
-    pub fn forward(&mut self, inputs: ForwardInputs<'_>, opts: &mut ForwardOptions<'_>) -> Result<Tensor> {
+    pub fn forward(
+        &mut self,
+        inputs: ForwardInputs<'_>,
+        opts: &mut ForwardOptions<'_>,
+    ) -> Result<Tensor> {
         match self {
             Self::Transformer(m) => m.forward(
                 inputs.x_enc,
@@ -265,7 +269,11 @@ impl AttentionModel {
         }
     }
 
-    pub fn forward_eval(&self, inputs: ForwardInputs<'_>, opts: &mut ForwardOptions<'_>) -> Result<Tensor> {
+    pub fn forward_eval(
+        &self,
+        inputs: ForwardInputs<'_>,
+        opts: &mut ForwardOptions<'_>,
+    ) -> Result<Tensor> {
         match self {
             Self::Transformer(m) => m.forward_eval(
                 inputs.x_enc,
@@ -394,9 +402,19 @@ pub(crate) fn reg_linear(
     in_dim: usize,
     has_bias: bool,
 ) -> Result<LinearParams> {
-    let weight = reg_param(params, order, &format!("{prefix}.weight"), &[out_dim, in_dim])?;
+    let weight = reg_param(
+        params,
+        order,
+        &format!("{prefix}.weight"),
+        &[out_dim, in_dim],
+    )?;
     let bias = if has_bias {
-        Some(reg_param(params, order, &format!("{prefix}.bias"), &[out_dim])?)
+        Some(reg_param(
+            params,
+            order,
+            &format!("{prefix}.bias"),
+            &[out_dim],
+        )?)
     } else {
         None
     };
@@ -423,9 +441,19 @@ pub(crate) fn build_encoder_layer(
         n_heads,
         dropout,
     )?;
-    let conv1_weight = reg_param(params, order, &format!("{prefix}.conv1.weight"), &[d_ff, d_model, 1])?;
+    let conv1_weight = reg_param(
+        params,
+        order,
+        &format!("{prefix}.conv1.weight"),
+        &[d_ff, d_model, 1],
+    )?;
     let conv1_bias = reg_param(params, order, &format!("{prefix}.conv1.bias"), &[d_ff])?;
-    let conv2_weight = reg_param(params, order, &format!("{prefix}.conv2.weight"), &[d_model, d_ff, 1])?;
+    let conv2_weight = reg_param(
+        params,
+        order,
+        &format!("{prefix}.conv2.weight"),
+        &[d_model, d_ff, 1],
+    )?;
     let conv2_bias = reg_param(params, order, &format!("{prefix}.conv2.bias"), &[d_model])?;
     let norm1 = its_nn::attention::LayerNorm {
         weight: reg_param(params, order, &format!("{prefix}.norm1.weight"), &[d_model])?,
@@ -480,9 +508,19 @@ pub(crate) fn build_decoder_layer(
         n_heads,
         dropout,
     )?;
-    let conv1_weight = reg_param(params, order, &format!("{prefix}.conv1.weight"), &[d_ff, d_model, 1])?;
+    let conv1_weight = reg_param(
+        params,
+        order,
+        &format!("{prefix}.conv1.weight"),
+        &[d_ff, d_model, 1],
+    )?;
     let conv1_bias = reg_param(params, order, &format!("{prefix}.conv1.bias"), &[d_ff])?;
-    let conv2_weight = reg_param(params, order, &format!("{prefix}.conv2.weight"), &[d_model, d_ff, 1])?;
+    let conv2_weight = reg_param(
+        params,
+        order,
+        &format!("{prefix}.conv2.weight"),
+        &[d_model, d_ff, 1],
+    )?;
     let conv2_bias = reg_param(params, order, &format!("{prefix}.conv2.bias"), &[d_model])?;
     let norm1 = its_nn::attention::LayerNorm {
         weight: reg_param(params, order, &format!("{prefix}.norm1.weight"), &[d_model])?,
@@ -526,10 +564,38 @@ fn build_attention_layer(
 ) -> Result<its_nn::attention::AttentionLayer> {
     let head_dim = d_model / n_heads;
     let d_proj = head_dim * n_heads;
-    let query_projection = reg_linear(params, order, &format!("{prefix}.query_projection"), d_proj, d_model, true)?;
-    let key_projection = reg_linear(params, order, &format!("{prefix}.key_projection"), d_proj, d_model, true)?;
-    let value_projection = reg_linear(params, order, &format!("{prefix}.value_projection"), d_proj, d_model, true)?;
-    let out_projection = reg_linear(params, order, &format!("{prefix}.out_projection"), d_model, d_proj, true)?;
+    let query_projection = reg_linear(
+        params,
+        order,
+        &format!("{prefix}.query_projection"),
+        d_proj,
+        d_model,
+        true,
+    )?;
+    let key_projection = reg_linear(
+        params,
+        order,
+        &format!("{prefix}.key_projection"),
+        d_proj,
+        d_model,
+        true,
+    )?;
+    let value_projection = reg_linear(
+        params,
+        order,
+        &format!("{prefix}.value_projection"),
+        d_proj,
+        d_model,
+        true,
+    )?;
+    let out_projection = reg_linear(
+        params,
+        order,
+        &format!("{prefix}.out_projection"),
+        d_model,
+        d_proj,
+        true,
+    )?;
     Ok(its_nn::attention::AttentionLayer {
         inner_attention: its_nn::attention::FullAttention {
             layer_name: prefix.to_owned(),

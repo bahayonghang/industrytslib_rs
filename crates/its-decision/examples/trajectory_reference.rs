@@ -12,9 +12,7 @@ use its_decision::decision::{
     ScoreOutput,
 };
 use its_decision::dispatch::{EnvelopeConfig, EnvelopeVariable, MotionReport};
-use its_decision::parameterization::{
-    BasisKind, ID_FIXED_BASIS, ID_NURBS, ParameterizationConfig,
-};
+use its_decision::parameterization::{BasisKind, ID_FIXED_BASIS, ID_NURBS, ParameterizationConfig};
 use its_decision::tracking::{
     ID_VIRTUAL_TRACKING, TrackingConfig, TrackingRequest, build_history_target,
     plan_virtual_tracking,
@@ -65,7 +63,10 @@ fn vec_f64(v: &Value, key: &str) -> Result<Vec<f64>> {
         .as_array()
         .ok_or_else(|| format!("字段须为数组：{key}"))?;
     arr.iter()
-        .map(|x| x.as_f64().ok_or_else(|| format!("数组元素须为数字：{key}").into()))
+        .map(|x| {
+            x.as_f64()
+                .ok_or_else(|| format!("数组元素须为数字：{key}").into())
+        })
         .collect()
 }
 
@@ -79,7 +80,10 @@ fn mat_f64(v: &Value, key: &str) -> Result<Vec<Vec<f64>>> {
                 .ok_or_else(|| format!("行须为数组：{key}").into())
                 .and_then(|cols| {
                     cols.iter()
-                        .map(|x| x.as_f64().ok_or_else(|| format!("元素须为数字：{key}").into()))
+                        .map(|x| {
+                            x.as_f64()
+                                .ok_or_else(|| format!("元素须为数字：{key}").into())
+                        })
                         .collect()
                 })
         })
@@ -176,7 +180,11 @@ fn parse_curve_config(v: &Value) -> Result<ParameterizationConfig> {
     })
 }
 
-fn insert_score_and_motion(map: &mut Map<String, Value>, score: &ScoreOutput, motion: &MotionReport) {
+fn insert_score_and_motion(
+    map: &mut Map<String, Value>,
+    score: &ScoreOutput,
+    motion: &MotionReport,
+) {
     map.insert("history".to_owned(), json!(score.history));
     map.insert("coefficients".to_owned(), json!(score.coefficients));
     map.insert("prediction".to_owned(), json!(score.prediction));
@@ -188,7 +196,10 @@ fn insert_score_and_motion(map: &mut Map<String, Value>, score: &ScoreOutput, mo
     let mut work = Map::new();
     work.insert("model_calls".to_owned(), json!(score.work.model_calls));
     work.insert("model_rows".to_owned(), json!(score.work.model_rows));
-    work.insert("candidate_events".to_owned(), json!(score.work.candidate_events));
+    work.insert(
+        "candidate_events".to_owned(),
+        json!(score.work.candidate_events),
+    );
     if let Some(v) = score.work.baseline_rows {
         work.insert("baseline_rows".to_owned(), json!(v));
     }
@@ -210,7 +221,10 @@ fn insert_score_and_motion(map: &mut Map<String, Value>, score: &ScoreOutput, mo
         .collect();
     map.insert("step_delta".to_owned(), json!(motion.step_delta));
     map.insert("violations".to_owned(), Value::Array(violations));
-    map.insert("dispatched_cv_rate_cost".to_owned(), json!(motion.rate_cost));
+    map.insert(
+        "dispatched_cv_rate_cost".to_owned(),
+        json!(motion.rate_cost),
+    );
     map.insert(
         "dispatched_cv_curvature_cost".to_owned(),
         json!(motion.curvature_cost),
@@ -285,10 +299,22 @@ fn run_curve(inputs: &Value, ctx: &RunContext) -> Result<Value> {
         json!(out.decoded.effective_parameter_dim),
     );
     map.insert("degree".to_owned(), json!(out.decoded.degree));
-    map.insert("parameter_lower".to_owned(), json!(out.decoded.parameter_lower));
-    map.insert("parameter_upper".to_owned(), json!(out.decoded.parameter_upper));
-    map.insert("repaired_theta".to_owned(), json!(out.decoded.repaired_theta));
-    map.insert("control_points".to_owned(), json!(out.decoded.control_points));
+    map.insert(
+        "parameter_lower".to_owned(),
+        json!(out.decoded.parameter_lower),
+    );
+    map.insert(
+        "parameter_upper".to_owned(),
+        json!(out.decoded.parameter_upper),
+    );
+    map.insert(
+        "repaired_theta".to_owned(),
+        json!(out.decoded.repaired_theta),
+    );
+    map.insert(
+        "control_points".to_owned(),
+        json!(out.decoded.control_points),
+    );
     map.insert("weights".to_owned(), json!(out.decoded.weights));
     map.insert("decoded_curve".to_owned(), json!(out.decoded.full_curve));
     map.insert(
@@ -427,10 +453,7 @@ fn run_tracking(inputs: &Value) -> Result<Value> {
         direction_memory_ratio: f64_v(cfg_v, "direction_memory_ratio")?,
         curve_penalty_weight: f64_v(cfg_v, "curve_penalty_weight")?,
         curve_penalty_hard_threshold: f64_v(cfg_v, "curve_penalty_hard_threshold")?,
-        invalid_command_ratio_hard_threshold: f64_v(
-            cfg_v,
-            "invalid_command_ratio_hard_threshold",
-        )?,
+        invalid_command_ratio_hard_threshold: f64_v(cfg_v, "invalid_command_ratio_hard_threshold")?,
         hysteresis_flip_hard_threshold: f64_v(cfg_v, "hysteresis_flip_hard_threshold")?,
         direction_memory_breach_hard_threshold: f64_v(
             cfg_v,

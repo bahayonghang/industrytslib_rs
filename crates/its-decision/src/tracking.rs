@@ -79,7 +79,10 @@ pub fn build_history_target(
     horizon: usize,
 ) -> Result<Vec<Vec<f64>>, Error> {
     if current_cv.is_empty() || history_samples.is_empty() || horizon == 0 {
-        return Err(err("history_samples", "历史样本、当前 CV 或预测步长不能为空"));
+        return Err(err(
+            "history_samples",
+            "历史样本、当前 CV 或预测步长不能为空",
+        ));
     }
     if history_samples.iter().any(|x| !x.is_finite()) {
         return Err(err("history_samples", "历史样本必须全部有限"));
@@ -247,7 +250,8 @@ pub fn plan_virtual_tracking(req: &TrackingRequest) -> Result<TrackingOutput, Er
                         dmb_step += excess / mv_span[m];
                     }
                 }
-                let e_m = (prev_mv[m] + d_eff).clamp(req.mv_lower_bounds[m], req.mv_upper_bounds[m]);
+                let e_m =
+                    (prev_mv[m] + d_eff).clamp(req.mv_lower_bounds[m], req.mv_upper_bounds[m]);
                 let actual_d = e_m - prev_mv[m];
                 if last_sign[m] != 0 && d_cmd * (last_sign[m] as f64) < 0.0 && d_cmd.abs() > hyst[m]
                 {
@@ -267,7 +271,9 @@ pub fn plan_virtual_tracking(req: &TrackingRequest) -> Result<TrackingOutput, Er
             let d_u: Vec<f64> = (0..n_mv).map(|m| eff[m] - prev_mv[m]).collect();
             let d_cv = matvec(&req.mv_to_cv_matrix, &d_u);
             y_iter = (0..n_cv)
-                .map(|c| (prev_cv[c] + d_cv[c]).clamp(req.cv_lower_bounds[c], req.cv_upper_bounds[c]))
+                .map(|c| {
+                    (prev_cv[c] + d_cv[c]).clamp(req.cv_lower_bounds[c], req.cv_upper_bounds[c])
+                })
                 .collect();
             let err_vec: Vec<f64> = (0..n_cv)
                 .map(|c| (y_iter[c] - target_step[c]).abs() / cv_span[c])
@@ -329,7 +335,11 @@ pub fn plan_virtual_tracking(req: &TrackingRequest) -> Result<TrackingOutput, Er
     let curve_penalty = tracking_error.iter().flatten().sum::<f64>() / (steps * n_cv) as f64;
 
     let checks = [
-        ("curve_penalty", curve_penalty, cfg.curve_penalty_hard_threshold),
+        (
+            "curve_penalty",
+            curve_penalty,
+            cfg.curve_penalty_hard_threshold,
+        ),
         (
             "invalid_command_ratio",
             invalid_command_ratio,

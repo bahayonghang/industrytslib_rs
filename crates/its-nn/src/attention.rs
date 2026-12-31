@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use candle_core::{CpuStorage, DType, Device, Result, Storage, Tensor, D};
+use candle_core::{CpuStorage, D, DType, Device, Result, Storage, Tensor};
 
 #[derive(Debug, Clone)]
 pub struct DropoutMask {
@@ -410,7 +410,10 @@ impl BatchNorm1d {
             if n <= 1 {
                 candle_core::bail!("BatchNorm1d 训练态需要 B*L > 1，实际 {n}")
             }
-            let mean = x.sum_keepdim(0)?.sum_keepdim(2)?.affine(1.0 / n as f64, 0.0)?;
+            let mean = x
+                .sum_keepdim(0)?
+                .sum_keepdim(2)?
+                .affine(1.0 / n as f64, 0.0)?;
             let diff = x.broadcast_sub(&mean)?;
             let sq_sum = diff.sqr()?.sum_keepdim(0)?.sum_keepdim(2)?;
             let var_biased = sq_sum.affine(1.0 / n as f64, 0.0)?;
@@ -525,7 +528,13 @@ impl DataEmbedding {
             None => val.broadcast_add(&pos)?,
         };
         let drop_name = format!("{}.dropout", self.name);
-        let out = apply_dropout(&sum, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let out = apply_dropout(
+            &sum,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let out = if let Some(cap) = opts.capture.as_deref_mut() {
             cap.record_layer(self.name.clone(), &out)?
         } else {
@@ -559,7 +568,13 @@ impl DataEmbeddingInverted {
         }
         let emb = self.value_embedding.forward(&tokens)?;
         let drop_name = format!("{}.dropout", self.name);
-        let out = apply_dropout(&emb, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let out = apply_dropout(
+            &emb,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let out = if let Some(cap) = opts.capture.as_deref_mut() {
             cap.record_layer(self.name.clone(), &out)?
         } else {
@@ -582,11 +597,7 @@ pub struct PatchEmbedding {
 
 impl PatchEmbedding {
     /// 输入 `[B, N, L]`，返回 `(embedded [B*N, patch_num, d_model], n_vars)`。
-    pub fn forward(
-        &self,
-        x: &Tensor,
-        opts: &mut ForwardOptions<'_>,
-    ) -> Result<(Tensor, usize)> {
+    pub fn forward(&self, x: &Tensor, opts: &mut ForwardOptions<'_>) -> Result<(Tensor, usize)> {
         let (batch, n_vars, _) = x.dims3()?;
         let padded = if opts.zero_padding_control {
             zero_pad_right(x, self.padding)?
@@ -603,14 +614,25 @@ impl PatchEmbedding {
         if patch_num > self.pe.dim(1)? {
             candle_core::bail!("patch 数 {patch_num} 超过位置表容量 {}", self.pe.dim(1)?)
         }
-        let patches = patches4.contiguous()?.reshape((batch * n_vars, patch_num, patch_len))?;
+        let patches = patches4
+            .contiguous()?
+            .reshape((batch * n_vars, patch_num, patch_len))?;
         if let Some(cap) = opts.capture.as_deref_mut() {
             cap.patches = Some(patches.clone());
         }
         let pos = self.pe.narrow(1, 0, patch_num)?;
-        let encoded = self.value_embedding.forward(&patches)?.broadcast_add(&pos)?;
+        let encoded = self
+            .value_embedding
+            .forward(&patches)?
+            .broadcast_add(&pos)?;
         let drop_name = format!("{}.dropout", self.name);
-        let out = apply_dropout(&encoded, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let out = apply_dropout(
+            &encoded,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let out = if let Some(cap) = opts.capture.as_deref_mut() {
             cap.record_layer(self.name.clone(), &out)?
         } else {
@@ -659,7 +681,13 @@ impl FullAttention {
         }
         let inner_name = format!("{}.inner_attention", self.layer_name);
         let drop_name = format!("{inner_name}.dropout");
-        let attn_d = apply_dropout(&attn, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let attn_d = apply_dropout(
+            &attn,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         // [B, H, L, S] x [B, H, S, D] -> [B, H, L, D] -> [B, L, H, D]
         let v = values.permute((0, 2, 1, 3))?.contiguous()?;
         let out = attn_d
@@ -739,11 +767,27 @@ impl EncoderLayer {
             opts.replay.as_deref_mut(),
         )?)?;
         let x = self.norm1.forward(&x)?;
-        let y = conv1d_k1(&x.transpose(1, 2)?, &self.conv1_weight, Some(&self.conv1_bias))?;
+        let y = conv1d_k1(
+            &x.transpose(1, 2)?,
+            &self.conv1_weight,
+            Some(&self.conv1_bias),
+        )?;
         let y = apply_activation(&y, &self.activation)?;
-        let y = apply_dropout(&y, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let y = apply_dropout(
+            &y,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let y = conv1d_k1(&y, &self.conv2_weight, Some(&self.conv2_bias))?.transpose(1, 2)?;
-        let y = apply_dropout(&y, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let y = apply_dropout(
+            &y,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let out = self.norm2.forward(&x.add(&y)?)?;
         let out = if let Some(cap) = opts.capture.as_deref_mut() {
             cap.record_layer(self.name.clone(), &out)?
@@ -796,11 +840,27 @@ impl DecoderLayer {
             opts.replay.as_deref_mut(),
         )?)?;
         let x = self.norm2.forward(&x)?;
-        let y = conv1d_k1(&x.transpose(1, 2)?, &self.conv1_weight, Some(&self.conv1_bias))?;
+        let y = conv1d_k1(
+            &x.transpose(1, 2)?,
+            &self.conv1_weight,
+            Some(&self.conv1_bias),
+        )?;
         let y = apply_activation(&y, &self.activation)?;
-        let y = apply_dropout(&y, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let y = apply_dropout(
+            &y,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let y = conv1d_k1(&y, &self.conv2_weight, Some(&self.conv2_bias))?.transpose(1, 2)?;
-        let y = apply_dropout(&y, self.dropout, opts.train, &drop_name, opts.replay.as_deref_mut())?;
+        let y = apply_dropout(
+            &y,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
         let out = self.norm3.forward(&x.add(&y)?)?;
         let out = if let Some(cap) = opts.capture.as_deref_mut() {
             cap.record_layer(self.name.clone(), &out)?

@@ -326,7 +326,10 @@ fn build_folds(inputs: &Inputs, task: Task) -> Result<(f32, f32, [FoldData; 3]),
                     }
                     let y_start = origin - label_len;
                     let y_end = origin + pred_len;
-                    for (z_row, m_row) in z[y_start..y_end].iter().zip(&inputs.time_marks[y_start..y_end]) {
+                    for (z_row, m_row) in z[y_start..y_end]
+                        .iter()
+                        .zip(&inputs.time_marks[y_start..y_end])
+                    {
                         ys.extend_from_slice(z_row);
                         yms.extend_from_slice(m_row);
                     }
@@ -431,9 +434,7 @@ fn build_folds(inputs: &Inputs, task: Task) -> Result<(f32, f32, [FoldData; 3]),
                         xs.extend_from_slice(&z[s + t]);
                     }
                 }
-                if is_test
-                    && let Some(spike) = &inputs.spike
-                {
+                if is_test && let Some(spike) = &inputs.spike {
                     let ch = if spike.channel < 0 {
                         (n_ch as isize + spike.channel) as usize
                     } else {
@@ -720,11 +721,7 @@ fn evaluate_predictions(
                 candle_core::bail!("测试预测长度 {} 与目标 {} 不符", preds.len(), target.len())
             }
             let n = preds.len() as f32;
-            let abs_sum: f32 = preds
-                .iter()
-                .zip(target)
-                .map(|(p, t)| (p - t).abs())
-                .sum();
+            let abs_sum: f32 = preds.iter().zip(target).map(|(p, t)| (p - t).abs()).sum();
             let sq_sum: f32 = preds
                 .iter()
                 .zip(target)
@@ -967,15 +964,15 @@ fn run_forecast_probe(
             let wm = model.forward_eval(ForwardInputs::enc_only(&x), &mut o)?;
             out.insert("without_marks".into(), tensor_to_json(&wm)?);
 
-            let alt_stride = probe
-                .alternate_stride
-                .ok_or_else(|| candle_core::Error::Msg("PatchTST 探针缺少 alternate_stride".into()))?;
+            let alt_stride = probe.alternate_stride.ok_or_else(|| {
+                candle_core::Error::Msg("PatchTST 探针缺少 alternate_stride".into())
+            })?;
             let short_len = probe
                 .short_length
                 .ok_or_else(|| candle_core::Error::Msg("PatchTST 探针缺少 short_length".into()))?;
-            let bad_len = probe
-                .incompatible_length
-                .ok_or_else(|| candle_core::Error::Msg("PatchTST 探针缺少 incompatible_length".into()))?;
+            let bad_len = probe.incompatible_length.ok_or_else(|| {
+                candle_core::Error::Msg("PatchTST 探针缺少 incompatible_length".into())
+            })?;
 
             let other = patch.with_stride(alt_stride)?;
             let mut cap_stride = Capture::default();
@@ -990,7 +987,8 @@ fn run_forecast_probe(
             let x_short = x.narrow(1, x.dim(1)? - short_len, short_len)?;
             let mut cap_short = Capture::default();
             let mut o_short = ForwardOptions::eval_with_capture(&mut cap_short);
-            let short_history = patch.forward_eval(ForwardInputs::enc_only(&x_short), &mut o_short)?;
+            let short_history =
+                patch.forward_eval(ForwardInputs::enc_only(&x_short), &mut o_short)?;
             out.insert("short_history".into(), tensor_to_json(&short_history)?);
             out.insert(
                 "short_patches".into(),
@@ -1214,7 +1212,11 @@ fn run_backward_probe(
 pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
     ctx.check()?;
     let inputs = &req.inputs;
-    if inputs.device != "cpu" || inputs.dtype != "float32" || inputs.optimizer != "SGD" || inputs.shuffle {
+    if inputs.device != "cpu"
+        || inputs.dtype != "float32"
+        || inputs.optimizer != "SGD"
+        || inputs.shuffle
+    {
         return Err(err("仅支持 cpu/float32/SGD/shuffle=false 参考配置"));
     }
     let task = Task::parse(&inputs.config.task_name).map_err(cerr)?;
@@ -1306,7 +1308,10 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
                 match grads.get(p) {
                     Some(g) => {
                         let g_det = g.detach();
-                        let updated = p.detach().sub(&g_det.affine(lr as f64, 0.0).map_err(cerr)?).map_err(cerr)?;
+                        let updated = p
+                            .detach()
+                            .sub(&g_det.affine(lr as f64, 0.0).map_err(cerr)?)
+                            .map_err(cerr)?;
                         if first {
                             grad_map.insert(name.clone(), g_det);
                         }
@@ -1326,8 +1331,14 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
                 .map_err(cerr)?;
 
             if first {
-                outputs.insert("first_prediction".into(), tensor_to_json(&pred).map_err(cerr)?);
-                outputs.insert("gradients".into(), named_to_json(&grad_map, &order).map_err(cerr)?);
+                outputs.insert(
+                    "first_prediction".into(),
+                    tensor_to_json(&pred).map_err(cerr)?,
+                );
+                outputs.insert(
+                    "gradients".into(),
+                    named_to_json(&grad_map, &order).map_err(cerr)?,
+                );
                 outputs.insert("unused".into(), json!(unused));
                 let mut layers_json = Map::new();
                 let mut layer_grads_json = Map::new();
@@ -1337,9 +1348,9 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
                         .layer_probes
                         .get(name)
                         .ok_or_else(|| err(format!("第一批缺少层梯度探针：{name}")))?;
-                    let lg = grads.get(probe.as_tensor()).ok_or_else(|| {
-                        err(format!("第一批缺少层梯度：{name}"))
-                    })?;
+                    let lg = grads
+                        .get(probe.as_tensor())
+                        .ok_or_else(|| err(format!("第一批缺少层梯度：{name}")))?;
                     layer_grads_json.insert(name.clone(), tensor_to_json(lg).map_err(cerr)?);
                 }
                 outputs.insert("layers".into(), Value::Object(layers_json));
@@ -1371,7 +1382,8 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
         }
 
         let mut val_opts = ForwardOptions::eval();
-        let (_, val_loss_t) = forward_batch(&mut model, &val_fold, &mut val_opts, true).map_err(cerr)?;
+        let (_, val_loss_t) =
+            forward_batch(&mut model, &val_fold, &mut val_opts, true).map_err(cerr)?;
         let val_loss = val_loss_t.to_scalar::<f32>().map_err(cerr)?;
         if !val_loss.is_finite() {
             return Err(err("非有限验证损失"));
@@ -1393,7 +1405,8 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
 
     let mut chosen = selected.ok_or_else(|| err("未选出有效轮次"))?;
     let mut test_opts = ForwardOptions::eval();
-    let (test_pred, _) = forward_batch(&mut chosen, &test_fold, &mut test_opts, true).map_err(cerr)?;
+    let (test_pred, _) =
+        forward_batch(&mut chosen, &test_fold, &mut test_opts, true).map_err(cerr)?;
     let eval_fields = evaluate_predictions(
         &mut chosen,
         task,
@@ -1419,10 +1432,21 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
     let (reloaded_pred, _) =
         forward_batch(&mut restored, &test_fold, &mut reload_opts, true).map_err(cerr)?;
 
-    let a_bits = test_pred.flatten_all().map_err(cerr)?.to_vec1::<f32>().map_err(cerr)?;
-    let b_bits = reloaded_pred.flatten_all().map_err(cerr)?.to_vec1::<f32>().map_err(cerr)?;
+    let a_bits = test_pred
+        .flatten_all()
+        .map_err(cerr)?
+        .to_vec1::<f32>()
+        .map_err(cerr)?;
+    let b_bits = reloaded_pred
+        .flatten_all()
+        .map_err(cerr)?
+        .to_vec1::<f32>()
+        .map_err(cerr)?;
     if a_bits.len() != b_bits.len()
-        || a_bits.iter().zip(&b_bits).any(|(x, y)| x.to_bits() != y.to_bits())
+        || a_bits
+            .iter()
+            .zip(&b_bits)
+            .any(|(x, y)| x.to_bits() != y.to_bits())
     {
         return Err(err("safetensors 重载预测与原预测未逐位一致"));
     }
@@ -1432,7 +1456,10 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
     outputs.insert("best_epoch".into(), json!(best_epoch));
     outputs.insert("mean".into(), json!(mean));
     outputs.insert("scale".into(), json!(scale));
-    outputs.insert("test_prediction".into(), tensor_to_json(&test_pred).map_err(cerr)?);
+    outputs.insert(
+        "test_prediction".into(),
+        tensor_to_json(&test_pred).map_err(cerr)?,
+    );
     outputs.insert(
         "reloaded_prediction".into(),
         tensor_to_json(&reloaded_pred).map_err(cerr)?,

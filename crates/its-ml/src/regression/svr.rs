@@ -1,6 +1,8 @@
 use its_core::{Error, MemoryPermit, RunContext};
 
-use super::{Matrix, add_bytes, checkpoint, column_mean, column_std_pop, invalid, overflow, vec_bytes};
+use super::{
+    Matrix, add_bytes, checkpoint, column_mean, column_std_pop, invalid, overflow, vec_bytes,
+};
 
 const ORIGIN: &str = "SVR";
 
@@ -59,7 +61,11 @@ impl Svr {
             || config.tol <= 0.0
             || config.max_iter == 0
         {
-            return Err(invalid("parameters", ORIGIN, "C、epsilon、tol 或 max_iter 无效"));
+            return Err(invalid(
+                "parameters",
+                ORIGIN,
+                "C、epsilon、tol 或 max_iter 无效",
+            ));
         }
 
         let gamma = match config.gamma {
@@ -82,7 +88,10 @@ impl Svr {
         };
 
         // 与 LIBSVM `typedef float Qfloat` 一致：核矩阵缓存存为 f32，梯度、对偶系数与预测保持 f64。
-        let kernel_bytes = vec_bytes::<f32>(rows.checked_mul(rows).ok_or_else(|| overflow(ORIGIN))?, ORIGIN)?;
+        let kernel_bytes = vec_bytes::<f32>(
+            rows.checked_mul(rows).ok_or_else(|| overflow(ORIGIN))?,
+            ORIGIN,
+        )?;
         let work_permit = ctx.reserve(kernel_bytes)?;
         let mut kernel = vec![0.0_f32; rows * rows];
         for i in 0..rows {
@@ -292,15 +301,27 @@ impl Svr {
         let features = support_vectors.first().map_or(0, Vec::len);
         for sv in &support_vectors {
             if sv.len() != features || features == 0 || !sv.iter().all(|v| v.is_finite()) {
-                return Err(invalid("support_vectors", ORIGIN, "支持向量必须等宽且为有限数"));
+                return Err(invalid(
+                    "support_vectors",
+                    ORIGIN,
+                    "支持向量必须等宽且为有限数",
+                ));
             }
         }
         if !dual_coefficients.iter().all(|v| v.is_finite()) {
             return Err(invalid("dual_coefficients", ORIGIN, "对偶系数必须为有限数"));
         }
         let mut bytes = vec_bytes::<usize>(support.len(), ORIGIN)?;
-        bytes = add_bytes(bytes, vec_bytes::<Vec<f64>>(support_vectors.len(), ORIGIN)?, ORIGIN)?;
-        bytes = add_bytes(bytes, vec_bytes::<f64>(dual_coefficients.len(), ORIGIN)?, ORIGIN)?;
+        bytes = add_bytes(
+            bytes,
+            vec_bytes::<Vec<f64>>(support_vectors.len(), ORIGIN)?,
+            ORIGIN,
+        )?;
+        bytes = add_bytes(
+            bytes,
+            vec_bytes::<f64>(dual_coefficients.len(), ORIGIN)?,
+            ORIGIN,
+        )?;
         for sv in &support_vectors {
             bytes = add_bytes(bytes, vec_bytes::<f64>(sv.len(), ORIGIN)?, ORIGIN)?;
         }
@@ -384,10 +405,13 @@ impl Svr {
 }
 
 fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| {
-        let d = x - y;
-        d * d
-    }).sum()
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = x - y;
+            d * d
+        })
+        .sum()
 }
 
 fn recompute_gradient(

@@ -72,38 +72,61 @@ fn parse_cv(ml_params: &Value) -> Res<CvSplit> {
 fn parse_f64_vec(v: &Value, field: &str) -> Res<Vec<f64>> {
     let arr = v.as_array().ok_or_else(|| format!("{field} 必须是数组"))?;
     arr.iter()
-        .map(|x| x.as_f64().ok_or_else(|| format!("{field} 元素必须是数字").into()))
+        .map(|x| {
+            x.as_f64()
+                .ok_or_else(|| format!("{field} 元素必须是数字").into())
+        })
         .collect()
 }
 
 fn parse_usize_vec(v: &Value, field: &str) -> Res<Vec<usize>> {
     let arr = v.as_array().ok_or_else(|| format!("{field} 必须是数组"))?;
     arr.iter()
-        .map(|x| x.as_u64().map(|n| n as usize).ok_or_else(|| format!("{field} 元素必须是整数").into()))
+        .map(|x| {
+            x.as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("{field} 元素必须是整数").into())
+        })
         .collect()
 }
 
 fn parse_str_vec(v: &Value, field: &str) -> Res<Vec<String>> {
-    let arr = v.as_array().ok_or_else(|| format!("{field} 必须是字符串数组"))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{field} 必须是字符串数组"))?;
     arr.iter()
-        .map(|x| x.as_str().map(str::to_owned).ok_or_else(|| format!("{field} 元素必须是字符串").into()))
+        .map(|x| {
+            x.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{field} 元素必须是字符串").into())
+        })
         .collect()
 }
 
 fn parse_2d_f64(v: &Value, field: &str) -> Res<(Vec<f64>, usize, usize)> {
-    let rows = v.as_array().ok_or_else(|| format!("{field} 必须是二维数组"))?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| format!("{field} 必须是二维数组"))?;
     if rows.is_empty() {
         return Err(format!("{field} 不能为空").into());
     }
-    let cols = rows[0].as_array().ok_or_else(|| format!("{field} 行必须是数组"))?.len();
+    let cols = rows[0]
+        .as_array()
+        .ok_or_else(|| format!("{field} 行必须是数组"))?
+        .len();
     let mut flat = Vec::with_capacity(rows.len() * cols);
     for row in rows {
-        let r = row.as_array().ok_or_else(|| format!("{field} 行必须是数组"))?;
+        let r = row
+            .as_array()
+            .ok_or_else(|| format!("{field} 行必须是数组"))?;
         if r.len() != cols {
             return Err(format!("{field} 行宽不一致").into());
         }
         for cell in r {
-            flat.push(cell.as_f64().ok_or_else(|| format!("{field} 元素必须是数字"))?);
+            flat.push(
+                cell.as_f64()
+                    .ok_or_else(|| format!("{field} 元素必须是数字"))?,
+            );
         }
     }
     Ok((flat, rows.len(), cols))
@@ -112,7 +135,9 @@ fn parse_2d_f64(v: &Value, field: &str) -> Res<(Vec<f64>, usize, usize)> {
 fn handle_linear(inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) -> Res<Value> {
     let raw = parse_f64_vec(&inputs["values"], "values")?;
     let history = inputs["history"].as_u64().ok_or("缺少 history")? as usize;
-    let horizon = inputs["parameters"]["pred_len"].as_u64().ok_or("缺少 pred_len")? as usize;
+    let horizon = inputs["parameters"]["pred_len"]
+        .as_u64()
+        .ok_or("缺少 pred_len")? as usize;
     let fit_intercept = inputs["parameters"]["ml_params"]["fit_intercept"]
         .as_bool()
         .ok_or("缺少 fit_intercept")?;
@@ -127,9 +152,28 @@ fn handle_linear(inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) ->
     let test: Vec<usize> = (split[2]..(split[3] + 1 - horizon)).collect();
 
     let batch_rows = &train[..batch_size];
-    let batch_std = Standardize1D::fit(&raw, [0, batch_rows[batch_rows.len() - 1] + horizon], LINEAR_ID, ctx)?;
-    let (bx, x_cols, by, y_cols) = build_windows(&raw, batch_rows, history, horizon, batch_std.mean, batch_std.scale)?;
-    let (bvx, _, _, _) = build_windows(&raw, &val, history, horizon, batch_std.mean, batch_std.scale)?;
+    let batch_std = Standardize1D::fit(
+        &raw,
+        [0, batch_rows[batch_rows.len() - 1] + horizon],
+        LINEAR_ID,
+        ctx,
+    )?;
+    let (bx, x_cols, by, y_cols) = build_windows(
+        &raw,
+        batch_rows,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
+    let (bvx, _, _, _) = build_windows(
+        &raw,
+        &val,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
     let batch_model = LinearRegression::fit(
         Matrix::new(&bx, x_cols, LINEAR_ID, ctx)?,
         Matrix::new(&by, y_cols, LINEAR_ID, ctx)?,
@@ -158,7 +202,13 @@ fn handle_linear(inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) ->
     let val_pred = restore_values(&model.predict(vx_mat, ctx)?, horizon, std.mean, std.scale);
     let test_pred = restore_values(&model.predict(tx_mat, ctx)?, horizon, std.mean, std.scale);
     let val_metric = metrics_out(&val_target, &val_pred)?;
-    let seed_metrics: Vec<MetricOut> = seeds.iter().map(|_| MetricOut { mae: val_metric.mae, rmse: val_metric.rmse }).collect();
+    let seed_metrics: Vec<MetricOut> = seeds
+        .iter()
+        .map(|_| MetricOut {
+            mae: val_metric.mae,
+            rmse: val_metric.rmse,
+        })
+        .collect();
 
     let structure = LinearStructure {
         seq_len: history,
@@ -250,7 +300,9 @@ fn handle_regularized(
 
     let raw = parse_f64_vec(&inputs["values"], "values")?;
     let history = inputs["history"].as_u64().ok_or("缺少 history")? as usize;
-    let horizon = inputs["parameters"]["pred_len"].as_u64().ok_or("缺少 pred_len")? as usize;
+    let horizon = inputs["parameters"]["pred_len"]
+        .as_u64()
+        .ok_or("缺少 pred_len")? as usize;
     let split = parse_usize_vec(&inputs["split"], "split")?;
     let batch_size = inputs["batch_size"].as_u64().ok_or("缺少 batch_size")? as usize;
     let columns = parse_str_vec(&inputs["features"], "features")?;
@@ -261,7 +313,8 @@ fn handle_regularized(
     let val: Vec<usize> = (split[1]..(split[2] + 1 - horizon)).collect();
     let test: Vec<usize> = (split[2]..(split[3] + 1 - horizon)).collect();
 
-    let (bx, x_cols, by, y_cols) = build_windows(&raw, &train[..batch_size], history, horizon, 0.0, 1.0)?;
+    let (bx, x_cols, by, y_cols) =
+        build_windows(&raw, &train[..batch_size], history, horizon, 0.0, 1.0)?;
     let (bvx, _, _, _) = build_windows(&raw, &val, history, horizon, 0.0, 1.0)?;
     let batch_model = RegularizedModel::fit(
         Matrix::new(&bx, x_cols, id, ctx)?,
@@ -283,7 +336,13 @@ fn handle_regularized(
     let val_pred = model.predict(vx_mat, ctx)?;
     let test_pred = model.predict(tx_mat, ctx)?;
     let val_metric = metrics_out(&vy, &val_pred)?;
-    let seed_metrics: Vec<MetricOut> = seeds.iter().map(|_| MetricOut { mae: val_metric.mae, rmse: val_metric.rmse }).collect();
+    let seed_metrics: Vec<MetricOut> = seeds
+        .iter()
+        .map(|_| MetricOut {
+            mae: val_metric.mae,
+            rmse: val_metric.rmse,
+        })
+        .collect();
 
     let folds: Vec<FoldOut> = model
         .folds()
@@ -344,7 +403,12 @@ fn handle_regularized(
     }))
 }
 
-fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) -> Res<Value> {
+fn handle_knn(
+    branch: &str,
+    inputs: &Value,
+    export_dir: Option<&Path>,
+    ctx: &RunContext,
+) -> Res<Value> {
     let ml = &inputs["parameters"]["ml_params"];
     let n_neighbors = ml["n_neighbors"].as_u64().ok_or("缺少 n_neighbors")? as usize;
     let weights_kind = match ml["weights"].as_str().ok_or("缺少 weights")? {
@@ -412,7 +476,9 @@ fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
 
     let raw = parse_f64_vec(&inputs["values"], "values")?;
     let history = inputs["history"].as_u64().ok_or("缺少 history")? as usize;
-    let horizon = inputs["parameters"]["pred_len"].as_u64().ok_or("缺少 pred_len")? as usize;
+    let horizon = inputs["parameters"]["pred_len"]
+        .as_u64()
+        .ok_or("缺少 pred_len")? as usize;
     let split = parse_usize_vec(&inputs["split"], "split")?;
     let batch_size = inputs["batch_size"].as_u64().ok_or("缺少 batch_size")? as usize;
     let columns = parse_str_vec(&inputs["features"], "features")?;
@@ -424,9 +490,28 @@ fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
     let test: Vec<usize> = (split[2]..(split[3] + 1 - horizon)).collect();
 
     let batch_rows = &train[..batch_size];
-    let batch_std = Standardize1D::fit(&raw, [0, batch_rows[batch_rows.len() - 1] + horizon], KNEIGHBORS_ID, ctx)?;
-    let (bx, x_cols, by, y_cols) = build_windows(&raw, batch_rows, history, horizon, batch_std.mean, batch_std.scale)?;
-    let (bvx, _, _, _) = build_windows(&raw, &val, history, horizon, batch_std.mean, batch_std.scale)?;
+    let batch_std = Standardize1D::fit(
+        &raw,
+        [0, batch_rows[batch_rows.len() - 1] + horizon],
+        KNEIGHBORS_ID,
+        ctx,
+    )?;
+    let (bx, x_cols, by, y_cols) = build_windows(
+        &raw,
+        batch_rows,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
+    let (bvx, _, _, _) = build_windows(
+        &raw,
+        &val,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
     let batch_model = KNeighbors::fit(
         Matrix::new(&bx, x_cols, KNEIGHBORS_ID, ctx)?,
         Matrix::new(&by, y_cols, KNEIGHBORS_ID, ctx)?,
@@ -441,7 +526,12 @@ fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
         batch_std.scale,
     );
 
-    let std = Standardize1D::fit(&raw, [0, train[train.len() - 1] + horizon], KNEIGHBORS_ID, ctx)?;
+    let std = Standardize1D::fit(
+        &raw,
+        [0, train[train.len() - 1] + horizon],
+        KNEIGHBORS_ID,
+        ctx,
+    )?;
     let (x, _, y, _) = build_windows(&raw, &train, history, horizon, std.mean, std.scale)?;
     let (vx, _, vy, _) = build_windows(&raw, &val, history, horizon, std.mean, std.scale)?;
     let (tx, _, ty, _) = build_windows(&raw, &test, history, horizon, std.mean, std.scale)?;
@@ -460,7 +550,13 @@ fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
     let val_pred = restore_values(&model.predict(vx_mat, ctx)?, horizon, std.mean, std.scale);
     let test_pred = restore_values(&model.predict(tx_mat, ctx)?, horizon, std.mean, std.scale);
     let val_metric = metrics_out(&val_target, &val_pred)?;
-    let seed_metrics: Vec<MetricOut> = seeds.iter().map(|_| MetricOut { mae: val_metric.mae, rmse: val_metric.rmse }).collect();
+    let seed_metrics: Vec<MetricOut> = seeds
+        .iter()
+        .map(|_| MetricOut {
+            mae: val_metric.mae,
+            rmse: val_metric.rmse,
+        })
+        .collect();
 
     let structure = KNeighborsStructure {
         seq_len: history,
@@ -509,7 +605,12 @@ fn handle_knn(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
     }))
 }
 
-fn handle_svr(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) -> Res<Value> {
+fn handle_svr(
+    branch: &str,
+    inputs: &Value,
+    export_dir: Option<&Path>,
+    ctx: &RunContext,
+) -> Res<Value> {
     let ml = &inputs["parameters"]["ml_params"];
     let c = ml["C"].as_f64().ok_or("缺少 C")?;
     let epsilon = ml["epsilon"].as_f64().ok_or("缺少 epsilon")?;
@@ -545,7 +646,9 @@ fn handle_svr(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
 
     let raw = parse_f64_vec(&inputs["values"], "values")?;
     let history = inputs["history"].as_u64().ok_or("缺少 history")? as usize;
-    let horizon = inputs["parameters"]["pred_len"].as_u64().ok_or("缺少 pred_len")? as usize;
+    let horizon = inputs["parameters"]["pred_len"]
+        .as_u64()
+        .ok_or("缺少 pred_len")? as usize;
     let split = parse_usize_vec(&inputs["split"], "split")?;
     let batch_size = inputs["batch_size"].as_u64().ok_or("缺少 batch_size")? as usize;
     let columns = parse_str_vec(&inputs["features"], "features")?;
@@ -557,9 +660,28 @@ fn handle_svr(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
     let test: Vec<usize> = (split[2]..(split[3] + 1 - horizon)).collect();
 
     let batch_rows = &train[..batch_size];
-    let batch_std = Standardize1D::fit(&raw, [0, batch_rows[batch_rows.len() - 1] + horizon], SVR_ID, ctx)?;
-    let (bx, x_cols, by, y_cols) = build_windows(&raw, batch_rows, history, horizon, batch_std.mean, batch_std.scale)?;
-    let (bvx, _, _, _) = build_windows(&raw, &val, history, horizon, batch_std.mean, batch_std.scale)?;
+    let batch_std = Standardize1D::fit(
+        &raw,
+        [0, batch_rows[batch_rows.len() - 1] + horizon],
+        SVR_ID,
+        ctx,
+    )?;
+    let (bx, x_cols, by, y_cols) = build_windows(
+        &raw,
+        batch_rows,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
+    let (bvx, _, _, _) = build_windows(
+        &raw,
+        &val,
+        history,
+        horizon,
+        batch_std.mean,
+        batch_std.scale,
+    )?;
     let batch_model = Svr::fit(
         Matrix::new(&bx, x_cols, SVR_ID, ctx)?,
         Matrix::new(&by, y_cols, SVR_ID, ctx)?,
@@ -588,7 +710,13 @@ fn handle_svr(branch: &str, inputs: &Value, export_dir: Option<&Path>, ctx: &Run
     let val_pred = restore_values(&model.predict(vx_mat, ctx)?, horizon, std.mean, std.scale);
     let test_pred = restore_values(&model.predict(tx_mat, ctx)?, horizon, std.mean, std.scale);
     let val_metric = metrics_out(&val_target, &val_pred)?;
-    let seed_metrics: Vec<MetricOut> = seeds.iter().map(|_| MetricOut { mae: val_metric.mae, rmse: val_metric.rmse }).collect();
+    let seed_metrics: Vec<MetricOut> = seeds
+        .iter()
+        .map(|_| MetricOut {
+            mae: val_metric.mae,
+            rmse: val_metric.rmse,
+        })
+        .collect();
 
     let structure = SvrStructure {
         seq_len: history,
@@ -692,15 +820,42 @@ fn handle_pls(inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) -> Re
     let (te_x, te_y, te_n) = collect(&|_, start| start >= split[2]);
 
     let batch_sel = select_pls_grid(
-        &b_tr_x, &b_tr_y, b_tr_n, &val_x, &val_y, val_n, cols, &components, scale, max_iter, tol,
+        &b_tr_x,
+        &b_tr_y,
+        b_tr_n,
+        &val_x,
+        &val_y,
+        val_n,
+        cols,
+        &components,
+        scale,
+        max_iter,
+        tol,
         ctx,
     )?;
     let chosen = select_pls_grid(
-        &tr_x, &tr_y, tr_n, &val_x, &val_y, val_n, cols, &components, scale, max_iter, tol, ctx,
+        &tr_x,
+        &tr_y,
+        tr_n,
+        &val_x,
+        &val_y,
+        val_n,
+        cols,
+        &components,
+        scale,
+        max_iter,
+        tol,
+        ctx,
     )?;
 
     let val_metric = metrics_out(&val_y, &chosen.validation_prediction)?;
-    let seed_metrics: Vec<MetricOut> = seeds.iter().map(|_| MetricOut { mae: val_metric.mae, rmse: val_metric.rmse }).collect();
+    let seed_metrics: Vec<MetricOut> = seeds
+        .iter()
+        .map(|_| MetricOut {
+            mae: val_metric.mae,
+            rmse: val_metric.rmse,
+        })
+        .collect();
 
     let structure = PlsStructure {
         history,
@@ -726,7 +881,9 @@ fn handle_pls(inputs: &Value, export_dir: Option<&Path>, ctx: &RunContext) -> Re
     wrapped.save(&pkg_dir, "regression-pls-pipeline-ref")?;
     let loaded = PlsPipelineModel::load(&pkg_dir, summ.columns.clone(), &structure, ctx)?;
     let loaded_te_imp = loaded.imputer.transform(&te_x, te_n, cols, ctx)?;
-    let reloaded_pred = loaded.model.predict_f32_centered(&loaded_te_imp, te_n, ctx)?;
+    let reloaded_pred = loaded
+        .model
+        .predict_f32_centered(&loaded_te_imp, te_n, ctx)?;
 
     Ok(json!({
         "summary": to_rows_f32(&summ.summary, cols),
@@ -763,23 +920,39 @@ fn predict_from_package(input: impl Read, pkg_dir: &Path, output: impl Write) ->
             let structure: LinearStructure = serde_json::from_value(req["structure"].clone())?;
             let model = LinearRegressionModel::load(pkg_dir, columns, &structure, &ctx)?;
             let (x, _, x_cols) = parse_2d_f64(&req["design"], "design")?;
-            let raw_pred = model.model.predict(Matrix::new(&x, x_cols, LINEAR_ID, &ctx)?, &ctx)?;
-            let pred = restore_values(&raw_pred, structure.pred_len, model.standardize.mean, model.standardize.scale);
+            let raw_pred = model
+                .model
+                .predict(Matrix::new(&x, x_cols, LINEAR_ID, &ctx)?, &ctx)?;
+            let pred = restore_values(
+                &raw_pred,
+                structure.pred_len,
+                model.standardize.mean,
+                model.standardize.scale,
+            );
             json!({ "prediction": to_rows(&pred, structure.pred_len * structure.target_columns.len()) })
         }
         LASSO_ID | ELASTIC_NET_ID => {
-            let canon = if id == LASSO_ID { LASSO_ID } else { ELASTIC_NET_ID };
+            let canon = if id == LASSO_ID {
+                LASSO_ID
+            } else {
+                ELASTIC_NET_ID
+            };
             let structure: RegularizedStructure = serde_json::from_value(req["structure"].clone())?;
-            let model = RegularizedRegressionModel::load(pkg_dir, canon, columns, &structure, &ctx)?;
+            let model =
+                RegularizedRegressionModel::load(pkg_dir, canon, columns, &structure, &ctx)?;
             let (x, _, x_cols) = parse_2d_f64(&req["design"], "design")?;
-            let pred = model.model.predict(Matrix::new(&x, x_cols, canon, &ctx)?, &ctx)?;
+            let pred = model
+                .model
+                .predict(Matrix::new(&x, x_cols, canon, &ctx)?, &ctx)?;
             json!({ "prediction": pred })
         }
         KNEIGHBORS_ID => {
             let structure: KNeighborsStructure = serde_json::from_value(req["structure"].clone())?;
             let model = KNeighborsModel::load(pkg_dir, columns, &structure, &ctx)?;
             let (x, _, x_cols) = parse_2d_f64(&req["design"], "design")?;
-            let raw_pred = model.model.predict(Matrix::new(&x, x_cols, KNEIGHBORS_ID, &ctx)?, &ctx)?;
+            let raw_pred = model
+                .model
+                .predict(Matrix::new(&x, x_cols, KNEIGHBORS_ID, &ctx)?, &ctx)?;
             let pred = match &model.standardize {
                 Some(std) => restore_values(&raw_pred, structure.pred_len, std.mean, std.scale),
                 None => raw_pred,
@@ -790,8 +963,15 @@ fn predict_from_package(input: impl Read, pkg_dir: &Path, output: impl Write) ->
             let structure: SvrStructure = serde_json::from_value(req["structure"].clone())?;
             let model = SvrModel::load(pkg_dir, columns, &structure, &ctx)?;
             let (x, _, x_cols) = parse_2d_f64(&req["design"], "design")?;
-            let raw_pred = model.model.predict(Matrix::new(&x, x_cols, SVR_ID, &ctx)?, &ctx)?;
-            let pred = restore_values(&raw_pred, structure.pred_len, model.standardize.mean, model.standardize.scale);
+            let raw_pred = model
+                .model
+                .predict(Matrix::new(&x, x_cols, SVR_ID, &ctx)?, &ctx)?;
+            let pred = restore_values(
+                &raw_pred,
+                structure.pred_len,
+                model.standardize.mean,
+                model.standardize.scale,
+            );
             json!({ "prediction": pred })
         }
         PLS_ID => {
@@ -820,9 +1000,7 @@ fn run(input: impl Read, export_dir: Option<&Path>, output: impl Write) -> Res<(
         (ELASTIC_NET_ID, b @ ("default_kfold" | "expanding" | "multi_target")) => {
             handle_regularized(ELASTIC_NET_ID, b, &req.inputs, export_dir, &ctx)?
         }
-        (KNEIGHBORS_ID, b @ ("weighted" | "ties")) => {
-            handle_knn(b, &req.inputs, export_dir, &ctx)?
-        }
+        (KNEIGHBORS_ID, b @ ("weighted" | "ties")) => handle_knn(b, &req.inputs, export_dir, &ctx)?,
         (SVR_ID, b @ ("rbf" | "multi_target")) => handle_svr(b, &req.inputs, export_dir, &ctx)?,
         (PLS_ID, "control_summary") => handle_pls(&req.inputs, export_dir, &ctx)?,
         (id, branch) => return Err(format!("未知规范 ID 或分支：{id}/{branch}").into()),

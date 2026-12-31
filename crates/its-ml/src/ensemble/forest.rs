@@ -228,7 +228,12 @@ impl Forest {
         &self.sample_indices
     }
 
-    pub fn predict(&self, x: &[f64], rows: usize, ctx: &RunContext) -> Result<Vec<Vec<f64>>, Error> {
+    pub fn predict(
+        &self,
+        x: &[f64],
+        rows: usize,
+        ctx: &RunContext,
+    ) -> Result<Vec<Vec<f64>>, Error> {
         ctx.check()?;
         if rows == 0 || x.len() != rows * self.n_features {
             return Err(invalid("design", "预测矩阵维度与模型不符"));

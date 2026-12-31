@@ -78,9 +78,7 @@ fn tensor_to_json(t: &Tensor) -> Result<Value, Box<dyn Error>> {
 }
 
 fn weights_from_json(value: &Value) -> Result<NamedTensors, Box<dyn Error>> {
-    let map = value
-        .as_object()
-        .ok_or("weights 必须为 JSON 对象")?;
+    let map = value.as_object().ok_or("weights 必须为 JSON 对象")?;
     let mut out = NamedTensors::new();
     for (k, v) in map {
         out.insert(k.clone(), tensor_from_json(v)?);
@@ -97,7 +95,11 @@ fn weights_to_json(map: &NamedTensors) -> Result<Value, Box<dyn Error>> {
 }
 
 fn state_from_raw(raw: RawState) -> Result<CoreState, Box<dyn Error>> {
-    let h_dims = (raw.hidden.len(), raw.hidden[0].len(), raw.hidden[0][0].len());
+    let h_dims = (
+        raw.hidden.len(),
+        raw.hidden[0].len(),
+        raw.hidden[0][0].len(),
+    );
     let h_flat: Vec<f32> = raw.hidden.into_iter().flatten().flatten().collect();
     let hidden = Tensor::from_vec(h_flat, h_dims, &Device::Cpu)?;
     let cell = match raw.cell {
@@ -149,7 +151,11 @@ fn masked_fill_zero_3d(x: &Tensor, mask: &[Vec<Vec<bool>>]) -> Result<Tensor, Bo
     for bi in 0..b {
         for si in 0..s {
             for di in 0..d {
-                flat.push(if mask[bi][si][di] { vals[bi][si][di] } else { 0.0 });
+                flat.push(if mask[bi][si][di] {
+                    vals[bi][si][di]
+                } else {
+                    0.0
+                });
             }
         }
     }
@@ -189,7 +195,8 @@ fn run_axis(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Value, 
     let perm: Vec<usize> = serde_json::from_value(inputs["permutation"].clone())?;
     let time_perm: Vec<usize> = serde_json::from_value(inputs["time_permutation"].clone())?;
     let permuted_prediction = model.forward_eval(&permute_axis(&x, 2, &perm)?, None, ctx)?;
-    let time_permuted_prediction = model.forward_eval(&permute_axis(&x, 1, &time_perm)?, None, ctx)?;
+    let time_permuted_prediction =
+        model.forward_eval(&permute_axis(&x, 1, &time_perm)?, None, ctx)?;
 
     let wrong_category = inputs["wrong_category"]
         .as_str()
@@ -244,12 +251,16 @@ fn run_states(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Value
     if eval_trace.sequence.to_vec3::<f32>()? != eval_zero.sequence.to_vec3::<f32>()? {
         return Err("显式零初态与默认零初态输出不一致".into());
     }
-    let train_trace = model.forward_core(&sequence, Some(&initial), true, &masks.interlayer, ctx)?;
+    let train_trace =
+        model.forward_core(&sequence, Some(&initial), true, &masks.interlayer, ctx)?;
     let warm_trace = model.forward_core(&sequence, Some(&warm), false, &[], ctx)?;
 
     let mut out = Map::new();
     out.insert("eval_prediction".into(), tensor_to_json(&eval_prediction)?);
-    out.insert("train_prediction".into(), tensor_to_json(&train_prediction)?);
+    out.insert(
+        "train_prediction".into(),
+        tensor_to_json(&train_prediction)?,
+    );
     for (mode, trace) in [
         ("eval", eval_trace),
         ("train", train_trace),
@@ -302,7 +313,10 @@ fn run_dispatch(
     }
     if task == "imputation" {
         let opposite = model.forward_eval(&x, opp_mask_tensor.as_ref(), ctx)?;
-        out.insert("opposite_mask_prediction".into(), tensor_to_json(&opposite)?);
+        out.insert(
+            "opposite_mask_prediction".into(),
+            tensor_to_json(&opposite)?,
+        );
     }
     let bytes = model.encode_safetensors()?;
     let restored = RecurrentModel::decode_safetensors_strict(kind, cfg, &bytes)?;
@@ -314,7 +328,11 @@ fn run_dispatch(
     Ok(Value::Object(out))
 }
 
-fn run_training(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Value, Box<dyn Error>> {
+fn run_training(
+    kind: ModelKind,
+    inputs: &Value,
+    ctx: &RunContext,
+) -> Result<Value, Box<dyn Error>> {
     let cfg = ModelConfig::from_json(kind, &inputs["config"])?;
     let weights = weights_from_json(&inputs["weights"])?;
     let mut model = RecurrentModel::from_named(kind, cfg, weights)?;
@@ -331,9 +349,7 @@ fn run_training(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Val
     let history_length = inputs["history_length"]
         .as_u64()
         .ok_or("缺少 history_length")? as usize;
-    let missing_key = inputs["missing_key"]
-        .as_str()
-        .ok_or("缺少 missing_key")?;
+    let missing_key = inputs["missing_key"].as_str().ok_or("缺少 missing_key")?;
     let raw_masks = inputs["dropout_masks"]
         .as_array()
         .ok_or("dropout_masks 必须为数组")?;
@@ -350,7 +366,14 @@ fn run_training(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Val
         split,
         target_starts,
     };
-    let trace = train_synthetic(ctx, &mut model, &values, &train_cfg, &dropout_masks, missing_key)?;
+    let trace = train_synthetic(
+        ctx,
+        &mut model,
+        &values,
+        &train_cfg,
+        &dropout_masks,
+        missing_key,
+    )?;
     let mut epoch_weights_json = Vec::with_capacity(trace.epoch_weights.len());
     for w in &trace.epoch_weights {
         epoch_weights_json.push(weights_to_json(w)?);
@@ -381,7 +404,8 @@ fn run_training(kind: ModelKind, inputs: &Value, ctx: &RunContext) -> Result<Val
 fn dispatch_request(reader: impl Read, writer: impl Write) -> Result<(), Box<dyn Error>> {
     let req: Request = serde_json::from_reader(reader)?;
     let _ = req.scenario;
-    if req.inputs["device"].as_str() != Some("cpu") || req.inputs["dtype"].as_str() != Some("float32")
+    if req.inputs["device"].as_str() != Some("cpu")
+        || req.inputs["dtype"].as_str() != Some("float32")
     {
         return Err("仅支持 cpu float32 参考请求".into());
     }

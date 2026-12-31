@@ -142,7 +142,11 @@ pub fn normalize_weights_geometric_mean_bounded(
         return Err(err(ID_NURBS, "weights", "权重向量不能为空"));
     }
     if !lower.is_finite() || !upper.is_finite() || lower <= 0.0 || upper < lower {
-        return Err(err(ID_NURBS, "weight_bounds", "权重上下界必须为正有限且有序"));
+        return Err(err(
+            ID_NURBS,
+            "weight_bounds",
+            "权重上下界必须为正有限且有序",
+        ));
     }
     if lower > 1.0 || upper < 1.0 {
         return Err(err(
@@ -198,7 +202,11 @@ pub fn build_parameter_bounds(
     }
     let free_cp = n_cp - 1;
     let n_vars = current.len();
-    let extra = if kind == BasisKind::Nurbs { n_vars * n_cp } else { 0 };
+    let extra = if kind == BasisKind::Nurbs {
+        n_vars * n_cp
+    } else {
+        0
+    };
     let mut p_lo = Vec::with_capacity(n_vars * free_cp + extra);
     let mut p_hi = Vec::with_capacity(n_vars * free_cp + extra);
     for v in 0..n_vars {
@@ -383,7 +391,8 @@ fn compute_geometry_costs(
         .sum::<f64>()
         / n_vars as f64;
 
-    let total_penalty = bound_violation + step_excess + second_excess + dir_excess + terminal_excess;
+    let total_penalty =
+        bound_violation + step_excess + second_excess + dir_excess + terminal_excess;
     GeometryCosts {
         anchor_pull_excess: 0.0,
         bound_violation,
@@ -513,7 +522,9 @@ pub fn decode_curve(
                 let idx = (pos.floor() as usize).min(n_cp - 2);
                 let frac = pos - idx as f64;
                 let point: Vec<f64> = (0..n_vars)
-                    .map(|v| (1.0 - frac) * control_points[v][idx] + frac * control_points[v][idx + 1])
+                    .map(|v| {
+                        (1.0 - frac) * control_points[v][idx] + frac * control_points[v][idx + 1]
+                    })
                     .collect();
                 full_curve.push(point);
             }

@@ -7,7 +7,9 @@ use its_models::recurrent::{
 use its_train::recurrent::{TargetStarts, TrainConfig, population_mean_std, train_synthetic};
 
 fn fill(n: usize, seed: f32) -> Vec<f32> {
-    (0..n).map(|i| ((i as f32 * 0.17 + seed).sin()) * 0.2).collect()
+    (0..n)
+        .map(|i| ((i as f32 * 0.17 + seed).sin()) * 0.2)
+        .collect()
 }
 
 fn t(vals: Vec<f32>, shape: &[usize]) -> Tensor {

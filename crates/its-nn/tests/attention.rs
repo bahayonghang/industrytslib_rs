@@ -36,17 +36,20 @@ fn circular_conv1d_wraps_edges_and_differentiates() {
         &Device::Cpu,
     )
     .unwrap();
-    let w2 = Var::new(
-        &[[[0.5f32, -0.25, 0.75], [0.2, 0.4, -0.1]]],
+    let w2 = Var::new(&[[[0.5f32, -0.25, 0.75], [0.2, 0.4, -0.1]]], &Device::Cpu).unwrap();
+    let coeff = Tensor::new(
+        &[[[1.0f32, 2.0, 3.0, 4.0]], [[5.0, 6.0, 7.0, 8.0]]],
         &Device::Cpu,
     )
     .unwrap();
-    let coeff = Tensor::new(&[[[1.0f32, 2.0, 3.0, 4.0]], [[5.0, 6.0, 7.0, 8.0]]], &Device::Cpu)
-        .unwrap();
     let y2 = circular_conv1d(x2.as_tensor(), w2.as_tensor()).unwrap();
     let loss2 = y2.mul(&coeff).unwrap().sum_all().unwrap();
     let grads2 = loss2.backward().unwrap();
-    let gw = grads2.get(w2.as_tensor()).unwrap().to_vec3::<f32>().unwrap();
+    let gw = grads2
+        .get(w2.as_tensor())
+        .unwrap()
+        .to_vec3::<f32>()
+        .unwrap();
     let x2v = x2.as_tensor().to_vec3::<f32>().unwrap();
     let cv = coeff.to_vec3::<f32>().unwrap();
     for c_in in 0..2 {
@@ -58,7 +61,10 @@ fn circular_conv1d_wraps_edges_and_differentiates() {
                     expected += c_val * x2v[b][c_in][src];
                 }
             }
-            assert!((actual - expected).abs() < 1e-4, "gw[0][{c_in}][{k}]={actual} != {expected}");
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "gw[0][{c_in}][{k}]={actual} != {expected}"
+            );
         }
     }
 }
@@ -89,15 +95,24 @@ fn causal_mask_and_softmax_grad_have_no_nan() {
         ]]]
     );
     let x = Var::new(&[[0.2f32, -0.5, 0.7]], &Device::Cpu).unwrap();
-    let neg_inf = Tensor::new(&[[0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY]], &Device::Cpu)
-        .unwrap();
+    let neg_inf = Tensor::new(
+        &[[0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY]],
+        &Device::Cpu,
+    )
+    .unwrap();
     let masked = x.as_tensor().add(&neg_inf).unwrap();
     let probs = softmax_dim(&masked, 1).unwrap();
     let p = probs.to_vec2::<f32>().unwrap();
     assert!((p[0][0] - 1.0).abs() < 1e-6);
     assert_eq!(p[0][1], 0.0);
     assert_eq!(p[0][2], 0.0);
-    let grads = probs.narrow(1, 0, 1).unwrap().sum_all().unwrap().backward().unwrap();
+    let grads = probs
+        .narrow(1, 0, 1)
+        .unwrap()
+        .sum_all()
+        .unwrap()
+        .backward()
+        .unwrap();
     let g = grads.get(x.as_tensor()).unwrap().to_vec2::<f32>().unwrap();
     assert!(g[0].iter().all(|v| v.is_finite()));
 }
@@ -133,8 +148,11 @@ fn batch_norm_updates_in_train_and_freezes_in_eval() {
 
 #[test]
 fn patch_replication_and_unfold_match_patchtst() {
-    let x = Tensor::new(&[[[10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]]], &Device::Cpu)
-        .unwrap();
+    let x = Tensor::new(
+        &[[[10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]]],
+        &Device::Cpu,
+    )
+    .unwrap();
     let padded = replication_pad_right(&x, 3).unwrap();
     let patches = unfold_last_dim(&padded, 4, 3).unwrap();
     assert_eq!(patches.dims(), &[1, 1, 3, 4]);

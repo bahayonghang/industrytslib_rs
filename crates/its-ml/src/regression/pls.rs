@@ -28,10 +28,16 @@ pub fn summarize_control_windows(
 ) -> Result<SummaryResult, Error> {
     ctx.check()?;
     if window < 2 || lags.is_empty() {
-        return Err(invalid("window", ORIGIN, "窗口长度需至少为 2 且滞后列表非空"));
+        return Err(invalid(
+            "window",
+            ORIGIN,
+            "窗口长度需至少为 2 且滞后列表非空",
+        ));
     }
     let max_lag = *lags.iter().max().expect("已检查非空");
-    let required = window.checked_add(max_lag).ok_or_else(|| overflow(ORIGIN))?;
+    let required = window
+        .checked_add(max_lag)
+        .ok_or_else(|| overflow(ORIGIN))?;
     if history < required || values.len() <= history {
         return Err(invalid("history", ORIGIN, "历史长度或序列长度不足"));
     }
@@ -207,7 +213,11 @@ impl PlsModel {
     ) -> Result<Self, Error> {
         ctx.check()?;
         if rows < 2 || features == 0 || outputs == 0 {
-            return Err(invalid("shape", ORIGIN, "PLS 训练样本至少需要 2 行且列非空"));
+            return Err(invalid(
+                "shape",
+                ORIGIN,
+                "PLS 训练样本至少需要 2 行且列非空",
+            ));
         }
         if x_f32.len() != rows * features || y.len() != rows * outputs {
             return Err(invalid("shape", ORIGIN, "特征或目标长度与维度不符"));
@@ -269,7 +279,9 @@ impl PlsModel {
                 break;
             }
             // 选择 Yk 中非零的首列作为 y_score 初值（与 sklearn _get_first_singular_vectors_power_method 一致）。
-            let Some(y_col_idx) = (0..outputs).find(|&o| (0..rows).any(|r| yk[r * outputs + o].abs() > eps)) else {
+            let Some(y_col_idx) =
+                (0..outputs).find(|&o| (0..rows).any(|r| yk[r * outputs + o].abs() > eps))
+            else {
                 break;
             };
             let mut y_score: Vec<f64> = (0..rows).map(|r| yk[r * outputs + y_col_idx]).collect();
@@ -496,12 +508,9 @@ impl PlsModel {
                 return Err(invalid("coefficients", ORIGIN, "PLS 系数行无效"));
             }
         }
-        let bytes = vec_bytes::<f64>(
-            features * 2 + outputs * 3 + outputs * features,
-            ORIGIN,
-        )?
-        .checked_add(vec_bytes::<Vec<f64>>(outputs, ORIGIN)?)
-        .ok_or_else(|| overflow(ORIGIN))?;
+        let bytes = vec_bytes::<f64>(features * 2 + outputs * 3 + outputs * features, ORIGIN)?
+            .checked_add(vec_bytes::<Vec<f64>>(outputs, ORIGIN)?)
+            .ok_or_else(|| overflow(ORIGIN))?;
         let permit = ctx.reserve(bytes)?;
         Ok(Self {
             x_mean,
@@ -631,16 +640,7 @@ pub fn select_pls_grid(
 
     for (i, &k) in filtered.iter().enumerate() {
         let model = PlsModel::fit(
-            &train_imp,
-            train_y,
-            train_rows,
-            features,
-            1,
-            k,
-            scale,
-            max_iter,
-            tol,
-            ctx,
+            &train_imp, train_y, train_rows, features, 1, k, scale, max_iter, tol, ctx,
         )?;
         let pred = model.predict_f32_centered(&val_imp, val_rows, ctx)?;
         let rmse = regression_metrics(val_y, &pred)?.rmse;

@@ -2,7 +2,7 @@
 
 #[cfg(feature = "ensemble")]
 pub mod ensemble;
-#[cfg(feature = "ridge")]
-pub mod ridge;
 #[cfg(feature = "regression")]
 pub mod regression;
+#[cfg(feature = "ridge")]
+pub mod ridge;
