@@ -1,7 +1,8 @@
 //! 离线参考校验入口：从 stdin 读取冻结 JSON 分支，向 stdout 输出同构 outputs JSON。
+//! 错误仅向 stderr 输出稳定错误码，不包含输入值、字段原文或底层序列化错误。
 
-use std::error::Error;
 use std::io::{self, Read, Write};
+use std::process::ExitCode;
 
 use its_core::RunContext;
 use its_runtime::monitoring::{
@@ -10,8 +11,6 @@ use its_runtime::monitoring::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-
-type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,53 +21,118 @@ struct Request {
     inputs: Value,
 }
 
-fn run(input: impl Read, output: impl Write) -> Result<()> {
-    let request: Request = serde_json::from_reader(input)?;
+fn run(input: impl Read, output: impl Write) -> Result<(), &'static str> {
+    let request: Request = serde_json::from_reader(input).map_err(|_| "invalid_request")?;
     if request.id.is_some() {
-        return Err("监测契约不绑定算法 ID，id 必须为 null".into());
+        return Err("invalid_id");
     }
     if request.scenario != "synthetic" && request.scenario != "yangquan" {
-        return Err(format!("未知场景：{}", request.scenario).into());
+        return Err("unknown_scenario");
     }
     match request.branch.as_str() {
         "rolling" | "perturbed" => {
-            let parsed: RollingInput = serde_json::from_value(request.inputs)?;
+            let parsed: RollingInput =
+                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
             let ctx = RunContext::new(1 << 22, None);
-            let result = run_rolling(&parsed, &ctx)?;
+            let result = run_rolling(&parsed, &ctx).map_err(|error| error.code)?;
             if ctx.used_bytes() != 0 {
-                return Err("时间折执行完成后仍有未释放的内存许可".into());
+                return Err("resource_leak");
             }
-            serde_json::to_writer(output, &result)?;
+            serde_json::to_writer(output, &result).map_err(|_| "output_error")
         }
         "events" => {
             if request.scenario != "synthetic" {
-                return Err("events 分支仅适用于 synthetic 场景".into());
+                return Err("invalid_scenario_branch");
             }
-            let parsed: EventsInput = serde_json::from_value(request.inputs)?;
-            let result = run_events(&parsed)?;
-            serde_json::to_writer(output, &result)?;
+            let parsed: EventsInput =
+                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
+            let result = run_events(&parsed).map_err(|error| error.code)?;
+            serde_json::to_writer(output, &result).map_err(|_| "output_error")
         }
         "drift" => {
             if request.scenario != "synthetic" {
-                return Err("drift 分支仅适用于 synthetic 场景".into());
+                return Err("invalid_scenario_branch");
             }
-            let parsed: DriftInput = serde_json::from_value(request.inputs)?;
-            let result = run_drift(&parsed)?;
-            serde_json::to_writer(output, &result)?;
+            let parsed: DriftInput =
+                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
+            let result = run_drift(&parsed).map_err(|error| error.code)?;
+            serde_json::to_writer(output, &result).map_err(|_| "output_error")
         }
         "consumer" => {
             if request.scenario != "synthetic" {
-                return Err("consumer 分支仅适用于 synthetic 场景".into());
+                return Err("invalid_scenario_branch");
             }
-            let parsed: ConsumerInput = serde_json::from_value(request.inputs)?;
-            let result = run_consumer(&parsed)?;
-            serde_json::to_writer(output, &result)?;
+            let parsed: ConsumerInput =
+                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
+            let result = run_consumer(&parsed).map_err(|error| error.code)?;
+            serde_json::to_writer(output, &result).map_err(|_| "output_error")
         }
-        other => return Err(format!("未知监测分支：{other}").into()),
+        _ => Err("unknown_branch"),
     }
-    Ok(())
 }
 
-fn main() -> Result<()> {
-    run(io::stdin().lock(), io::stdout().lock())
+fn main() -> ExitCode {
+    match run(io::stdin().lock(), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(code) => {
+            eprintln!("{code}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    #[test]
+    fn errors_return_static_codes_without_echoing_inputs() {
+        let sentinel = "SECRET_INPUT_SENTINEL_9f3c";
+        let cases = [
+            (format!("{{\"secret\":\"{sentinel}\"}}"), "invalid_request"),
+            (
+                format!(
+                    "{{\"id\":\"{sentinel}\",\"scenario\":\"synthetic\",\"branch\":\"drift\",\"inputs\":{{}}}}"
+                ),
+                "invalid_id",
+            ),
+            (
+                format!(
+                    "{{\"id\":null,\"scenario\":\"{sentinel}\",\"branch\":\"drift\",\"inputs\":{{}}}}"
+                ),
+                "unknown_scenario",
+            ),
+            (
+                format!(
+                    "{{\"id\":null,\"scenario\":\"synthetic\",\"branch\":\"{sentinel}\",\"inputs\":{{}}}}"
+                ),
+                "unknown_branch",
+            ),
+            (
+                "{\"id\":null,\"scenario\":\"yangquan\",\"branch\":\"events\",\"inputs\":{}}"
+                    .to_owned(),
+                "invalid_scenario_branch",
+            ),
+            (
+                format!(
+                    "{{\"id\":null,\"scenario\":\"synthetic\",\"branch\":\"drift\",\"inputs\":{{\"{sentinel}\":1}}}}"
+                ),
+                "invalid_inputs",
+            ),
+            (
+                format!(
+                    "{{\"id\":null,\"scenario\":\"synthetic\",\"branch\":\"drift\",\"inputs\":{{\"version\":\"{sentinel}\",\"column\":\"x\",\"statistic\":\"bad\",\"reference\":[1.0],\"windows\":[[1.0]],\"threshold\":0.5,\"comparison\":\"gt\"}}}}"
+                ),
+                "invalid_monitoring",
+            ),
+        ];
+
+        for (payload, expected) in cases {
+            let mut out = Vec::new();
+            let err = run(payload.as_bytes(), &mut out).unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.contains(sentinel));
+            assert!(out.is_empty());
+        }
+    }
 }
