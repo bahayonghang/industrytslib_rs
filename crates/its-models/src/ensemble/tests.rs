@@ -154,18 +154,31 @@ fn export_and_reload_hist_with_categorical_and_verify_sha256() {
 }
 
 #[test]
-fn standardize_fit_1d_matches_two_pass_population_std() {
+fn standardize_fit_1d_matches_neumaier_population_std() {
     let ctx = RunContext::new(1 << 20, None);
     let values: Vec<f64> = (0..48)
         .map(|i| 6.8 + ((i as f64) * 0.37).sin() * 0.07)
         .collect();
     let stdz = Standardize::fit_1d(&values, [0, 48], &ctx).unwrap();
-    let mean = values.iter().sum::<f64>() / 48.0;
-    let var = values
-        .iter()
-        .map(|&v| (v - stdz.mean[0]) * (v - stdz.mean[0]))
-        .sum::<f64>()
-        / 48.0;
+    fn neumaier(xs: impl IntoIterator<Item = f64>) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut corr = 0.0_f64;
+        for x in xs {
+            let next = sum + x;
+            corr += if sum.abs() >= x.abs() {
+                (sum - next) + x
+            } else {
+                (x - next) + sum
+            };
+            sum = next;
+        }
+        sum + corr
+    }
+    let mean = neumaier(values.iter().copied()) / 48.0;
+    let var = neumaier(values.iter().map(|&v| {
+        let d = v - stdz.mean[0];
+        d * d
+    })) / 48.0;
     assert!((stdz.mean[0] - mean).abs() <= 4.0 * f64::EPSILON * mean.abs());
     assert_eq!(stdz.scale[0].to_bits(), var.sqrt().to_bits());
 }

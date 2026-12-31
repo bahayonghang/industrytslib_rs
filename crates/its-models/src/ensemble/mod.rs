@@ -103,11 +103,19 @@ impl Standardize {
         let mean = sum / n;
         let mean = mean + ((-mean).mul_add(n, sum) + corr) / n;
         let mut squares = 0.0;
+        let mut sq_corr = 0.0;
         for &v in slice {
             let d = v - mean;
-            squares += d * d;
+            let sq = d * d;
+            let next = squares + sq;
+            sq_corr += if squares.abs() >= sq.abs() {
+                (squares - next) + sq
+            } else {
+                (sq - next) + squares
+            };
+            squares = next;
         }
-        let var = squares / n;
+        let var = (squares + sq_corr) / n;
         let roundoff = n * f64::EPSILON;
         let bound = roundoff * var + (roundoff * mean).powi(2);
         let scale = if var.is_finite() && var <= bound {
