@@ -5,6 +5,7 @@ import re
 from collections import Counter, defaultdict
 from typing import NamedTuple
 
+from casebook import VERSION as CPU2_VERSION, scope as cpu2_scope
 from evidence import difference, digest, load, missing_field, numerical_rule, preapproved
 from freeze import DL, NSGA, RIDGE, SCAN
 from measure import PLATFORMS, statistics
@@ -29,18 +30,72 @@ class Ticket(NamedTuple):
     features: tuple = ()
 
 
-TICKETS = {4: Ticket(PREPROCESS, 'its-preprocess', 'preprocess_reference', 'preprocess'),
-           5: Ticket(CLEANING, 'its-preprocess', 'clean_reference', 'preprocess'),
-           10: Ticket((RIDGE,), 'its-models', 'ridge_reference', 'train_predict', ('ridge',)),
-           11: Ticket((DL,), 'its-train', 'dlinear_reference', 'train_predict', ('dlinear',)),
-           13: Ticket((NSGA,), 'its-opt', 'solver_reference', 'solve'),
-           14: Ticket((SCAN,), 'its-nn', 'scan_reference', 'selective_scan')}
+P1_TICKETS = {4: Ticket(PREPROCESS, 'its-preprocess', 'preprocess_reference', 'preprocess'),
+              5: Ticket(CLEANING, 'its-preprocess', 'clean_reference', 'preprocess'),
+              10: Ticket((RIDGE,), 'its-models', 'ridge_reference', 'train_predict', ('ridge',)),
+              11: Ticket((DL,), 'its-train', 'dlinear_reference', 'train_predict', ('dlinear',)),
+              13: Ticket((NSGA,), 'its-opt', 'solver_reference', 'solve'),
+              14: Ticket((SCAN,), 'its-nn', 'scan_reference', 'selective_scan')}
+CPU2_TICKETS = {
+    18: Ticket((
+        'time_series:forecasting:Forecasting_LSTM', 'time_series:soft_sensor:VanillaLSTM',
+        'time_series:soft_sensor:GRU', 'time_series:forecasting:Linear',
+    ), 'its-train', 'recurrent_reference', 'train_predict', ('recurrent',)),
+    19: Ticket((
+        'time_series:forecasting:Transformer', 'time_series:forecasting:iTransformer',
+        'time_series:forecasting:PatchTST',
+    ), 'its-train', 'attention_reference', 'train_predict', ('attention',)),
+    29: Ticket((
+        'direct:trajectory:fixed_basis', 'direct:trajectory:nurbs', 'direct:search:keep_last',
+        'direct:search:rule_smoothing', 'direct:world:virtual_tracking',
+    ), 'its-decision', 'trajectory_reference', 'decide', ('ridge',)),
+    34: Ticket((
+        'MLTrainer:regressor:ElasticNet', 'MLTrainer:regressor:Lasso', 'MLTrainer:regressor:KNeighbors',
+        'MLTrainer:regressor:LinearRegression', 'MLTrainer:regressor:SVR', 'direct:external:pls',
+    ), 'its-models', 'regression_reference', 'train_predict', ('regression',)),
+    35: Ticket((
+        'MLTrainer:regressor:ExtraTrees', 'MLTrainer:regressor:GradientBoosting',
+        'MLTrainer:regressor:HistGradientBoosting', 'MLTrainer:regressor:RandomForest',
+    ), 'its-models', 'ensemble_reference', 'train_predict', ('ensemble',)),
+    72: Ticket((), 'its-runtime', 'monitoring_reference', 'monitoring', ('monitoring',)),
+}
+TICKETS = {**P1_TICKETS, **CPU2_TICKETS}
 SDK_VERSION = '0.1.0'
 ZDT1 = 'synthetic_zdt1_2d'
 ZDT1_SHA = '753d0957632f865ec1b0dd47dc9996f495db79fb8e4874cb2c6c528a096cebb5'
 
 
-def workload(branch, inputs):
+def allowed_tasks(book, number):
+    ticket = book['tickets'][str(number)]
+    tasks = {}
+    for entry in ticket['references'].values():
+        for lookup, branches in entry['cases'].items():
+            name = None if number == 72 else lookup
+            bucket = tasks.setdefault(name, set())
+            for item in branches.values():
+                bucket.add(item['task'])
+    return tasks
+
+
+def workload(branch, inputs, *, issue=None):
+    if issue in CPU2_TICKETS:
+        if isinstance(inputs.get('values'), list) and inputs['values']:
+            return len(inputs['values']), 'rows'
+        if isinstance(inputs.get('x'), list) and inputs['x']:
+            return len(inputs['x']), 'windows'
+        if isinstance(inputs.get('design'), list) and inputs['design']:
+            return len(inputs['design']), 'rows'
+        if isinstance(inputs.get('windows'), list) and inputs['windows']:
+            return len(inputs['windows']), 'windows'
+        if isinstance(inputs.get('events'), list) and inputs['events']:
+            return len(inputs['events']), 'rows'
+        if isinstance(inputs.get('rows'), list) and inputs['rows']:
+            return len(inputs['rows']), 'rows'
+        if isinstance(inputs.get('reference_curve'), list) and inputs['reference_curve']:
+            return len(inputs['reference_curve']), 'steps'
+        if isinstance(inputs.get('current_point'), list) and inputs['current_point']:
+            return len(inputs['current_point']), 'rows'
+        return 1, 'rows'
     if branch in ('rank_deficient', IMPORT):
         return len(inputs['windows']) + len(inputs['holdout']), 'windows'
     if branch.startswith(('individual_', 'shared_')):
@@ -76,7 +131,43 @@ def _scan_order(path, blocks):
     return 3, 0, int(field == 'updated_weights')
 
 
-def evaluate(book, name, branch, scenario, case, outputs, stamp):
+def _evaluate_cpu2(book, issue, name, scenario, case, outputs, task, stamp):
+    if not preapproved(book, stamp):
+        return 'difference_only', None
+    ticket = book['tickets'][str(issue)]
+    binding_key = 'monitoring' if issue == 72 else name
+    bindings = ticket['bindings'][binding_key]
+    precision = ticket['precision']
+    ref = case['outputs']
+    if not isinstance(outputs, dict):
+        return 'failed', {'max_abs': {}, 'first_difference': 'outputs'}
+    maximum = {}
+    first = missing_field(ref, outputs, '', None)
+    for field, expected in ref.items():
+        if field not in outputs:
+            continue
+        unit = bindings.get(field)
+        if not isinstance(unit, str) or not unit:
+            raise ValueError(f'输出未绑定：{binding_key}/{field}')
+        target = cpu2_scope(name, task, field, unit, scenario, precision)
+        if target is None:
+            issue_path = difference(expected, outputs[field], field, None, maximum, None)
+        else:
+            rule = numerical_rule(book, target)
+            if rule is None:
+                raise ValueError(f'没有唯一的预批档位：{target}')
+            issue_path = difference(expected, outputs[field], field, rule, maximum, None)
+        if issue_path and not first:
+            first = issue_path
+    return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
+
+
+def evaluate(book, name, branch, scenario, case, outputs, stamp, *, issue=None, task=None):
+    if issue in CPU2_TICKETS:
+        if task is None:
+            lookup = scenario if issue == 72 else name
+            task = book['tickets'][str(issue)]['references'][scenario]['cases'][lookup][branch]['task']
+        return _evaluate_cpu2(book, issue, name, scenario, case, outputs, task, stamp)
     if not preapproved(book, stamp):
         return 'difference_only', None
     ref = case['outputs']
@@ -128,6 +219,25 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp):
 
 
 def expected_records(root, number):
+    if number in CPU2_TICKETS:
+        book = load(root / f'rules/{CPU2_VERSION}.json')
+        ticket = book['tickets'][str(number)]
+        precision = ticket['precision']
+        related = list(ticket.get('related_ids', ()))
+        rows = {}
+        for scenario, info in ticket['references'].items():
+            for lookup, branches in info['cases'].items():
+                name = None if number == 72 else lookup
+                for branch, meta in branches.items():
+                    rows[name, branch, scenario] = dict(
+                        id=name, task=meta['task'], capability=TICKETS[number].capability,
+                        device='cpu', precision=precision, rule_version=CPU2_VERSION,
+                        scenario=scenario, branch=branch, related_ids=related,
+                        applicability=f'{scenario}/{branch}',
+                        reference=info['reference'], reference_sha256=info['reference_sha256'],
+                        input_sha256=meta['input_sha256'],
+                    )
+        return rows
     records = load(root / 'issues/3.json')['records']
     rows = {(r['id'], r['branch'], r['scenario']): r for r in records
             if r['id'] in TICKETS[number].ids and not (number == 14 and r['scenario'] != 'synthetic')}
@@ -151,22 +261,24 @@ def expected_records(root, number):
     return rows
 
 
-def validate_index(root, number, records, book):
+def validate_index(root, number, records, book, *, partial=False):
     expected = expected_records(root, number)
+    required_keys = {k for k in expected if not partial or k[2] == 'synthetic'}
     batches = defaultdict(Counter)
     for row in records:
         group = row['platform'], row['client'], row['batch'], tuple(row['features'])
         batches[group][row['id'], row['branch'], row['scenario']] += 1
-    required = Counter(expected.keys())
+    required = Counter(required_keys)
     if not batches or any(group != required for group in batches.values()):
         raise ValueError(f'#{number} 分支或场景不完整')
     builds = {}
+    expected_version = CPU2_VERSION if number in CPU2_TICKETS else VERSION
     for row in records:
         source = expected[row['id'], row['branch'], row['scenario']]
         if (any(row[k] != source[k] for k in ('reference', 'reference_sha256', 'input_sha256',
                                              'task', 'device', 'precision', 'rule_version', 'applicability', 'related_ids'))
                 or row['implementation_version'] != SDK_VERSION or row['features'] != list(TICKETS[number].features)
-                or row['rule_version'] != VERSION or row['approval'] != book['approval']
+                or row['rule_version'] != expected_version or row['approval'] != book['approval']
                 or not preapproved(book, row['comparison_at'])
                 or row['capability'] != source['capability'] or row['client'] != 'rust-sdk'
                 or row['platform'] not in PLATFORMS or row['status'] not in ('passed', 'failed', 'blocked')):
@@ -230,14 +342,14 @@ def _validate_cost(sample, units, unit):
         raise ValueError('工作量、延迟分位或吞吐量不符')
 
 
-def validate_measurement(book, row, reference, result):
+def validate_measurement(book, row, reference, result, *, issue=None):
     if row['id'] == DL:
         checksum = row['performance']['reload']['prediction_sha256']
         if any(digest(result['outputs'][key]) != checksum for key in ('updated_prediction', 'reloaded_prediction')):
             raise ValueError('DLinear 独立重载预测与实测不符')
     status, errors = evaluate(book, row['id'], row['branch'], row['scenario'], reference,
-                              result['outputs'], row['comparison_at'])
-    if (workload(row['branch'], reference['inputs']) != (row['performance']['units'], row['performance']['unit'])
+                              result['outputs'], row['comparison_at'], issue=issue, task=row['task'])
+    if (workload(row['branch'], reference['inputs'], issue=issue) != (row['performance']['units'], row['performance']['unit'])
             or status != row['status'] or digest(errors) != digest(row['error'])
             or result['performance'] != row['performance'] or result['platform'] != row['platform']):
         raise ValueError(f"原生判定不符：{row['id']}/{row['branch']}")
