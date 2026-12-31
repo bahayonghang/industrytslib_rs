@@ -223,6 +223,9 @@ with open(sys.argv[1], encoding="utf-8") as stream:
             echo "$label 特性越界引入禁用依赖" >&2
             return 1
         fi
+        if [[ "$label" == regression ]]; then
+            "${cargo[@]}" build "${args[@]}" -p "$pkg" --features "$feat" --example regression_reference
+        fi
         "${cargo[@]}" test "${args[@]}" -p "$pkg" --features "$feat" --tests --examples
     done
     local consumer_mon=(--locked --no-default-features --target "$target"
