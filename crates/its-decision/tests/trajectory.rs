@@ -483,3 +483,73 @@ fn calibrated_response_uses_its_models_ridge() {
     assert_eq!(out.score_output.work.generations, Some(0));
     assert!((out.score_output.prediction[0][0] - (0.5 - 0.375)).abs() < 1e-12);
 }
+
+#[cfg(feature = "ridge")]
+#[test]
+fn rule_profile_score_includes_nonzero_quality_cost() {
+    use its_core::RunContext;
+    use its_decision::decision::calibrated::{CalibratedResponse, evaluate_rule_profile};
+    use its_decision::decision::{KpiMetricRule, KpiPhysicalConfig, ResponseSpec, RuleProfile};
+    use its_decision::dispatch::{EnvelopeConfig, EnvelopeVariable};
+
+    let ctx = RunContext::new(4 << 20, None);
+    let spec = ResponseSpec {
+        history_samples: (0..48).map(|i| i as f64).collect(),
+        fit_range: [0, 48],
+        history_index: 47,
+        design: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        labels: vec![1.0, 2.0],
+        alpha: 1.0,
+        fit_intercept: false,
+        solver: "svd".to_owned(),
+        limit: 0.1,
+        aim: 0.0,
+        tolerance: 0.5,
+    };
+    let resp = CalibratedResponse::fit(&spec, &ctx).unwrap();
+    let env = EnvelopeConfig {
+        baseline_window_points: 1,
+        terminal_window_points: 0,
+        terminal_final_band_ratio: 0.0,
+        terminal_target_policy: "candidate_terminal".to_owned(),
+        projection_mode: "diagnostic_only".to_owned(),
+        variables: vec![
+            EnvelopeVariable {
+                name: "cv_0".to_owned(),
+                max_abs_delta_from_recent_mean: 1.0,
+            },
+            EnvelopeVariable {
+                name: "cv_1".to_owned(),
+                max_abs_delta_from_recent_mean: 1.0,
+            },
+        ],
+    };
+    let kpi = KpiPhysicalConfig {
+        enabled: true,
+        metrics: (0..2)
+            .map(|j| KpiMetricRule {
+                name: format!("response_{j}"),
+                valid_min: -5.0,
+                valid_max: 5.0,
+                max_step_jump: 0.5,
+                max_history_tail_jump: 0.5,
+            })
+            .collect(),
+    };
+    let out = evaluate_rule_profile(
+        RuleProfile::KeepLast,
+        4,
+        &[0.4, 0.6],
+        &[0.0, 0.0],
+        &[1.0, 1.0],
+        &[0.5, 0.5],
+        &env,
+        &kpi,
+        &resp,
+        &ctx,
+    )
+    .unwrap();
+    assert!(out.costs.quality > 0.0);
+    let expected = out.costs.tracking + out.costs.quality + out.costs.reachability;
+    assert!((out.score - expected).abs() < 1e-15);
+}

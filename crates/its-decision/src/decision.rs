@@ -566,7 +566,7 @@ pub mod calibrated {
             profile_smoothness_costs(&candidate, current, horizon)?;
         let (kpi_failures, kpi_cost) =
             validate_kpi_physical(&score_output.prediction, &baseline_prediction, kpi)?;
-        let score = tracking + reachability;
+        let score = tracking + quality + reachability;
 
         let upstream_masks = [true, kpi_failures.is_empty(), kpi_failures.is_empty()];
         let motion = evaluate_motion(&scored_curve, current, lower, upper, rate_limits)?;
