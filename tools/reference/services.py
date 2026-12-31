@@ -33,22 +33,48 @@ SUITES = {
     'live': Suite(9, 'its-data', 'live', ('files',)),
     'live_windows': Suite(9, 'its-dataset', 'live_windows', ('files',)),
 }
+# SQL Server 独立引用契约，不改动已发布 #6/#8/#9 锁定的 history.json 摘要。
+OPTIONAL_SUITES = {
+    'mssql': Suite(7, 'its-data', 'mssql', ('files', 'mssql'), ('MSSQL',)),
+}
+ALL_SUITES = {**SUITES, **OPTIONAL_SUITES}
 ISSUES = {suite.issue for suite in SUITES.values()}
+CAPTURE_ISSUES = {suite.issue for suite in ALL_SUITES.values()}
 REFERENCE = 'references/history.json'
 REFERENCE_DIGEST = 'a41225c196c42caa247a154c61b986db14f7b37f91ab4abbc5764461e24798e1'
+MSSQL_REFERENCE = 'references/history-mssql.json'
+MSSQL_REFERENCE_DIGEST = 'b2e1ce731d8a24b766ba506ce5708f858bdcc07a57a08e2847e75df8b1e2d0a7'
 SCENARIO = 'revision-history'
 
 
-def contracts(root):
+def contracts(root, *, include_optional=False):
     pack = load(root / REFERENCE)
     if digest(pack) != REFERENCE_DIGEST:
         raise ValueError('服务版本、输入或验收用例与冻结记录不符')
-    cases = pack['items'][SCENARIO]
+    cases = dict(pack['items'][SCENARIO])
     fixture = cases['live']['inputs']
     actual = hashlib.sha256((ROOT / fixture['fixture']).read_bytes()).hexdigest()
     if cases.keys() != SUITES.keys() or any(c['inputs']['fixture_sha256'] != actual for c in cases.values()):
         raise ValueError('数据源未共用冻结的修订记录')
+    if include_optional:
+        mssql_pack = load(root / MSSQL_REFERENCE)
+        if MSSQL_REFERENCE_DIGEST is not None and digest(mssql_pack) != MSSQL_REFERENCE_DIGEST:
+            raise ValueError('SQL Server 参考契约摘要不符')
+        mssql_cases = mssql_pack['items'][SCENARIO]
+        if mssql_cases.keys() != OPTIONAL_SUITES.keys() or any(
+                c['inputs']['fixture_sha256'] != actual for c in mssql_cases.values()):
+            raise ValueError('SQL Server 数据源未共用冻结的修订记录')
+        cases.update(mssql_cases)
     return cases
+
+
+def reference_info(name, root=None):
+    if name in OPTIONAL_SUITES:
+        checksum = MSSQL_REFERENCE_DIGEST
+        if checksum is None and root is not None:
+            checksum = digest(load(root / MSSQL_REFERENCE))
+        return MSSQL_REFERENCE, checksum
+    return REFERENCE, REFERENCE_DIGEST
 
 
 def check_observed(name, case, outputs):
@@ -57,7 +83,7 @@ def check_observed(name, case, outputs):
 
 
 def checked_tests(suite, text):
-    spec = SUITES[suite]
+    spec = ALL_SUITES[suite]
     names = sorted(re.findall(r'^test ([^\s]+) \.\.\. ok\s*$', text, re.M))
     result = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured;', text, re.M)
     if (not names or len(set(names)) != len(names) or result != [str(len(names))]
@@ -78,17 +104,18 @@ def summarize(trials):
 
 
 def require_suites(issue, records):
-    required = {name for name, suite in SUITES.items() if suite.issue == issue}
+    required = {name for name, suite in ALL_SUITES.items() if suite.issue == issue}
     if len(records) != len(required) or {r['branch'] for r in records} != required:
         raise ValueError(f'#{issue} 数据源场景重复或不完整')
 
 
-def identity(name, case):
-    suite = SUITES[name]
+def identity(name, case, *, root=None):
+    suite = ALL_SUITES[name]
+    ref, ref_sha = reference_info(name, root=root)
     return dict(id=None, related_ids=case['inputs']['downstream'], scenario=SCENARIO,
                 task='data', branch=name, client='rust-sdk', device='cpu', precision='exact',
                 capability=suite.target, features=list(suite.features), rule_version='history-v1',
-                applicability=case['inputs']['protocol'], reference=REFERENCE, reference_sha256=REFERENCE_DIGEST,
+                applicability=case['inputs']['protocol'], reference=ref, reference_sha256=ref_sha,
                 input_sha256=digest(case['inputs']), result=f'runs/{suite.issue}.json',
                 status='contract_verified', error=None, reason=None,
                 approval=None,
@@ -130,15 +157,15 @@ def validate_release(name, suite, row, tests):
 
 def validate_services(root, issue, records):
     require_suites(issue, records)
-    cases = contracts(root)
+    cases = contracts(root, include_optional=issue == 7)
     groups = set()
     binaries = {}
     images = {}
     for row in records:
         name = row['branch']
         case = cases[name]
-        suite = SUITES[name]
-        if any(row[k] != v for k, v in identity(name, case).items()):
+        suite = ALL_SUITES[name]
+        if any(row[k] != v for k, v in identity(name, case, root=root).items()):
             raise ValueError(f'{name} 数据源记录与版本、范围或命令不匹配')
         batch = row['batch'], row['platform'], row['implementation_version']
         perf = row['performance']
@@ -148,6 +175,10 @@ def validate_services(root, issue, records):
                 perf.get('sqlite') != '3.54.1' or not isinstance(perf.get('cc'), str)
                 or not re.fullmatch(r'(?:msvc|gcc|clang)-[0-9][A-Za-z0-9 ._()+-]{0,95}', perf['cc'])):
             raise ValueError('SQLite 版本或 C 编译器版本不符')
+        if name == 'mssql' and (
+                not isinstance(perf.get('sql_server'), str)
+                or not re.fullmatch(r'16\.[0-9]+\.[0-9]+\.[0-9]+', perf['sql_server'])):
+            raise ValueError('SQL Server 版本不符')
         refs = case['inputs']['images']
         ids = perf.get('image_ids')
         if perf.get('images') != refs or not isinstance(ids, list) or len(ids) != len(refs):
