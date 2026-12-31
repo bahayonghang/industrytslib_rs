@@ -17,6 +17,8 @@ pub mod recurrent;
 mod payload;
 #[cfg(feature = "ridge")]
 pub mod ridge;
+#[cfg(feature = "regression")]
+pub mod regression;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
 mod score;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]

@@ -2,3 +2,5 @@
 
 #[cfg(feature = "ridge")]
 pub mod ridge;
+#[cfg(feature = "regression")]
+pub mod regression;
