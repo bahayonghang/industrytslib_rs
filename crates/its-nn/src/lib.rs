@@ -2,6 +2,8 @@
 
 #[cfg(feature = "dlinear")]
 pub mod decomposition;
+#[cfg(feature = "recurrent")]
+pub mod recurrent;
 
 use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Deserialize, Serialize};
