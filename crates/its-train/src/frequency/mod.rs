@@ -1,4 +1,4 @@
-//! 小波与频域预测模型原生 Adam 训练器（精确匹配 PyTorch 复数 Adam 共享模方二阶矩）与参考分派。
+//! 小波与频域预测模型原生 Adam 训练器（实测匹配 PyTorch 2.15.0 复数 Adam 实/虚部独立二阶矩）与参考分派。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,8 +47,33 @@ fn build_windows_from_series(
     pred_len: usize,
     channels: usize,
     seed_offset: f64,
-) -> (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>) {
+    origin: &str,
+) -> Result<(Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>), FrequencyError> {
+    if seq_len == 0 || pred_len == 0 || channels == 0 {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidConfig,
+            "window",
+            origin,
+            "seq_len、pred_len 与 channels 必须大于 0",
+        ));
+    }
     let total = norm.len();
+    let window_span = seq_len.checked_add(pred_len).ok_or_else(|| {
+        FrequencyError::new(
+            FrequencyErrorKind::InvalidConfig,
+            "window",
+            origin,
+            "seq_len + pred_len 溢出",
+        )
+    })?;
+    if total < window_span {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidInput,
+            "values",
+            origin,
+            format!("序列长度 {total} 小于 seq_len + pred_len = {window_span}"),
+        ));
+    }
     let mut mc = Vec::with_capacity(total);
     for t in 0..total {
         let mut row = Vec::with_capacity(channels);
@@ -68,14 +93,14 @@ fn build_windows_from_series(
         }
         mc.push(row);
     }
-    let max_start = total - seq_len - pred_len;
+    let max_start = total - window_span;
     let mut xs = Vec::with_capacity(max_start + 1);
     let mut ys = Vec::with_capacity(max_start + 1);
     for s in 0..=max_start {
         xs.push(mc[s..s + seq_len].to_vec());
         ys.push(mc[s + seq_len..s + seq_len + pred_len].to_vec());
     }
-    (xs, ys)
+    Ok((xs, ys))
 }
 
 fn slice_batch_tensor(
@@ -84,11 +109,35 @@ fn slice_batch_tensor(
     width: usize,
     origin: &str,
 ) -> Result<Tensor, FrequencyError> {
+    if indices.is_empty() || windows.is_empty() {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidInput,
+            "indices",
+            origin,
+            "切片索引或窗口集合不能为空",
+        ));
+    }
     let batch = indices.len();
     let seq_len = windows[0].len();
     let mut flat = Vec::with_capacity(batch * seq_len * width);
     for &idx in indices {
-        for row in &windows[idx] {
+        let win = windows.get(idx).ok_or_else(|| {
+            FrequencyError::new(
+                FrequencyErrorKind::InvalidInput,
+                "indices",
+                origin,
+                format!("窗口索引 {idx} 越界（总数 {}）", windows.len()),
+            )
+        })?;
+        for row in win {
+            if row.len() < width {
+                return Err(FrequencyError::new(
+                    FrequencyErrorKind::InvalidInput,
+                    "width",
+                    origin,
+                    format!("窗口列数 {} 小于请求宽度 {width}", row.len()),
+                ));
+            }
             flat.extend_from_slice(&row[..width]);
         }
     }
@@ -337,13 +386,10 @@ fn rebuild_model(
                     )
                 })?;
             cfg.shared_adjacency = id == WAVEFORM_SHARED_ID;
-            let buf_opt = if f32_buf.is_empty() {
-                None
-            } else {
-                Some(f32_buf)
-            };
             Ok(FrequencyModel::WaveForM(WaveForM::from_state(
-                cfg, params, buf_opt,
+                cfg,
+                params,
+                Some(f32_buf),
             )?))
         }
         WAVEMOE_ID | MTWAVEMOE_ID => {
@@ -357,13 +403,10 @@ fn rebuild_model(
                     )
                 })?;
             cfg.is_mt = id == MTWAVEMOE_ID;
-            let buf_opt = if f32_buf.is_empty() {
-                None
-            } else {
-                Some(f32_buf)
-            };
             Ok(FrequencyModel::WaveMOE(WaveMoe::from_state(
-                cfg, params, buf_opt,
+                cfg,
+                params,
+                Some(f32_buf),
             )?))
         }
         WPMIXER_ID => {
@@ -624,10 +667,25 @@ pub fn run_train_branch(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let train_end = inputs
-        .get("train_end")
-        .and_then(Value::as_u64)
-        .unwrap_or(48) as usize;
+    let train_end = match inputs.get("train_end") {
+        Some(v) => v.as_u64().ok_or_else(|| {
+            FrequencyError::new(
+                FrequencyErrorKind::InvalidInput,
+                "train_end",
+                id,
+                "train_end 期望正整数",
+            )
+        })? as usize,
+        None => 48,
+    };
+    if train_end == 0 || train_end > values.len() {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidInput,
+            "train_end",
+            id,
+            format!("train_end={train_end} 越界（序列长度 {}）", values.len()),
+        ));
+    }
     let seq_len = inputs
         .get("seq_len")
         .and_then(Value::as_u64)
@@ -675,6 +733,14 @@ pub fn run_train_branch(
                 "缺少 epochs",
             )
         })? as usize;
+    if epochs == 0 {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidConfig,
+            "epochs",
+            id,
+            "epochs 必须大于 0",
+        ));
+    }
     let batch_size = inputs
         .get("batch_size")
         .and_then(Value::as_u64)
@@ -686,6 +752,14 @@ pub fn run_train_branch(
                 "缺少 batch_size",
             )
         })? as usize;
+    if batch_size == 0 {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::InvalidConfig,
+            "batch_size",
+            id,
+            "batch_size 必须大于 0",
+        ));
+    }
     let lr = inputs.get("lr").and_then(Value::as_f64).ok_or_else(|| {
         FrequencyError::new(FrequencyErrorKind::InvalidInput, "lr", id, "缺少 lr")
     })?;
@@ -741,10 +815,26 @@ pub fn run_train_branch(
     let is_dual = matches!(id, WAVEMOE_ID | MTWAVEMOE_ID);
     let is_wpmixer = id == WPMIXER_ID;
     let dual_split = if is_dual {
-        cfg_json
+        let split = cfg_json
             .get("in_channels")
             .and_then(Value::as_u64)
-            .unwrap_or(0) as usize
+            .ok_or_else(|| {
+                FrequencyError::new(
+                    FrequencyErrorKind::InvalidConfig,
+                    "in_channels",
+                    id,
+                    "双输出模型缺少有效整数 in_channels",
+                )
+            })? as usize;
+        if split == 0 || split > c_out {
+            return Err(FrequencyError::new(
+                FrequencyErrorKind::InvalidConfig,
+                "in_channels",
+                id,
+                format!("in_channels={split} 超出 c_out={c_out}"),
+            ));
+        }
+        split
     } else {
         0
     };
@@ -752,13 +842,20 @@ pub fn run_train_branch(
     let (mean, scale) = population_mean_std(&values[..train_end], id)?;
     let norm: Vec<f64> = values.iter().map(|v| (v - mean) / scale).collect();
     let (xs_all, ys_all) =
-        build_windows_from_series(&norm, seq_len, pred_len, in_width.max(c_out), 0.13);
+        build_windows_from_series(&norm, seq_len, pred_len, in_width.max(c_out), 0.13, id)?;
 
     let init_spec = parse_init_spec(inputs, id)?;
-    let adam_eps = inputs
-        .get("adam_eps")
-        .and_then(Value::as_f64)
-        .unwrap_or(1e-8);
+    let adam_eps = match inputs.get("adam_eps") {
+        Some(v) => v.as_f64().ok_or_else(|| {
+            FrequencyError::new(
+                FrequencyErrorKind::InvalidConfig,
+                "adam_eps",
+                id,
+                "adam_eps 期望正有限浮点值",
+            )
+        })?,
+        None => 1e-8,
+    };
     if !adam_eps.is_finite() || adam_eps <= 0.0 {
         return Err(FrequencyError::new(
             FrequencyErrorKind::InvalidConfig,
@@ -911,7 +1008,14 @@ pub fn run_train_branch(
         }
     }
 
-    let mut best = best_model.expect("epochs >= 1");
+    let mut best = best_model.ok_or_else(|| {
+        FrequencyError::new(
+            FrequencyErrorKind::InvalidConfig,
+            "epochs",
+            id,
+            "训练未产生可用检查点",
+        )
+    })?;
     let tx = slice_batch_tensor(&xs_all, &test_idx, in_width, id)?;
     let ty = slice_batch_tensor(&ys_all, &test_idx, c_out, id)?;
     let tkey = format!("{id}.test.{seed}");

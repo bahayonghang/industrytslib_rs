@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use candle_core::{DType, Device, Tensor};
+use candle_core::{Device, Tensor};
 use its_nn::frequency::graph::{
     Conv2dParams, DilatedInception, GpLayerNorm, GpModule, GpModuleConfig, GpModuleLayer,
     GraphConstructor, MixProp,
@@ -945,18 +945,16 @@ impl WaveForM {
     pub fn f32_buffers(&self) -> NamedTensors {
         let mut out = NamedTensors::new();
         let dev = &Device::Cpu;
-        let origin = self.config.model_id();
         for (k, v) in [
             ("dwt.h0", &self.dwt.h0),
             ("dwt.h1", &self.dwt.h1),
             ("idwt.g0", &self.idwt.g0),
             ("idwt.g1", &self.idwt.g1),
         ] {
-            if let Ok(t) = Tensor::from_vec(v.clone(), (1, 1, v.len()), dev) {
-                out.insert(k.into(), t);
-            } else {
-                let _ = origin;
-            }
+            out.insert(
+                k.into(),
+                Tensor::from_vec(v.clone(), (1, 1, v.len()), dev).expect("dwt/idwt buffer tensor"),
+            );
         }
         out
     }
@@ -1023,8 +1021,9 @@ impl WaveForM {
             self.last_adj_build_calls.store(1, Ordering::Relaxed);
             Some(a)
         } else {
+            let active_calls = self.nets.iter().filter(|n| n.config.out_dim > 0).count();
             self.last_adj_build_calls
-                .store(self.nets.len(), Ordering::Relaxed);
+                .store(active_calls, Ordering::Relaxed);
             None
         };
 
@@ -1045,7 +1044,6 @@ impl WaveForM {
                         None
                     },
                     &self.graph_constructor,
-                    !self.config.shared_adjacency,
                 )
                 .map_err(|e| tensor_err(origin, "gp_module", e))?;
             let new_c = new_c
@@ -1088,9 +1086,4 @@ impl WaveForM {
         linear_nd_f32(&tail, &self.projection_w, Some(&self.projection_b))
             .map_err(|e| tensor_err(origin, "projection", e))
     }
-}
-
-pub fn new_zero_dwt_check(wavelet: &str) -> Result<DType, FrequencyError> {
-    let _ = wavelet_filters(wavelet).map_err(|e| tensor_err(WAVEFORM_ID, "wavelet", e))?;
-    Ok(DType::F32)
 }

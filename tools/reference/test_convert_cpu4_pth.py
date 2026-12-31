@@ -67,6 +67,22 @@ class ConvertCpu4PthTest(unittest.TestCase):
             if saved_torch is not None:
                 sys.modules['torch'] = saved_torch
 
+    def test_allowlist_rejects_path_traversal(self):
+        import json
+
+        mod = _load_module()
+        data = json.loads(RULES.read_text(encoding='utf-8'))
+        case = data['tickets']['23']['references']['synthetic']['cases']['time_series:forecasting:FreqMoE']['train_401']
+        for bad_ref in ('controlled:../evil.pth', 'controlled:sub/a.pth', 'controlled:sub\\a.pth'):
+            bad = json.loads(json.dumps(data))
+            bad['tickets']['23']['references']['synthetic']['cases']['time_series:forecasting:FreqMoE']['train_401']['object']['reference'] = bad_ref
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / 'rules.json'
+                p.write_text(json.dumps(bad), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, '非法权重文件名'):
+                    mod.load_allowlist(p)
+        self.assertIn('object', case)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use candle_core::{Device, Tensor};
+use candle_core::{DType, Device, Tensor};
 use its_nn::frequency::graph::{GpModule, GraphConstructor};
 use its_nn::frequency::linear_nd_f32;
 use its_nn::frequency::moe::{Expert, Geglu, Moe, MoeOutput, RmsNorm, SparseMoEBlock, TopNGating};
@@ -185,17 +185,63 @@ fn insert_expert_params(prefix: &str, expert: &Expert, out: &mut NamedTensors) {
     out.insert(format!("{prefix}.net.{l2}.bias"), expert.b2.clone());
 }
 
+fn require_threshold_buffer(
+    buffers: &NamedTensors,
+    key: &str,
+    gating_top_n: usize,
+    origin: &str,
+) -> Result<Vec<f32>, FrequencyError> {
+    let t = buffers.get(key).ok_or_else(|| {
+        FrequencyError::new(
+            FrequencyErrorKind::IncompatibleCheckpoint,
+            key,
+            origin,
+            format!("缺少 {key}"),
+        )
+    })?;
+    if t.dtype() != DType::F32 || t.dims() != [gating_top_n] {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::IncompatibleCheckpoint,
+            key,
+            origin,
+            format!(
+                "{key} 类型或形状不符：期望 F32 [{gating_top_n}]，实际 {:?} {:?}",
+                t.dtype(),
+                t.dims()
+            ),
+        ));
+    }
+    let vals = t.to_vec1::<f32>().map_err(|e| tensor_err(origin, key, e))?;
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(FrequencyError::new(
+            FrequencyErrorKind::IncompatibleCheckpoint,
+            key,
+            origin,
+            format!("{key} 含非有限值"),
+        ));
+    }
+    Ok(vals)
+}
+
 pub fn build_moe_block_from_state(
     dim: usize,
     num_experts: usize,
     gating_top_n: usize,
     state: &NamedTensors,
+    buffers: Option<&NamedTensors>,
     origin: &str,
 ) -> Result<SparseMoEBlock, FrequencyError> {
-    let mut thr_train = vec![1e-9_f32];
-    thr_train.extend(std::iter::repeat_n(0.2_f32, gating_top_n - 1));
-    let mut thr_eval = vec![1e-9_f32];
-    thr_eval.extend(std::iter::repeat_n(0.2_f32, gating_top_n - 1));
+    let (thr_train, thr_eval) = match buffers {
+        Some(buf) => (
+            require_threshold_buffer(buf, "moe.gate.threshold_train", gating_top_n, origin)?,
+            require_threshold_buffer(buf, "moe.gate.threshold_eval", gating_top_n, origin)?,
+        ),
+        None => {
+            let mut defaults = vec![1e-9_f32];
+            defaults.extend(std::iter::repeat_n(0.2_f32, gating_top_n - 1));
+            (defaults.clone(), defaults)
+        }
+    };
     let gate = TopNGating {
         dim,
         num_gates: num_experts,
@@ -590,6 +636,7 @@ impl WaveMoe {
             cfg.num_experts,
             cfg.gating_top_n,
             params,
+            buffers,
             origin,
         )?;
         let (output_proj_w, output_proj_b) = if dim_var > 0 {
@@ -733,7 +780,7 @@ impl WaveMoe {
         routing_probs: Option<&Tensor>,
     ) -> Result<WaveMoeOutput, FrequencyError> {
         let origin = self.config.model_id();
-        let (batch, seq_len, width) = x_enc.dims3().map_err(|e| tensor_err(origin, "x_enc", e))?;
+        let (_batch, seq_len, width) = x_enc.dims3().map_err(|e| tensor_err(origin, "x_enc", e))?;
         if seq_len != self.config.seq_len {
             return Err(FrequencyError::new(
                 FrequencyErrorKind::InvalidInput,
@@ -812,7 +859,7 @@ impl WaveMoe {
                 .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(origin, "coef_ctx", e))?;
             let new_c = net
-                .forward(&ctx, None, None, &self.graph_constructor, true)
+                .forward(&ctx, None, None, &self.graph_constructor)
                 .map_err(|e| tensor_err(origin, "gp_module", e))?
                 .squeeze(3)
                 .and_then(|t| t.permute((0, 2, 1)))
@@ -838,7 +885,6 @@ impl WaveMoe {
             .narrow(1, out_len - self.config.pred_len, self.config.pred_len)
             .and_then(|t| t.contiguous())
             .map_err(|e| tensor_err(origin, "pred_out", e))?;
-        let _ = batch;
 
         if self.config.dim_var() == 0 {
             let single = match (&self.revin, &stats) {

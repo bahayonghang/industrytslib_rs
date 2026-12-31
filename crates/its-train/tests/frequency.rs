@@ -67,3 +67,45 @@ fn freqmoe_train_reports_missing_key_for_complex_parameter() {
     let out = its_train::frequency::run_train_branch(FREQMOE_ID, inputs, &ctx).unwrap();
     assert_eq!(out["missing_key_error"], "missing_key");
 }
+
+#[test]
+fn reference_rejects_malformed_types_and_zero_budgets_without_panic() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r23: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("evidence/references/23.json")).unwrap())
+            .unwrap();
+    let base = r23["items"][FREQMOE_ID]["train_401"]["inputs"].clone();
+    let ctx = RunContext::new(64 << 20, None);
+
+    for (key, bad_val, expected_code) in [
+        ("adam_eps", serde_json::json!("bad"), "invalid_config"),
+        ("train_end", serde_json::json!("bad"), "invalid_inputs"),
+        ("batch_size", serde_json::json!(0), "invalid_config"),
+        ("epochs", serde_json::json!(0), "invalid_config"),
+    ] {
+        let mut inputs = base.clone();
+        inputs[key] = bad_val;
+        let req = serde_json::json!({
+            "id": FREQMOE_ID,
+            "branch": "train_401",
+            "inputs": inputs,
+        })
+        .to_string();
+        let err = run_reference_json(&req, &ctx).unwrap_err();
+        assert_eq!(err.code, expected_code, "key={key}, err={err:?}");
+    }
+
+    let mut moe_in =
+        r23["items"]["time_series:forecasting:WaveMOE"]["moe_primitive"]["inputs"].clone();
+    moe_in["dim"] = serde_json::json!("bad");
+    let moe_req = serde_json::json!({
+        "id": "time_series:forecasting:WaveMOE",
+        "branch": "moe_primitive",
+        "inputs": moe_in,
+    })
+    .to_string();
+    assert_eq!(
+        run_reference_json(&moe_req, &ctx).unwrap_err().code,
+        "invalid_inputs"
+    );
+}

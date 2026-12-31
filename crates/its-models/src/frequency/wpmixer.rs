@@ -290,23 +290,48 @@ pub struct WPMixer {
 }
 
 impl WPMixer {
-    /// 上游 `WPMixer.py:341` 存在 `x_enc /= stdev` 就地除法，导致原路径输入反向传播触发 `inplace_version`。
+    /// 仅预测任务会经过上游 `WPMixer.py:341` 的就地除法路径（触发 `inplace_version`）。
     pub fn has_inplace_input_backward_error(&self) -> bool {
-        true
+        matches!(
+            self.config.task_name.as_str(),
+            "long_term_forecast" | "short_term_forecast"
+        )
+    }
+
+    fn compute_patch_num(cfg: &WPMixerConfig, in_seq: usize) -> Result<usize, FrequencyError> {
+        if cfg.stride == 0 {
+            return Err(FrequencyError::new(
+                FrequencyErrorKind::InvalidConfig,
+                "stride",
+                WPMIXER_ID,
+                "stride 必须大于 0",
+            ));
+        }
+        let diff = in_seq.checked_sub(cfg.patch_len).ok_or_else(|| {
+            FrequencyError::new(
+                FrequencyErrorKind::InvalidConfig,
+                "patch_len",
+                WPMIXER_ID,
+                format!(
+                    "子带长度 {in_seq} 小于 patch_len {}，无法分块",
+                    cfg.patch_len
+                ),
+            )
+        })?;
+        Ok(diff / cfg.stride + 2)
     }
 
     fn branch_param_specs(
         cfg: &WPMixerConfig,
         in_w: &[usize],
         pred_w: &[usize],
-    ) -> Vec<(String, Vec<usize>)> {
+    ) -> Result<Vec<(String, Vec<usize>)>, FrequencyError> {
         let mut specs = Vec::new();
         let ch = cfg.c_out;
         let dm = cfg.d_model;
         for (i, (&in_seq, &pred_seq)) in in_w.iter().zip(pred_w.iter()).enumerate() {
             let bp = format!("wpmixerCore.resolutionBranch.{i}");
-            let patch_num =
-                ((in_seq as isize - cfg.patch_len as isize) / cfg.stride as isize + 2) as usize;
+            let patch_num = Self::compute_patch_num(cfg, in_seq)?;
             specs.extend(bn_param_specs(&format!("{bp}.patch_norm"), ch));
             specs.push((
                 format!("{bp}.patch_embedding_layer.weight"),
@@ -335,7 +360,7 @@ impl WPMixer {
             ));
             specs.push((format!("{bp}.head.1.bias"), vec![pred_seq]));
         }
-        specs
+        Ok(specs)
     }
 
     pub fn from_init_seed(cfg: WPMixerConfig, seed: u64) -> Result<Self, FrequencyError> {
@@ -354,7 +379,7 @@ impl WPMixer {
         let mut params = NamedTensors::new();
         let mut f32_buf = NamedTensors::new();
         let mut i64_buf = BTreeMap::new();
-        for (k, shape) in Self::branch_param_specs(&cfg, &in_w, &pred_w) {
+        for (k, shape) in Self::branch_param_specs(&cfg, &in_w, &pred_w)? {
             params.insert(
                 k.clone(),
                 init_param_tensor(spec, seed, &k, &shape, false, &k, WPMIXER_ID)?,
@@ -415,7 +440,7 @@ impl WPMixer {
         cfg.validate_shape()?;
         let in_w = wp_dims(cfg.seq_len, &cfg.wavelet, cfg.level, cfg.no_decomposition)?;
         let pred_w = wp_dims(cfg.pred_len, &cfg.wavelet, cfg.level, cfg.no_decomposition)?;
-        let specs = Self::branch_param_specs(&cfg, &in_w, &pred_w);
+        let specs = Self::branch_param_specs(&cfg, &in_w, &pred_w)?;
         let expected: BTreeSet<String> = specs.into_iter().map(|(k, _)| k).collect();
         check_exact_keys(params, &expected, WPMIXER_ID)?;
 
@@ -483,8 +508,7 @@ impl WPMixer {
         let mut branches = Vec::with_capacity(in_w.len());
         for (i, (&in_seq, &pred_seq)) in in_w.iter().zip(pred_w.iter()).enumerate() {
             let bp = format!("wpmixerCore.resolutionBranch.{i}");
-            let pn =
-                ((in_seq as isize - cfg.patch_len as isize) / cfg.stride as isize + 2) as usize;
+            let pn = Self::compute_patch_num(&cfg, in_seq)?;
             patch_nums.push(pn);
             let load_mixer = |m_name: &str| -> Result<MixerBlock, FrequencyError> {
                 let mp = format!("{bp}.{m_name}");

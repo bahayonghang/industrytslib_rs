@@ -243,13 +243,10 @@ pub fn decode_model_safetensors(
                     )
                 })?;
             cfg.shared_adjacency = id == WAVEFORM_SHARED_ID;
-            let buf_opt = if f32_buf.is_empty() {
-                None
-            } else {
-                Some(&f32_buf)
-            };
             Ok(FrequencyModel::WaveForM(WaveForM::from_state(
-                cfg, &params, buf_opt,
+                cfg,
+                &params,
+                Some(&f32_buf),
             )?))
         }
         WAVEMOE_ID | MTWAVEMOE_ID => {
@@ -263,13 +260,10 @@ pub fn decode_model_safetensors(
                     )
                 })?;
             cfg.is_mt = id == MTWAVEMOE_ID;
-            let buf_opt = if f32_buf.is_empty() {
-                None
-            } else {
-                Some(&f32_buf)
-            };
             Ok(FrequencyModel::WaveMOE(WaveMoe::from_state(
-                cfg, &params, buf_opt,
+                cfg,
+                &params,
+                Some(&f32_buf),
             )?))
         }
         WPMIXER_ID => {

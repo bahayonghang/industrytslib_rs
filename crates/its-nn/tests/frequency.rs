@@ -72,8 +72,21 @@ fn rfft_irfft_roundtrip_even_odd_and_complex_abs_zero_grad() {
     let inp_re = Tensor::from_vec(vec![1.0_f32, 2.0], (1, 2), &Device::Cpu).unwrap();
     let inp_im = Tensor::from_vec(vec![3.0_f32, -1.0], (1, 2), &Device::Cpu).unwrap();
     let out = lin.forward(&inp_re, &inp_im).unwrap();
+    // x @ W^T: [1+3j, 2-j] @ [[1, -j], [j, 1]] = [2+5j, 5-2j]
+    let out_re = out.real.to_vec2::<f32>().unwrap();
+    let out_im = out.imag.to_vec2::<f32>().unwrap();
+    assert!((out_re[0][0] - 2.0).abs() < 1e-6);
+    assert!((out_im[0][0] - 5.0).abs() < 1e-6);
+    assert!((out_re[0][1] - 5.0).abs() < 1e-6);
+    assert!((out_im[0][1] - (-2.0)).abs() < 1e-6);
     let act = complex_relu(&out.real, &out.imag).unwrap();
     assert_eq!(act.real.dims(), &[1, 2]);
+    let act_re = act.real.to_vec2::<f32>().unwrap();
+    let act_im = act.imag.to_vec2::<f32>().unwrap();
+    assert!((act_re[0][0] - 2.0).abs() < 1e-6);
+    assert!((act_im[0][0] - 5.0).abs() < 1e-6);
+    assert!((act_re[0][1] - 5.0).abs() < 1e-6);
+    assert_eq!(act_im[0][1], 0.0);
 }
 
 #[test]
@@ -157,12 +170,28 @@ fn batch_norm2d_and_revin_and_var_unbiased_flag() {
         &Device::Cpu,
     )
     .unwrap();
-    let _y = bn.forward(&x, true).unwrap();
+    let y = bn.forward(&x, true).unwrap();
     assert_eq!(bn.state.num_batches_tracked, 1);
+    assert_eq!(y.dims(), x.dims());
+    let y_vals = y.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert!(y_vals.iter().all(|v| v.is_finite()));
+    // 训练模式按通道归一化后每通道均值为 0、总体方差接近 1
+    let mut c0 = Vec::with_capacity(12);
+    for b in 0..2 {
+        c0.extend_from_slice(&y_vals[b * 12..b * 12 + 6]);
+    }
+    let mean0: f32 = c0.iter().sum::<f32>() / c0.len() as f32;
+    let var0: f32 = c0.iter().map(|v| (v - mean0) * (v - mean0)).sum::<f32>() / c0.len() as f32;
+    assert!(mean0.abs() < 1e-5, "mean0={mean0}");
+    assert!((var0 - 1.0).abs() < 1e-3, "var0={var0}");
     let rm_after = bn.state.running_mean.clone();
-    let _ye = bn.forward(&x, false).unwrap();
+    let ye = bn.forward(&x, false).unwrap();
     assert_eq!(bn.state.num_batches_tracked, 1);
     assert_eq!(max_diff(&rm_after, &bn.state.running_mean), 0.0);
+    assert_eq!(ye.dims(), x.dims());
+    let ye_vals = ye.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert!(ye_vals.iter().all(|v| v.is_finite()));
+    assert!(max_diff(&y, &ye) > 1e-3);
 
     let revin = RevIN {
         num_features: 3,
@@ -268,7 +297,6 @@ fn mixprop_direction_and_gp_zero_growth_and_conv2d_grad() {
             None,
             None,
             &gc,
-            false,
         )
         .unwrap();
     assert_eq!(zg_out.dims(), &[2, 0, 2, 1]);

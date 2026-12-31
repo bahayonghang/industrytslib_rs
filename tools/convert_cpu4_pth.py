@@ -35,6 +35,8 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
             if not ref.startswith("controlled:") or not ref.endswith(".pth"):
                 raise ValueError(f"非法权重引用：{ref}")
             filename = ref.removeprefix("controlled:")
+            if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
+                raise ValueError(f"非法权重文件名：{filename}")
             if filename in allowlist:
                 raise ValueError(f"重复登记的权重文件：{filename}")
             allowlist[filename] = {

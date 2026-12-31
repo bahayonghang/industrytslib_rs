@@ -440,9 +440,7 @@ impl GpModule {
         ext_adj: Option<&Tensor>,
         ext_idx: Option<&[usize]>,
         graph_constructor: &GraphConstructor,
-        count_adj_build: bool,
     ) -> Result<Tensor> {
-        let _ = count_adj_build;
         let x_in_raw = context.permute((0, 3, 2, 1))?.contiguous()?;
         let (batch, _, nodes, seq_len) = x_in_raw.dims4()?;
         if seq_len != self.config.seq_length {

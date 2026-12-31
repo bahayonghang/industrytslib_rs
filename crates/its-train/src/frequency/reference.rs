@@ -28,6 +28,28 @@ fn req<'a>(obj: &'a Value, key: &str, origin: &str) -> Result<&'a Value, Frequen
     })
 }
 
+fn req_u64(obj: &Value, key: &str, origin: &str) -> Result<u64, FrequencyError> {
+    req(obj, key, origin)?.as_u64().ok_or_else(|| {
+        FrequencyError::new(
+            FrequencyErrorKind::InvalidInput,
+            key,
+            origin,
+            format!("{key} 期望非负整数"),
+        )
+    })
+}
+
+fn req_usize(obj: &Value, key: &str, origin: &str) -> Result<usize, FrequencyError> {
+    usize::try_from(req_u64(obj, key, origin)?).map_err(|_| {
+        FrequencyError::new(
+            FrequencyErrorKind::InvalidInput,
+            key,
+            origin,
+            format!("{key} 超出 usize 范围"),
+        )
+    })
+}
+
 fn parse_tensor(v: &Value, field: &str, origin: &str) -> Result<Tensor, FrequencyError> {
     fn walk(
         v: &Value,
@@ -674,9 +696,9 @@ fn run_wavemoe(
                     "期望整数",
                 )
             })?;
-            let dim = req(inputs, "dim", id)?.as_u64().unwrap() as usize;
-            let num_experts = req(inputs, "num_experts", id)?.as_u64().unwrap() as usize;
-            let gating_top_n = req(inputs, "gating_top_n", id)?.as_u64().unwrap() as usize;
+            let dim = req_usize(inputs, "dim", id)?;
+            let num_experts = req_usize(inputs, "num_experts", id)?;
+            let gating_top_n = req_usize(inputs, "gating_top_n", id)?;
             let spec = parse_init_spec(inputs, id)?;
             let mut params = NamedTensors::new();
             init_moe_block_params(&spec, seed, dim, num_experts, &mut params, id)?;
@@ -711,6 +733,7 @@ fn run_wavemoe(
                 num_experts,
                 gating_top_n,
                 &prefixed_from_bare,
+                None,
                 id,
             )?;
             let params = prefixed_from_bare;
@@ -732,7 +755,7 @@ fn run_wavemoe(
                     .map_err(|e| c_err(id, "w0", e))?,
             );
             let moe_ov =
-                build_moe_block_from_state(dim, num_experts, gating_top_n, &ov_params, id)?;
+                build_moe_block_from_state(dim, num_experts, gating_top_n, &ov_params, None, id)?;
             let ov_x = parse_tensor(req(inputs, "overflow_x", id)?, "overflow_x", id)?;
             let ov_rp = parse_tensor(
                 req(inputs, "overflow_routing_probs", id)?,
@@ -772,7 +795,7 @@ fn run_wavemoe(
                     .map_err(|e| c_err(id, "tie_w", e))?,
             );
             let moe_tie =
-                build_moe_block_from_state(dim, num_experts, gating_top_n, &tie_params, id)?;
+                build_moe_block_from_state(dim, num_experts, gating_top_n, &tie_params, None, id)?;
             let tie_out = moe_tie
                 .forward(&mp_x, false, Some(&mp_rp))
                 .map_err(|e| c_err(id, "tie", e))?;
@@ -825,7 +848,7 @@ fn run_wavemoe(
             })?;
             cfg_d.is_mt = true;
             cfg_nr.is_mt = true;
-            let seed = req(inputs, "init_seed", id)?.as_u64().unwrap();
+            let seed = req_u64(inputs, "init_seed", id)?;
             let spec = parse_init_spec(inputs, id)?;
             let md = WaveMoe::from_init_spec(cfg_d.clone(), seed, &spec)?;
             let mnr = WaveMoe::from_init_spec(cfg_nr, seed, &spec)?;
@@ -913,7 +936,7 @@ fn run_wpmixer(branch: &str, inputs: &Value, ctx: &RunContext) -> Result<Value, 
                         e.to_string(),
                     )
                 })?;
-            let seed = req(inputs, "init_seed", id)?.as_u64().unwrap();
+            let seed = req_u64(inputs, "init_seed", id)?;
             let spec = parse_init_spec(inputs, id)?;
             let mut m = WPMixer::from_init_spec(cfg.clone(), seed, &spec)?;
             let mut cfg_s = cfg.clone();
@@ -1003,8 +1026,8 @@ fn run_wpmixer(branch: &str, inputs: &Value, ctx: &RunContext) -> Result<Value, 
                     e.to_string(),
                 )
             })?;
-            let s_nd = req(inputs, "init_seed_no_decomp", id)?.as_u64().unwrap();
-            let s_h1 = req(inputs, "init_seed_haar_l1", id)?.as_u64().unwrap();
+            let s_nd = req_u64(inputs, "init_seed_no_decomp", id)?;
+            let s_h1 = req_u64(inputs, "init_seed_haar_l1", id)?;
             let spec = parse_init_spec(inputs, id)?;
             let mut m_nd = WPMixer::from_init_spec(cfg_nd, s_nd, &spec)?;
             let mut m_h1 = WPMixer::from_init_spec(cfg_h1, s_h1, &spec)?;
