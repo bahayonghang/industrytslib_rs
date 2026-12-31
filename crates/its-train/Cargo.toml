@@ -19,6 +19,14 @@ attention = [
     "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/attention",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
 ]
+conv = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/conv",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
+future-cv = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/future-cv",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
 
 [dependencies]
 its-core.workspace = true
@@ -43,3 +51,11 @@ required-features = ["recurrent"]
 [[example]]
 name = "attention_reference"
 required-features = ["attention"]
+
+[[example]]
+name = "conv_reference"
+required-features = ["conv"]
+
+[[example]]
+name = "future_cv_reference"
+required-features = ["future-cv"]

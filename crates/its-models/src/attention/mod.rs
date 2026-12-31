@@ -116,8 +116,8 @@ impl Config {
         if self.activation != "gelu" && self.activation != "relu" {
             candle_core::bail!("不支持的激活函数：{}", self.activation)
         }
-        if self.embed != "timeF" {
-            candle_core::bail!("当前仅实现 timeF 时间嵌入：{}", self.embed)
+        if self.embed != "timeF" && self.embed != "fixed" {
+            candle_core::bail!("当前仅实现 timeF/fixed 时间嵌入：{}", self.embed)
         }
         Ok(task)
     }

@@ -2,7 +2,11 @@
 
 #[cfg(feature = "attention")]
 pub mod attention;
+#[cfg(feature = "conv")]
+pub mod conv;
 #[cfg(feature = "dlinear")]
 pub mod dlinear;
+#[cfg(feature = "future-cv")]
+pub mod future_cv;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;

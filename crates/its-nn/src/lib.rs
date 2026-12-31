@@ -2,6 +2,10 @@
 
 #[cfg(feature = "attention")]
 pub mod attention;
+#[cfg(any(feature = "attention", feature = "conv"))]
+pub mod batch_norm;
+#[cfg(feature = "conv")]
+pub mod conv;
 #[cfg(feature = "dlinear")]
 pub mod decomposition;
 #[cfg(feature = "recurrent")]

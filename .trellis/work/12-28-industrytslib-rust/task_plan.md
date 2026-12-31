@@ -4,13 +4,35 @@
 
 目标是在没有 Python 的环境中独立完成数据接入、特征处理、训练、推理、优化和影子回放，并通过 PyO3 暴露同一套计算。以 [Python 4.0.1 固定提交](https://github.com/bahayonghang/industrytslib/tree/6e4c6938bb58fdf5f7d747aea1da39b2f36c7254) 为范围，3.7.8 只用于追溯变化。
 
-**已验收：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76) 和 [#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77) 已合入并关单。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
+**已验收（累计 21/72 已合入并关单）：[#2](https://github.com/bahayonghang/industrytslib_rs/pull/74)、[#3](https://github.com/bahayonghang/industrytslib_rs/pull/75)、[#4、#13、#14](https://github.com/bahayonghang/industrytslib_rs/pull/76)、[#5、#6、#8 至 #11](https://github.com/bahayonghang/industrytslib_rs/pull/77)、[#12](https://github.com/bahayonghang/industrytslib_rs/pull/78)、[#15](https://github.com/bahayonghang/industrytslib_rs/pull/79)、[#16](https://github.com/bahayonghang/industrytslib_rs/pull/80)、[#7](https://github.com/bahayonghang/industrytslib_rs/pull/81)（SQL Server 已获维护者签核并合入 `5674cb3`）以及 [#18、#19、#29、#34、#35、#72](https://github.com/bahayonghang/industrytslib_rs/pull/82)（已合入 `53aad07`）。** 维护者 `bahayonghang` 已复核阳泉受控结果并批准[首批 CPU 规则](../../../evidence/rules/4.0.1-p1-candidate-1.json)、[第二批 CPU 规则](../../../evidence/rules/4.0.1-cpu-2.json)及[第三批 CPU 规则](../../../evidence/rules/4.0.1-cpu-3.json)。按[首批对照](../../../docs/迁移验收.md#复核-401-参考包)和各票职责，在生成原生结果前划定以下范围。Windows x64 和 Linux x86_64 的 CPU 分开记录，未实测组合不放行。
 
-**当前范围与本地验证结果（待远端 CI、双轴评审与维护者审核）：** [PR #80](https://github.com/bahayonghang/industrytslib_rs/pull/80) 合入后，#18、#19、#29、#34、#35 和 #72 的直接前置均已验收并关闭。按原始三表核验连续 64 分钟，不把化验采样时间视作可见时间。两次独立采集的 141 条合成、119 条原阳泉参考和 28 份合成旧格式对象逐文件一致。
+**当前批次 2a（#17、#20、#30，共 10 个规范 ID；本地双工具链已全绿，待远端 CI、增量复审与维护者合并审核）：**
+
+- **预批规则**：维护者 `bahayonghang` 于 `2026-12-31T14:33:26Z` 批准[第三批 CPU 表](../../../evidence/rules/4.0.1-cpu-3.json)（剔除 `approval` 后 SHA-256 为 `fc764dbf8169bb125db80d10a6ca75fbc1eb4eac9a7abdbc93cc185094ef6d1b`，共 318 条规则；覆盖 #17/#20/#30 合成与原阳泉双次一致参考 `frozen04`）。此批准不放行 GPU、现场控制、S42 或后续 PR。
+- **双工具链 `ci/cpu.sh` 与 `ci/wheel.sh`（基于源码 `ca4d32d`，Windows x64；其后增量复审修复 `276265e` 已重跑受影响门禁与受控复采）**：
+  - `1.95.0-x86_64-pc-windows-msvc`（`59807616e1fa2540724bfbac14d7976d7e4a3860`）：`ci/cpu.sh` 通过（9 项正交特性边界与单测、94 项纯标准库单测、`native`/`cpu2`/`cpu3` 公开回放、`publication`、`project` 与离线 `.safetensors` 无 Python 加载）；`ci/wheel.sh` 四版 CPython（`3.12.12`、`3.13.14`、`3.14.11`、`3.15.3`）全部 `158/158 OK`（含 `test_cpu3.py` 5/5），`mypy --strict` `Success: no issues found in 1 source file`。
+  - `stable-x86_64-pc-windows-msvc`（`rustc 1.100.0`，`0ef1bc386059596dada8fb65b50425aab2ea637a`）：`ci/cpu.sh` 通过（同上）；`ci/wheel.sh` 四版 CPython 全部 `158/158 OK`（含 `test_cpu3.py` 5/5），`mypy --strict` `Success: no issues found in 1 source file`。
+- **增量复审修复与最新受控对照（源码提交 `276265e`）**：修复 `FutureCvConfig::stage()` 移除 `.expect`、`from_legacy_compat` 前置 `config.validate()`、三处 `impl Respond::respond_forward` 加固、`pg_moead::search_with_replay` 救援前取消检查与新增契约单测；重跑受影响 Cargo 门禁（`its-models` 25、`its-train` conv 2 / future-cv 6 / dlinear 29、`its-decision` 8、双工具链 `its-python --features cpu` 编译）全绿。最新正式受控采集批次 `20261231T161243Z`（私有原件仅留仓库外受控目录）两套工具链各通过 **104/104**（#17: 52/52、#20: 42/42、#30: 10/10），全 104 条 `result_sha256` 跨工具链一致（`SHA_DIFFS=0`）且与前批 `20261231T153422Z` 逐条一致（`DIFF_VS_PREV=0`）。公开索引已同步至 `evidence/{issues,runs}/{17,20,30}.json` 并纳入 `evidence.py` 的 `issue_paths()`；六受控根复算全部 **23/23** 个分票均 `受控待复核 0`。10 项纯标准库单测 `94/94 OK`。
+- **离线转换合成旧对象（9/9，空 `PATH` 无 Python）**：#17 的 4 份 `.safetensors`（含校验并剥离 `Forecasting_TCN`/`TCN` 各 12 处 PyTorch `TemporalBlock` 重复共享内存别名）与 #20 的 5 份 `.safetensors`（含 `FutureCVGRUEncDec-legacy_no_qhead.safetensors` 兼容默认权重，隐藏层 `network.1.weight` 非零且输出层 `network.4` 与评估 `y_quality` 严格 0）全部通过纯 Rust 独立加载与往返核验；转换脚本在导入 `torch` 前校验非符号链接与 SHA-256（含模拟符号链接拦截单测）。
+- **未验证项（单列不报通过）**：Linux x86_64 CI（待本批 PR 触发实跑）、GPU/CUDA 推理（留 #21）、现场控制、业务真实化验发布时间、阳泉新基准双模式完整回放（#31/#32）与 S42（#33 缺原始材料，保持 OPEN）。
+
+| 归属与规范 ID | 旧权重导入 | GPU 推理 | 业务验证 | 独立验收摘要 |
+|---|---|---|---|---|
+| #17 `time_series:soft_sensor:CNN` | 离线转换合成 `.pth` → `.safetensors`（无 Python 加载） | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 轴向、随机态、尾批与三轮训练对照 |
+| #17 `time_series:classification:CNN1D` | 同上 | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 分类合同、BatchNorm buffer 与训练对照 |
+| #17 `time_series:forecasting:Forecasting_TCN` | 同上（核验并剥离 12 处别名） | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 四任务分验、不支持任务拒绝与首层几何 |
+| #17 `time_series:soft_sensor:TCN` | 同上（核验并剥离 12 处别名） | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 多输出、尾批与 `importance=true` 拒绝 |
+| #20 `time_series:forecasting:FutureCVGRUEncDec` | 同上（含 `legacy_no_qhead` 兼容注入） | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 负对照（`Respond=false`）与输入梯度探测 |
+| #20 `time_series:forecasting:FutureCVGRUFutureCVConcat` | 同上 | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 正对照；残差零缩放拒绝声明 `Respond` |
+| #20 `time_series:forecasting:FutureCVAdapterIRTransformer` | 同上 | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 适配器补齐（允许 `embed="fixed"`）与 `seq_len < pred_len` 拒绝 |
+| #20 `time_series:forecasting:FutureCVAdapterPatchTST` | 同上 | 适用但未验（留 #21） | 适用（阳泉孪生样本离线窗口） | 固定默认 `(16, 8)` 切块、就地反传异常与诊断梯度 |
+| #20 `direct:training:dual_input` | 不适用（训练器流程） | 不适用（CPU 训练器协议） | 适用（阳泉孪生样本训练窗口） | 掩码池化、`SmoothL1` 可微梯度、零监督跳过、冻结与严格续训 |
+| #30 `direct:search:pg_moead_iepsilon` | 不适用（独立搜索引擎） | 不适用（CPU 搜索协议） | 适用（合成与阳泉派生固定输入；完整回放留 #31/#32） | 偏好角点、一般位置 `neighbor_dirs`、重放/自由搜索与中断错误码 |
+
+**历史批次 1（已通过 PR #82 合入 `53aad07` 并关闭）：** [PR #80](https://github.com/bahayonghang/industrytslib_rs/pull/80) 合入后，#18、#19、#29、#34、#35 和 #72 的直接前置均已验收并关闭。按原始三表核验连续 64 分钟，不把化验采样时间视作可见时间。两次独立采集的 141 条合成、119 条原阳泉参考和 28 份合成旧格式对象逐文件一致。
 
 - **原生与双工具链对照**：Windows x64 下 Rust `1.95.0` 与 `stable`（`1.100.0`）的 `ci/cpu.sh`（含 6 条正交特性边界与测试、`tests/consumer --features monitoring` 离线扩展核验、12 个示例动态库链接、`publication`、`project`、P1 与 CPU2 公开回放）与 `ci/wheel.sh`（CPython 3.12.12–3.15.3 四版 wheel、`mypy --strict`、153/153 单测含 `test_cpu2.py` 全 22 规范 ID + #72 四分支）均全绿。源码提交 `cfb364c` 下正式受控采集（批次 `20261230T234100Z`）两套工具链各通过 **260/260**（#18: 62、#19: 90、#29: 31、#34: 20、#35: 50、#72: 7），且全 260 条 `result_sha256` 逐位一致（`SHA_DIFFS=0`）。公开索引已归档至 `evidence/{issues,runs}/{18,19,29,34,35,72}.json` 并纳入 `evidence.py` 的 `issue_paths()`，受控三根复算全部 20 个票号均 `受控待复核 0`。
 - **离线转换合成旧对象（28/28，无 Python `PATH`）**：#19 的 15 份 `.safetensors`（`max_weight_diff=0e0`、`max_roundtrip_diff=0e0`）、#34 的 9 份 JSON（`max_abs=7.11e-15`，含 `direct:external:pls` 仅当次拟合管道）、#35 的 4 份 JSON（`max_abs=0e0`）全部通过纯 Rust 独立加载与预测核验；两套转换脚本已补充导入 `torch`/`joblib` 前拦截篡改 SHA-256 的单测。
-- **未验证项（单列不报通过）**：Linux x86_64 CI（待本批 PR 触发实跑）、GPU/CUDA 推理（留 #21）、现场控制、业务真实化验发布时间与 S42（#33 缺原始材料，保持 OPEN）。
 
 维护者 `bahayonghang` 于 2026-12-31 00:54 UTC 复核受控结果，批准[本批 CPU 表](../../../evidence/rules/4.0.1-cpu-2.json)及以下适用范围和例外。剔除 `approval` 后的 SHA-256 为 `13d437c62b438837268e46be8b01f0e4e6030ee4a64a8aa683780d3ff310c890`。929 个数值档按任务、输出、精度和单位适用，每个种子逐项复核，不抵消超差。此批准不放行 GPU、现场控制、S42 或后续 PR。
 

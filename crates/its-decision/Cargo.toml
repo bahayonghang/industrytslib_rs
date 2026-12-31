@@ -8,11 +8,14 @@ publish = false
 [features]
 default = []
 ridge = ["dep:its-models", "its-models/ridge", "dep:serde_json"]
+pg-moead = ["dep:serde_json", "dep:rand", "dep:rand_chacha"]
 
 [dependencies]
 its-core.workspace = true
 its-models = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
+rand = { workspace = true, optional = true }
+rand_chacha = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["float_roundtrip"] }
@@ -20,3 +23,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 [[example]]
 name = "trajectory_reference"
 required-features = ["ridge"]
+
+[[example]]
+name = "pg_moead_reference"
+required-features = ["pg-moead"]

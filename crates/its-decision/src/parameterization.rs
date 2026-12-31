@@ -560,3 +560,521 @@ pub fn decode_curve(
         tail_stable,
     })
 }
+
+impl ParameterizationConfig {
+    /// 上游 `NURBSParameterizationConfig` 的搜索默认配置（不含强制控制点速率带）。
+    pub fn nurbs_search_defaults(
+        horizon: usize,
+        n_control_points: usize,
+        degree: usize,
+        dispatch_steps: usize,
+        action_block_count: usize,
+    ) -> Self {
+        Self {
+            horizon,
+            dispatch_steps,
+            dispatch_mode: "segment".to_owned(),
+            action_block_count,
+            aggregation_strategy: "mean".to_owned(),
+            n_control_points,
+            degree,
+            weight_lower: 0.5,
+            weight_upper: 1.5,
+            weight_normalization: "geometric_mean_v1".to_owned(),
+            dispatch_history_band_per_var: Vec::new(),
+            dispatch_max_block_jump_per_var: Vec::new(),
+            control_point_rate_band_per_var: Vec::new(),
+            terminal_band_ratio: 0.0,
+            terminal_band_hard_kill: false,
+            max_step_delta_ratio: 0.25,
+            max_second_diff_ratio: 0.2,
+            max_direction_changes_per_var: 1,
+        }
+    }
+}
+
+/// 供 `PG-MOEA/D` 使用的简化 NURBS 解码输出（对齐上游 `DecodedReferenceCurve`）。
+#[derive(Clone, Debug)]
+pub struct SearchDecodedCurve {
+    pub control_points: Vec<Vec<f64>>,
+    pub weights: Vec<Vec<f64>>,
+    pub anchor: Vec<f64>,
+    pub curve: Vec<Vec<f64>>,
+    pub full_curve: Vec<Vec<f64>>,
+}
+
+/// 对齐上游 `nurbs.py:296-374` 的历史包络参数边界（支持 `history_band_per_var`）。
+pub fn build_parameter_bounds_with_history_band(
+    kind: BasisKind,
+    cfg: &ParameterizationConfig,
+    anchor: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    history_band_per_var: Option<&[f64]>,
+) -> Result<(Vec<f64>, Vec<f64>), Error> {
+    let origin = kind.origin();
+    validate_bounds(origin, anchor, lower, upper)?;
+    let n_vars = anchor.len();
+    let n_cp = kind.effective_n_cp(cfg);
+    if n_cp < 2 {
+        return Err(err(origin, "n_control_points", "控制点数至少为 2"));
+    }
+    if let Some(hb) = history_band_per_var
+        && hb.len() != n_vars
+    {
+        return Err(err(
+            origin,
+            "history_band_per_var",
+            "history_band_per_var 长度与变量数不符",
+        ));
+    }
+    let free_cp = n_cp - 1;
+    let mut cp_lower = Vec::with_capacity(n_vars * free_cp);
+    let mut cp_upper = Vec::with_capacity(n_vars * free_cp);
+    for v in 0..n_vars {
+        let span = (upper[v] - lower[v]).max(1e-8);
+        let eff_band = match history_band_per_var {
+            Some(hb) => {
+                if hb[v].is_finite() {
+                    hb[v].max(0.0)
+                } else {
+                    f64::INFINITY
+                }
+            }
+            None => span,
+        };
+        let clipped = anchor[v].clamp(lower[v], upper[v]);
+        let lo = lower[v].max(clipped - eff_band);
+        let hi = upper[v].min(clipped + eff_band);
+        cp_lower.extend(std::iter::repeat_n(lo, free_cp));
+        cp_upper.extend(std::iter::repeat_n(hi, free_cp));
+    }
+    if kind == BasisKind::Nurbs {
+        cp_lower.extend(std::iter::repeat_n(cfg.weight_lower, n_vars * n_cp));
+        cp_upper.extend(std::iter::repeat_n(cfg.weight_upper, n_vars * n_cp));
+    }
+    Ok((cp_lower, cp_upper))
+}
+
+/// 对齐上游 `nurbs.py:255-294` 的搜索态参数修复（先非有限修复，再几何均值归一化权重并钳位）。
+pub fn repair_theta_for_search(
+    cfg: &ParameterizationConfig,
+    theta: &[f64],
+    lower_vector: &[f64],
+    upper_vector: &[f64],
+) -> Result<Vec<f64>, Error> {
+    if theta.len() != lower_vector.len() || theta.len() != upper_vector.len() {
+        return Err(err(ID_NURBS, "theta", "参数维度与上下界长度不一致"));
+    }
+    let n_cp = cfg.n_control_points;
+    let per_var = 2 * n_cp - 1;
+    if theta.is_empty() || !theta.len().is_multiple_of(per_var) {
+        return Err(err(
+            ID_NURBS,
+            "theta",
+            "参数长度不是 2*n_control_points-1 的倍数",
+        ));
+    }
+    for i in 0..lower_vector.len() {
+        if !lower_vector[i].is_finite()
+            || !upper_vector[i].is_finite()
+            || lower_vector[i] > upper_vector[i]
+        {
+            return Err(err(ID_NURBS, "bounds", "参数边界须有限且有序"));
+        }
+    }
+    let n_vars = theta.len() / per_var;
+    let cp_dim = n_vars * (n_cp - 1);
+    let mut out = Vec::with_capacity(theta.len());
+    for i in 0..cp_dim {
+        let v = theta[i];
+        let mid = 0.5 * (lower_vector[i] + upper_vector[i]);
+        let fixed = if v.is_nan() {
+            if mid.is_finite() { mid } else { 0.0 }
+        } else if v.is_infinite() {
+            if v.is_sign_positive() {
+                upper_vector[i]
+            } else {
+                lower_vector[i]
+            }
+        } else {
+            v
+        };
+        out.push(fixed.clamp(lower_vector[i], upper_vector[i]));
+    }
+    for v in 0..n_vars {
+        let start = cp_dim + v * n_cp;
+        let safe_w: Vec<f64> = theta[start..start + n_cp]
+            .iter()
+            .map(|&w| if w.is_finite() && w > 0.0 { w } else { 1.0 })
+            .collect();
+        let norm =
+            normalize_weights_geometric_mean_bounded(&safe_w, cfg.weight_lower, cfg.weight_upper)?;
+        for (j, w) in norm.into_iter().enumerate() {
+            let idx = start + j;
+            out.push(w.clamp(lower_vector[idx], upper_vector[idx]));
+        }
+    }
+    Ok(out)
+}
+
+fn count_direction_changes(seq: &[f64]) -> usize {
+    let mut prev = 0i8;
+    let mut changes = 0usize;
+    for pair in seq.windows(2) {
+        let d = pair[1] - pair[0];
+        let s = if d.abs() <= 1e-9 {
+            0
+        } else if d > 0.0 {
+            1
+        } else {
+            -1
+        };
+        if s != 0 {
+            if prev != 0 && s != prev {
+                changes += 1;
+            }
+            prev = s;
+        }
+    }
+    changes
+}
+
+fn repair_direction_changes(control_points: &mut [Vec<f64>], max_changes: usize) {
+    for seq in control_points.iter_mut() {
+        if seq.len() <= 2 || count_direction_changes(seq) <= max_changes {
+            continue;
+        }
+        if max_changes == 0 {
+            let dir = seq
+                .windows(2)
+                .find_map(|p| {
+                    let d = p[1] - p[0];
+                    if d.abs() > 1e-9 {
+                        Some(d.signum())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0.0);
+            if dir == 0.0 {
+                let first = seq[0];
+                seq.fill(first);
+            } else if dir > 0.0 {
+                for i in 1..seq.len() {
+                    seq[i] = seq[i].max(seq[i - 1]);
+                }
+            } else {
+                for i in 1..seq.len() {
+                    seq[i] = seq[i].min(seq[i - 1]);
+                }
+            }
+        } else {
+            let n = seq.len();
+            let start = seq[0];
+            let end = seq[n - 1];
+            for (i, v) in seq.iter_mut().enumerate() {
+                *v = start + (end - start) * (i as f64 / (n - 1) as f64);
+            }
+        }
+    }
+}
+
+/// 对齐上游 `nurbs.py:555-605` 的搜索态 NURBS 解码（允许无速率带）。
+pub fn decode_curve_for_search(
+    cfg: &ParameterizationConfig,
+    theta: &[f64],
+    anchor: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+) -> Result<SearchDecodedCurve, Error> {
+    if anchor.len() != lower.len() || anchor.len() != upper.len() || anchor.is_empty() {
+        return Err(err(ID_NURBS, "bounds", "锚点与上下界长度须相等且非空"));
+    }
+    if anchor.iter().any(|v| !v.is_finite())
+        || lower.iter().any(|v| !v.is_finite())
+        || upper.iter().any(|v| !v.is_finite())
+        || (0..anchor.len()).any(|i| lower[i] > upper[i])
+    {
+        return Err(err(ID_NURBS, "bounds", "锚点与上下界须有限且有序"));
+    }
+    let n_vars = anchor.len();
+    let n_cp = cfg.n_control_points;
+    let free_cp = n_cp - 1;
+    let per_var = 2 * n_cp - 1;
+    if theta.len() != n_vars * per_var {
+        return Err(err(ID_NURBS, "theta", "参数维度不匹配"));
+    }
+    let cp_dim = n_vars * free_cp;
+    let mut control_points = Vec::with_capacity(n_vars);
+    let mut weights = Vec::with_capacity(n_vars);
+    for v in 0..n_vars {
+        let mut row = Vec::with_capacity(n_cp);
+        row.push(anchor[v]);
+        for j in 0..free_cp {
+            let raw = theta[v * free_cp + j];
+            let val = if raw.is_finite() { raw } else { anchor[v] };
+            row.push(val.clamp(lower[v], upper[v]));
+        }
+        control_points.push(row);
+        let safe_w: Vec<f64> = theta[cp_dim + v * n_cp..cp_dim + (v + 1) * n_cp]
+            .iter()
+            .map(|&w| if w.is_finite() && w > 0.0 { w } else { 1.0 })
+            .collect();
+        weights.push(normalize_weights_geometric_mean_bounded(
+            &safe_w,
+            cfg.weight_lower,
+            cfg.weight_upper,
+        )?);
+    }
+    repair_direction_changes(&mut control_points, cfg.max_direction_changes_per_var);
+    for v in 0..n_vars {
+        control_points[v][0] = anchor[v];
+        for j in 1..n_cp {
+            control_points[v][j] = control_points[v][j].clamp(lower[v], upper[v]);
+        }
+    }
+
+    let degree = cfg.degree.min(n_cp - 1);
+    let knots = clamped_uniform_knots(n_cp, degree);
+    let horizon = cfg.horizon.max(1);
+    let mut full_curve = Vec::with_capacity(horizon + 1);
+    for t in 0..=horizon {
+        let u = t as f64 / horizon as f64;
+        let basis: Vec<f64> = (0..n_cp)
+            .map(|i| bspline_basis(i, degree, u, &knots))
+            .collect();
+        let mut point = Vec::with_capacity(n_vars);
+        for v in 0..n_vars {
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for i in 0..n_cp {
+                let bw = basis[i] * weights[v][i];
+                num += bw * control_points[v][i];
+                den += bw;
+            }
+            point.push(num / den.max(1e-8));
+        }
+        full_curve.push(point);
+    }
+    full_curve[0] = anchor.to_vec();
+    for v in 0..n_vars {
+        full_curve[horizon][v] = control_points[v][n_cp - 1];
+    }
+    for row in full_curve.iter_mut().skip(1) {
+        for v in 0..n_vars {
+            row[v] = row[v].clamp(lower[v], upper[v]);
+        }
+    }
+    let curve = full_curve[1..].to_vec();
+    Ok(SearchDecodedCurve {
+        control_points,
+        weights,
+        anchor: anchor.to_vec(),
+        curve,
+        full_curve,
+    })
+}
+
+fn flatten_cp_weights(control_points: &[Vec<f64>], weights: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = Vec::new();
+    for row in control_points {
+        out.extend_from_slice(&row[1..]);
+    }
+    for row in weights {
+        out.extend_from_slice(row);
+    }
+    out
+}
+
+pub fn encode_constant_template(cfg: &ParameterizationConfig, anchor: &[f64]) -> Vec<f64> {
+    let n_cp = cfg.n_control_points;
+    let cps: Vec<Vec<f64>> = anchor.iter().map(|&a| vec![a; n_cp]).collect();
+    let ws = vec![vec![1.0; n_cp]; anchor.len()];
+    flatten_cp_weights(&cps, &ws)
+}
+
+pub fn encode_safe_template(
+    cfg: &ParameterizationConfig,
+    anchor: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+) -> Vec<f64> {
+    let n_cp = cfg.n_control_points;
+    let cps: Vec<Vec<f64>> = anchor
+        .iter()
+        .enumerate()
+        .map(|(v, &a)| {
+            let safe = a.clamp(lower[v], upper[v]);
+            let mut row = vec![safe; n_cp];
+            row[0] = a;
+            row
+        })
+        .collect();
+    let ws = vec![vec![1.0; n_cp]; anchor.len()];
+    flatten_cp_weights(&cps, &ws)
+}
+
+pub fn encode_curve_template(
+    cfg: &ParameterizationConfig,
+    anchor: &[f64],
+    reference_curve: &[Vec<f64>],
+    lower: &[f64],
+    upper: &[f64],
+    weights: Option<&[Vec<f64>]>,
+) -> Result<Vec<f64>, Error> {
+    let n_vars = anchor.len();
+    let n_cp = cfg.n_control_points;
+    let free_cp = (n_cp - 1).max(1);
+    let owned_fallback;
+    let ref_curve: &[Vec<f64>] = if reference_curve.is_empty() {
+        owned_fallback = vec![anchor.to_vec(); cfg.horizon.max(1)];
+        &owned_fallback
+    } else {
+        reference_curve
+    };
+    let last_idx = ref_curve.len().saturating_sub(1);
+    let mut cps = Vec::with_capacity(n_vars);
+    for v in 0..n_vars {
+        let mut row = Vec::with_capacity(n_cp);
+        row.push(anchor[v]);
+        for j in 0..free_cp {
+            let pos = if free_cp == 1 {
+                0
+            } else {
+                ((last_idx as f64) * (j as f64) / ((free_cp - 1) as f64)).floor() as usize
+            };
+            row.push(ref_curve[pos][v].clamp(lower[v], upper[v]));
+        }
+        cps.push(row);
+    }
+    let mut norm_ws = Vec::with_capacity(n_vars);
+    for v in 0..n_vars {
+        let raw_w: Vec<f64> = match weights {
+            Some(ws) => ws[v]
+                .iter()
+                .map(|&w| if w.is_finite() && w > 0.0 { w } else { 1.0 })
+                .collect(),
+            None => vec![1.0; n_cp],
+        };
+        norm_ws.push(normalize_weights_geometric_mean_bounded(
+            &raw_w,
+            cfg.weight_lower,
+            cfg.weight_upper,
+        )?);
+    }
+    Ok(flatten_cp_weights(&cps, &norm_ws))
+}
+
+pub fn encode_tracking_template_from_history(
+    cfg: &ParameterizationConfig,
+    anchor: &[f64],
+    reference_history: &[Vec<f64>],
+    lower: &[f64],
+    upper: &[f64],
+    nominal_curve: Option<&[Vec<f64>]>,
+) -> Result<Vec<f64>, Error> {
+    if reference_history.len() <= 1 {
+        return Ok(encode_constant_template(cfg, anchor));
+    }
+    let n_vars = anchor.len();
+    let h = cfg.horizon.max(1);
+    let m = reference_history.len();
+    let last = &reference_history[m - 1];
+    let prev = &reference_history[m - 2];
+    let first_diff: Vec<f64> = (0..n_vars).map(|v| last[v] - prev[v]).collect();
+    let second_diff: Vec<f64> = if m >= 3 {
+        let prev2 = &reference_history[m - 3];
+        (0..n_vars)
+            .map(|v| first_diff[v] - (prev[v] - prev2[v]))
+            .collect()
+    } else {
+        vec![0.0; n_vars]
+    };
+    let mut cont = Vec::with_capacity(h);
+    for step in 1..=h {
+        let s = step as f64;
+        let mut row = Vec::with_capacity(n_vars);
+        for v in 0..n_vars {
+            let mut val = anchor[v] + s * first_diff[v] + 0.2 * s * s * second_diff[v];
+            if let Some(nom) = nominal_curve
+                && step - 1 < nom.len()
+            {
+                val = 0.6 * nom[step - 1][v] + 0.4 * val;
+            }
+            row.push(val.clamp(lower[v], upper[v]));
+        }
+        cont.push(row);
+    }
+    encode_curve_template(cfg, anchor, &cont, lower, upper, None)
+}
+
+pub fn shift_curve_by_window_step(curve: &[Vec<f64>], window_step: usize) -> Vec<Vec<f64>> {
+    if curve.is_empty() || window_step == 0 {
+        return curve.to_vec();
+    }
+    let n = curve.len();
+    if window_step >= n {
+        return vec![curve[n - 1].clone(); n];
+    }
+    let mut out = curve[window_step..].to_vec();
+    out.extend(std::iter::repeat_n(curve[n - 1].clone(), window_step));
+    out
+}
+
+pub fn shift_theta_by_window_step(
+    cfg: &ParameterizationConfig,
+    theta: &[f64],
+    previous_anchor: &[f64],
+    new_anchor: &[f64],
+    lower: &[f64],
+    upper: &[f64],
+    window_step: usize,
+) -> Result<Vec<f64>, Error> {
+    let decoded = decode_curve_for_search(cfg, theta, previous_anchor, lower, upper)?;
+    let shifted = shift_curve_by_window_step(&decoded.curve, window_step);
+    encode_curve_template(
+        cfg,
+        new_anchor,
+        &shifted,
+        lower,
+        upper,
+        Some(&decoded.weights),
+    )
+}
+
+pub fn perturb_with_noise(
+    cfg: &ParameterizationConfig,
+    theta: &[f64],
+    lower_vec: &[f64],
+    upper_vec: &[f64],
+    noise: &[f64],
+) -> Result<Vec<f64>, Error> {
+    if noise.len() != theta.len() {
+        return Err(err(ID_NURBS, "noise", "扰动噪声维度与 theta 不符"));
+    }
+    let repaired = repair_theta_for_search(cfg, theta, lower_vec, upper_vec)?;
+    let perturbed: Vec<f64> = (0..repaired.len())
+        .map(|i| {
+            let span = (upper_vec[i] - lower_vec[i]).max(1e-8);
+            repaired[i] + noise[i] * span
+        })
+        .collect();
+    repair_theta_for_search(cfg, &perturbed, lower_vec, upper_vec)
+}
+
+pub fn crossover_with_alpha(
+    cfg: &ParameterizationConfig,
+    parent_a: &[f64],
+    parent_b: &[f64],
+    lower_vec: &[f64],
+    upper_vec: &[f64],
+    alpha: f64,
+) -> Result<Vec<f64>, Error> {
+    let a = repair_theta_for_search(cfg, parent_a, lower_vec, upper_vec)?;
+    let b = repair_theta_for_search(cfg, parent_b, lower_vec, upper_vec)?;
+    let child: Vec<f64> = (0..a.len())
+        .map(|i| alpha * a[i] + (1.0 - alpha) * b[i])
+        .collect();
+    repair_theta_for_search(cfg, &child, lower_vec, upper_vec)
+}

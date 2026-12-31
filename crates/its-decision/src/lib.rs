@@ -3,6 +3,8 @@
 pub mod decision;
 pub mod dispatch;
 pub mod parameterization;
+#[cfg(feature = "pg-moead")]
+pub mod pg_moead;
 #[cfg(feature = "ridge")]
 pub mod reference;
 pub mod tracking;

@@ -122,8 +122,13 @@ def _instant(value):
 
 def _approved_at(book):
     import casebook
+    import casebook_cpu3
     import rules
-    expected = {rules.VERSION: rules.APPROVAL, casebook.VERSION: casebook.APPROVAL}.get(book.get('version'))
+    expected = {
+        rules.VERSION: rules.APPROVAL,
+        casebook.VERSION: casebook.APPROVAL,
+        casebook_cpu3.VERSION: casebook_cpu3.APPROVAL,
+    }.get(book.get('version'))
     approval = book.get('approval')
     if (not expected or approval != expected
             or expected['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
@@ -290,22 +295,25 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from bindings import ISSUE as BINDING_ISSUE
     from bindings import validate_bindings, validate_run
     from casebook import VERSION as CPU2_VERSION
-    from native import CPU2_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
+    from casebook_cpu3 import VERSION as CPU3_VERSION
+    from native import CPU2_TICKETS, CPU3_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
     from services import CAPTURE_ISSUES, check_observed, validate_services
     number = index['issue']
     cpu2 = number in CPU2_TICKETS
+    cpu3 = number in CPU3_TICKETS
     native = number in TICKETS
     service = number in CAPTURE_ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
-    if cpu2:
-        book = load(public / f'rules/{CPU2_VERSION}.json')
+    if cpu2 or cpu3:
+        version = CPU3_VERSION if cpu3 else CPU2_VERSION
+        book = load(public / f'rules/{version}.json')
         if not _approved_at(book):
-            raise ValueError('4.0.1-cpu-2 规则表缺少有效预批记录')
+            raise ValueError(f'{version} 规则表缺少有效预批记录')
         tasks = allowed_tasks(book, number)
     else:
         book = load(public / 'rules/4.0.1-p1-candidate-1.json') if native or binding or project or number == 3 else None
@@ -468,12 +476,12 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from bindings import ISSUE as BINDING_ISSUE
-    from native import CPU2_TICKETS, P1_TICKETS
+    from native import CPU2_TICKETS, CPU3_TICKETS, P1_TICKETS
     from projects import ISSUE as PROJECT_ISSUE
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *P1_TICKETS, *CPU2_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
+    required = {2, 3, *P1_TICKETS, *CPU2_TICKETS, *CPU3_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')

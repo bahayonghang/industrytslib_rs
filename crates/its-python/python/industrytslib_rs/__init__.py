@@ -26,6 +26,11 @@ from .cpu2 import (
     run_regression,
     run_trajectory,
 )
+from .cpu3 import (
+    run_conv,
+    run_future_cv,
+    run_pg_moead,
+)
 from .dataset import Dataset, DatasetBatch, DatasetPartition
 from .dlinear import DLinear
 from .preprocess import Preprocessor, preprocess
@@ -37,6 +42,6 @@ __all__ = [
     'DLinear', 'IndustryTSError', 'ModelError', 'NumericalError', 'Preprocessor',
     'OptimizationError', 'ResourceError', 'Ridge', 'ShapeError', 'TimeoutError',
     'capabilities', 'opt', 'preprocess', 'run',
-    'run_attention', 'run_ensemble', 'run_monitoring',
-    'run_recurrent', 'run_regression', 'run_trajectory',
+    'run_attention', 'run_conv', 'run_ensemble', 'run_future_cv', 'run_monitoring',
+    'run_pg_moead', 'run_recurrent', 'run_regression', 'run_trajectory',
 ]
