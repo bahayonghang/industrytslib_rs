@@ -91,9 +91,14 @@ ensure_running
 docker_cmd exec -i "$cid" bash -euo pipefail -c 'umask 077; cat > /run/its/server.key' < "$cert_dir/server.key"
 rm -f "$cert_dir/server.key"
 docker_cmd exec -i "$cid" bash -euo pipefail -c 'umask 022; cat > /run/its/server.crt' < "$cert_dir/server.crt"
+docker_cmd exec -u 0:0 -i "$cid" bash -euo pipefail -c '
+    mkdir -p /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
+    chown -R 10001:0 /var/opt/mssql
+    chmod 0770 /var/opt/mssql /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
+    ls -ld /run/its /var/opt/mssql /var/opt/mssql/data >&2
+'
 docker_cmd exec -i "$cid" bash -euo pipefail -c '
     umask 022
-    mkdir -p /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
     cat > /var/opt/mssql/mssql.conf <<EOF
 [network]
 tlscert = /run/its/server.crt
@@ -101,6 +106,7 @@ tlskey = /run/its/server.key
 tlsprotocols = 1.2
 forceencryption = 1
 EOF
+    chmod 0644 /var/opt/mssql/mssql.conf
     test -s /run/its/server.key
     test -s /run/its/server.crt
     test -s /var/opt/mssql/mssql.conf
