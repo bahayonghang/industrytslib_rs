@@ -261,22 +261,6 @@ fn neumaier_sum(values: impl Iterator<Item = f64>) -> f64 {
     sum + comp
 }
 
-fn dot_neumaier(a: &[f64], b: &[f64]) -> f64 {
-    let mut sum = 0.0_f64;
-    let mut corr = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b) {
-        let v = x * y;
-        let t = sum + v;
-        corr += if sum.abs() >= v.abs() {
-            (sum - t) + v
-        } else {
-            (v - t) + sum
-        };
-        sum = t;
-    }
-    sum + corr
-}
-
 fn heap_push(keys: &mut [f64], idxs: &mut [usize], val: f64, idx: usize, k: usize) {
     let mut i = 0usize;
     loop {
