@@ -23,7 +23,11 @@ impl RmsNorm {
     /// 精确匹配 PyTorch `F.normalize(x, dim=-1) * gamma * sqrt(dim)`（`eps = 1e-12`）。
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let last = x.rank() - 1;
-        let norm = x.sqr()?.sum_keepdim(last)?.sqrt()?.clamp(1e-12, f64::INFINITY)?;
+        let norm = x
+            .sqr()?
+            .sum_keepdim(last)?
+            .sqrt()?
+            .clamp(1e-12, f64::INFINITY)?;
         let scale = (self.dim as f64).sqrt();
         let mut g_shape = vec![1usize; x.rank()];
         g_shape[last] = self.dim;
@@ -172,8 +176,10 @@ impl TopNGating {
         // 选取 top_n 专家（并列时低索引优先，匹配 torch.topk）。
         let mut topk_idx = vec![0u32; self.top_n * batch * group_size];
         let mut mask_1 = vec![0.0_f32; batch * group_size * self.num_gates];
-        let mut assign_mask = vec![0.0_f32; self.top_n * batch * group_size * self.num_gates * expert_capacity];
-        let mut dispatch_bool = vec![0.0_f32; batch * group_size * self.num_gates * expert_capacity];
+        let mut assign_mask =
+            vec![0.0_f32; self.top_n * batch * group_size * self.num_gates * expert_capacity];
+        let mut dispatch_bool =
+            vec![0.0_f32; batch * group_size * self.num_gates * expert_capacity];
 
         for b in 0..batch {
             let mut prev_count = vec![0usize; self.num_gates];
@@ -195,7 +201,6 @@ impl TopNGating {
                     topk_idx[(k * batch + b) * group_size + n] = e as u32;
                     sum_top += score;
                 }
-                mask_1[(b * group_size + n) * self.num_gates + chosen_grid[0][n]] = 1.0;
                 let denom = sum_top.max(self.eps as f32);
                 for k in 0..self.top_n {
                     gate_scores[k][n] /= denom;
@@ -222,6 +227,10 @@ impl TopNGating {
                     local_cumsum[e] += 1;
                     if pos < expert_capacity {
                         next_prev[e] += 1;
+                        if k == 0 {
+                            // 与 st_moe.py 一致：mask_1 = mask[0] 为共享视图，受容量溢出截断影响。
+                            mask_1[(b * group_size + n) * self.num_gates + e] = 1.0;
+                        }
                         let a_idx = ((((k * batch + b) * group_size + n) * self.num_gates + e)
                             * expert_capacity)
                             + pos;
@@ -248,19 +257,26 @@ impl TopNGating {
                 }
             }
             let oh_t = Tensor::from_vec(oh, (batch * group_size, self.num_gates), dev)?;
-            let gk = flat_raw.mul(&oh_t)?.sum(1)?.reshape((1, batch, group_size))?;
+            let gk = flat_raw
+                .mul(&oh_t)?
+                .sum(1)?
+                .reshape((1, batch, group_size))?;
             k_gates.push(gk);
         }
         let k_refs: Vec<&Tensor> = k_gates.iter().collect();
         let topk_gates = Tensor::cat(&k_refs, 0)?;
-        let denom = topk_gates
-            .sum_keepdim(0)?
-            .clamp(self.eps, f64::INFINITY)?;
+        let denom = topk_gates.sum_keepdim(0)?.clamp(self.eps, f64::INFINITY)?;
         let norm_gates = topk_gates.broadcast_div(&denom)?;
 
         let assign_t = Tensor::from_vec(
             assign_mask,
-            (self.top_n, batch, group_size, self.num_gates, expert_capacity),
+            (
+                self.top_n,
+                batch,
+                group_size,
+                self.num_gates,
+                expert_capacity,
+            ),
             dev,
         )?;
         let combine = norm_gates
@@ -281,7 +297,10 @@ impl TopNGating {
             let density_1 = mask_1_t.mean(1)?;
             let density_proxy = raw_gates.mean(1)?;
             let scale = (self.num_gates * self.num_gates) as f64;
-            let bal = density_proxy.mul(&density_1)?.mean_all()?.affine(scale, 0.0)?;
+            let bal = density_proxy
+                .mul(&density_1)?
+                .mean_all()?
+                .affine(scale, 0.0)?;
             let lse = logsumexp_last(&gate_logits)?;
             let rz = lse.sqr()?.mean_all()?;
             (bal, rz)
@@ -348,9 +367,7 @@ impl Moe {
         let expert_outputs = Tensor::cat(&e_refs, 1)?;
 
         // output: einsum("becd,bnec->bnd")
-        let c_mat = gated
-            .combine
-            .reshape((batch, seq_len, num_e * cap))?;
+        let c_mat = gated.combine.reshape((batch, seq_len, num_e * cap))?;
         let eo_flat = expert_outputs.reshape((batch, num_e * cap, dim))?;
         let outputs = c_mat.matmul(&eo_flat)?;
 

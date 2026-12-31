@@ -12,7 +12,9 @@ pub mod wavelet;
 pub fn linear_nd_f32(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
     let dims = x.dims().to_vec();
     let (out_dim, in_dim) = weight.dims2()?;
-    let last = *dims.last().ok_or_else(|| candle_core::Error::Msg("输入维度为空".into()))?;
+    let last = *dims
+        .last()
+        .ok_or_else(|| candle_core::Error::Msg("输入维度为空".into()))?;
     if last != in_dim {
         candle_core::bail!("linear_nd_f32 输入宽度不符：期望 {in_dim}，实际 {last}");
     }

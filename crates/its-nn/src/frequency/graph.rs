@@ -37,7 +37,12 @@ impl GraphConstructor {
         let mut mask = vec![0.0_f32; n * n];
         let k = self.k.min(n);
         for (r, row) in vals.iter().enumerate() {
-            let mut order: Vec<(f32, usize)> = row.iter().copied().enumerate().map(|(c, v)| (v, c)).collect();
+            let mut order: Vec<(f32, usize)> = row
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(c, v)| (v, c))
+                .collect();
             order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for &(_, c) in order.iter().take(k) {
                 mask[r * n + c] = 1.0;
@@ -101,10 +106,11 @@ impl MixProp {
                     .permute((1, 2, 0, 3))?
                     .contiguous()?
             } else {
-                let h_flat = h
-                    .permute((0, 2, 1, 3))?
-                    .contiguous()?
-                    .reshape((batch, nodes, c_in * length))?;
+                let h_flat = h.permute((0, 2, 1, 3))?.contiguous()?.reshape((
+                    batch,
+                    nodes,
+                    c_in * length,
+                ))?;
                 a_norm
                     .matmul(&h_flat)?
                     .reshape((batch, nodes, c_in, length))?
@@ -252,8 +258,8 @@ pub struct GpModuleConfig {
 impl GpModuleConfig {
     pub fn receptive_field(&self) -> usize {
         if self.dilation_exponential > 1 {
-            let num = (self.kernel_size - 1)
-                * (self.dilation_exponential.pow(self.layers as u32) - 1);
+            let num =
+                (self.kernel_size - 1) * (self.dilation_exponential.pow(self.layers as u32) - 1);
             1 + num / (self.dilation_exponential - 1)
         } else {
             self.layers * (self.kernel_size - 1) + 1
@@ -282,8 +288,7 @@ impl GpModule {
         let c_per_k = config.conv_channels / config.kernel_set.len();
         for j in 1..=config.layers {
             let rf_j = if config.dilation_exponential > 1 {
-                1 + (config.kernel_size - 1)
-                    * (config.dilation_exponential.pow(j as u32) - 1)
+                1 + (config.kernel_size - 1) * (config.dilation_exponential.pow(j as u32) - 1)
                     / (config.dilation_exponential - 1)
             } else {
                 1 + j * (config.kernel_size - 1)
@@ -297,7 +302,11 @@ impl GpModule {
                 let mut convs = Vec::with_capacity(config.kernel_set.len());
                 for &k in &config.kernel_set {
                     convs.push(Conv2dParams {
-                        weight: Tensor::zeros((c_per_k, config.residual_channels, 1, k), DType::F32, &dev)?,
+                        weight: Tensor::zeros(
+                            (c_per_k, config.residual_channels, 1, k),
+                            DType::F32,
+                            &dev,
+                        )?,
                         bias: Tensor::zeros(c_per_k, DType::F32, &dev)?,
                     });
                 }
@@ -307,28 +316,62 @@ impl GpModule {
                 filter_conv: make_inc(dilation)?,
                 gate_conv: make_inc(dilation)?,
                 residual_conv: Conv2dParams {
-                    weight: Tensor::zeros((config.residual_channels, config.conv_channels, 1, 1), DType::F32, &dev)?,
+                    weight: Tensor::zeros(
+                        (config.residual_channels, config.conv_channels, 1, 1),
+                        DType::F32,
+                        &dev,
+                    )?,
                     bias: Tensor::zeros(config.residual_channels, DType::F32, &dev)?,
                 },
                 skip_conv: Conv2dParams {
-                    weight: Tensor::zeros((config.skip_channels, config.conv_channels, 1, span), DType::F32, &dev)?,
+                    weight: Tensor::zeros(
+                        (config.skip_channels, config.conv_channels, 1, span),
+                        DType::F32,
+                        &dev,
+                    )?,
                     bias: Tensor::zeros(config.skip_channels, DType::F32, &dev)?,
                 },
                 mixprop_conv1: MixProp {
                     gdep: config.gcn_depth,
                     alpha: config.propalpha,
-                    weight: Tensor::zeros((config.residual_channels, (config.gcn_depth + 1) * config.conv_channels, 1, 1), DType::F32, &dev)?,
+                    weight: Tensor::zeros(
+                        (
+                            config.residual_channels,
+                            (config.gcn_depth + 1) * config.conv_channels,
+                            1,
+                            1,
+                        ),
+                        DType::F32,
+                        &dev,
+                    )?,
                     bias: Tensor::zeros(config.residual_channels, DType::F32, &dev)?,
                 },
                 mixprop_conv2: MixProp {
                     gdep: config.gcn_depth,
                     alpha: config.propalpha,
-                    weight: Tensor::zeros((config.residual_channels, (config.gcn_depth + 1) * config.conv_channels, 1, 1), DType::F32, &dev)?,
+                    weight: Tensor::zeros(
+                        (
+                            config.residual_channels,
+                            (config.gcn_depth + 1) * config.conv_channels,
+                            1,
+                            1,
+                        ),
+                        DType::F32,
+                        &dev,
+                    )?,
                     bias: Tensor::zeros(config.residual_channels, DType::F32, &dev)?,
                 },
                 norm: GpLayerNorm {
-                    weight: Tensor::ones((config.residual_channels, config.num_nodes, span), DType::F32, &dev)?,
-                    bias: Tensor::zeros((config.residual_channels, config.num_nodes, span), DType::F32, &dev)?,
+                    weight: Tensor::ones(
+                        (config.residual_channels, config.num_nodes, span),
+                        DType::F32,
+                        &dev,
+                    )?,
+                    bias: Tensor::zeros(
+                        (config.residual_channels, config.num_nodes, span),
+                        DType::F32,
+                        &dev,
+                    )?,
                     eps: 1e-5,
                 },
             });
@@ -341,7 +384,11 @@ impl GpModule {
         };
         let end_conv_2 = if config.out_dim > 0 {
             Some(Conv2dParams {
-                weight: Tensor::zeros((config.out_dim, config.end_channels, 1, 1), DType::F32, &dev)?,
+                weight: Tensor::zeros(
+                    (config.out_dim, config.end_channels, 1, 1),
+                    DType::F32,
+                    &dev,
+                )?,
                 bias: Tensor::zeros(config.out_dim, DType::F32, &dev)?,
             })
         } else {
@@ -349,19 +396,35 @@ impl GpModule {
         };
         Ok(Self {
             start_conv: Conv2dParams {
-                weight: Tensor::zeros((config.residual_channels, config.in_dim, 1, 1), DType::F32, &dev)?,
+                weight: Tensor::zeros(
+                    (config.residual_channels, config.in_dim, 1, 1),
+                    DType::F32,
+                    &dev,
+                )?,
                 bias: Tensor::zeros(config.residual_channels, DType::F32, &dev)?,
             },
             skip_conv_0: Conv2dParams {
-                weight: Tensor::zeros((config.skip_channels, config.in_dim, 1, skip0_k), DType::F32, &dev)?,
+                weight: Tensor::zeros(
+                    (config.skip_channels, config.in_dim, 1, skip0_k),
+                    DType::F32,
+                    &dev,
+                )?,
                 bias: Tensor::zeros(config.skip_channels, DType::F32, &dev)?,
             },
             skip_conv_e: Conv2dParams {
-                weight: Tensor::zeros((config.skip_channels, config.residual_channels, 1, skipe_k), DType::F32, &dev)?,
+                weight: Tensor::zeros(
+                    (config.skip_channels, config.residual_channels, 1, skipe_k),
+                    DType::F32,
+                    &dev,
+                )?,
                 bias: Tensor::zeros(config.skip_channels, DType::F32, &dev)?,
             },
             end_conv_1: Conv2dParams {
-                weight: Tensor::zeros((config.end_channels, config.skip_channels, 1, 1), DType::F32, &dev)?,
+                weight: Tensor::zeros(
+                    (config.end_channels, config.skip_channels, 1, 1),
+                    DType::F32,
+                    &dev,
+                )?,
                 bias: Tensor::zeros(config.end_channels, DType::F32, &dev)?,
             },
             end_conv_2,
@@ -393,7 +456,11 @@ impl GpModule {
         }
         let x_in = if self.config.seq_length < self.receptive_field {
             let pad_left = self.receptive_field - self.config.seq_length;
-            let pad = Tensor::zeros((batch, self.config.in_dim, nodes, pad_left), DType::F32, context.device())?;
+            let pad = Tensor::zeros(
+                (batch, self.config.in_dim, nodes, pad_left),
+                DType::F32,
+                context.device(),
+            )?;
             Tensor::cat(&[&pad, &x_in_raw], 3)?
         } else {
             x_in_raw
@@ -405,19 +472,41 @@ impl GpModule {
             owned_adj = graph_constructor.forward(idx)?;
             &owned_adj
         } else {
-            ext_adj.ok_or_else(|| candle_core::Error::Msg("build_adj=false 时需要传入外部邻接矩阵".into()))?
+            ext_adj.ok_or_else(|| {
+                candle_core::Error::Msg("build_adj=false 时需要传入外部邻接矩阵".into())
+            })?
         };
-        let mut x = conv2d_1xk_f32(&x_in, &self.start_conv.weight, Some(&self.start_conv.bias), 1)?;
-        let mut x_skip = conv2d_1xk_f32(&x_in, &self.skip_conv_0.weight, Some(&self.skip_conv_0.bias), 1)?;
+        let mut x = conv2d_1xk_f32(
+            &x_in,
+            &self.start_conv.weight,
+            Some(&self.start_conv.bias),
+            1,
+        )?;
+        let mut x_skip = conv2d_1xk_f32(
+            &x_in,
+            &self.skip_conv_0.weight,
+            Some(&self.skip_conv_0.bias),
+            1,
+        )?;
         for layer in &self.gp_layers {
             let (nx, nskip) = layer.forward(&x, &x_skip, adj, idx)?;
             x = nx;
             x_skip = nskip;
         }
-        let x_skip = conv2d_1xk_f32(&x, &self.skip_conv_e.weight, Some(&self.skip_conv_e.bias), 1)?
-            .add(&x_skip)?;
-        let h = conv2d_1xk_f32(&x_skip.relu()?, &self.end_conv_1.weight, Some(&self.end_conv_1.bias), 1)?
-            .relu()?;
+        let x_skip = conv2d_1xk_f32(
+            &x,
+            &self.skip_conv_e.weight,
+            Some(&self.skip_conv_e.bias),
+            1,
+        )?
+        .add(&x_skip)?;
+        let h = conv2d_1xk_f32(
+            &x_skip.relu()?,
+            &self.end_conv_1.weight,
+            Some(&self.end_conv_1.bias),
+            1,
+        )?
+        .relu()?;
         let end2 = match &self.end_conv_2 {
             Some(c) => c,
             None => return Tensor::zeros((batch, 0, nodes, 1), DType::F32, context.device()),

@@ -447,14 +447,18 @@ impl CustomOp1 for Afb1dOp {
         if !layout.is_contiguous() {
             candle_core::bail!("afb1d 需要连续输入");
         }
-        let x = &storage.as_slice::<f32>()?[layout.start_offset()..layout.start_offset() + batch * channels * n];
+        let x = &storage.as_slice::<f32>()?
+            [layout.start_offset()..layout.start_offset() + batch * channels * n];
         let (lo, hi, out_len) = afb1d_cpu(x, batch, channels, n, &self.h0, &self.h1, self.mode);
         let mut packed = Vec::with_capacity(batch * channels * 2 * out_len);
         for bc in 0..(batch * channels) {
             packed.extend_from_slice(&lo[bc * out_len..(bc + 1) * out_len]);
             packed.extend_from_slice(&hi[bc * out_len..(bc + 1) * out_len]);
         }
-        Ok((CpuStorage::F32(packed), Shape::from_dims(&[batch, channels, 2, out_len])))
+        Ok((
+            CpuStorage::F32(packed),
+            Shape::from_dims(&[batch, channels, 2, out_len]),
+        ))
     }
 
     fn bwd(&self, arg: &Tensor, _res: &Tensor, grad_res: &Tensor) -> Result<Option<Tensor>> {
@@ -463,7 +467,11 @@ impl CustomOp1 for Afb1dOp {
         if (gb, gc, two) != (batch, channels, 2) {
             candle_core::bail!("afb1d bwd 梯度形状不符：{:?}", grad_res.dims());
         }
-        let g = grad_res.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+        let g = grad_res
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let mut dlo = Vec::with_capacity(batch * channels * out_len);
         let mut dhi = Vec::with_capacity(batch * channels * out_len);
         for bc in 0..(batch * channels) {
@@ -471,7 +479,9 @@ impl CustomOp1 for Afb1dOp {
             dlo.extend_from_slice(&g[base..base + out_len]);
             dhi.extend_from_slice(&g[base + out_len..base + 2 * out_len]);
         }
-        let (dx_full, dx_len) = sfb1d_cpu(&dlo, &dhi, batch, channels, out_len, &self.h0, &self.h1, self.mode);
+        let (dx_full, dx_len) = sfb1d_cpu(
+            &dlo, &dhi, batch, channels, out_len, &self.h0, &self.h1, self.mode,
+        );
         if dx_len < in_len {
             candle_core::bail!("afb1d bwd 重建长度 {dx_len} 小于输入长度 {in_len}");
         }
@@ -484,7 +494,11 @@ impl CustomOp1 for Afb1dOp {
             }
             cropped
         };
-        Ok(Some(Tensor::from_vec(dx, (batch, channels, in_len), arg.device())?))
+        Ok(Some(Tensor::from_vec(
+            dx,
+            (batch, channels, in_len),
+            arg.device(),
+        )?))
     }
 }
 
@@ -514,7 +528,10 @@ impl CustomOp2 for Sfb1dOp {
         let lo = &s1.as_slice::<f32>()?[l1.start_offset()..l1.start_offset() + n];
         let hi = &s2.as_slice::<f32>()?[l2.start_offset()..l2.start_offset() + n];
         let (y, out_len) = sfb1d_cpu(lo, hi, batch, channels, m, &self.g0, &self.g1, self.mode);
-        Ok((CpuStorage::F32(y), Shape::from_dims(&[batch, channels, out_len])))
+        Ok((
+            CpuStorage::F32(y),
+            Shape::from_dims(&[batch, channels, out_len]),
+        ))
     }
 
     fn bwd(
@@ -525,15 +542,28 @@ impl CustomOp2 for Sfb1dOp {
         grad_res: &Tensor,
     ) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let (batch, channels, dy_len) = grad_res.dims3()?;
-        let dy = grad_res.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
-        let (dlo, dhi, out_len) = afb1d_cpu(&dy, batch, channels, dy_len, &self.g0, &self.g1, self.mode);
+        let dy = grad_res
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let (dlo, dhi, out_len) =
+            afb1d_cpu(&dy, batch, channels, dy_len, &self.g0, &self.g1, self.mode);
         let target_m = arg1.dim(2)?;
         if out_len != target_m {
             candle_core::bail!("sfb1d bwd 长度不符：期望 {target_m}，实际 {out_len}");
         }
         Ok((
-            Some(Tensor::from_vec(dlo, (batch, channels, out_len), arg1.device())?),
-            Some(Tensor::from_vec(dhi, (batch, channels, out_len), arg1.device())?),
+            Some(Tensor::from_vec(
+                dlo,
+                (batch, channels, out_len),
+                arg1.device(),
+            )?),
+            Some(Tensor::from_vec(
+                dhi,
+                (batch, channels, out_len),
+                arg1.device(),
+            )?),
         ))
     }
 }
@@ -551,14 +581,29 @@ impl Dwt1dForward {
         let f = wavelet_filters(name)?;
         let h0: Vec<f32> = f.dec_lo.iter().rev().map(|&v| v as f32).collect();
         let h1: Vec<f32> = f.dec_hi.iter().rev().map(|&v| v as f32).collect();
-        Ok(Self { h0, h1, levels, mode })
+        Ok(Self {
+            h0,
+            h1,
+            levels,
+            mode,
+        })
     }
 
-    pub fn from_buffers(h0: Vec<f32>, h1: Vec<f32>, levels: usize, mode: WaveletMode) -> Result<Self> {
+    pub fn from_buffers(
+        h0: Vec<f32>,
+        h1: Vec<f32>,
+        levels: usize,
+        mode: WaveletMode,
+    ) -> Result<Self> {
         if h0.is_empty() || h0.len() != h1.len() {
             candle_core::bail!("Dwt1dForward 滤波器长度无效");
         }
-        Ok(Self { h0, h1, levels, mode })
+        Ok(Self {
+            h0,
+            h1,
+            levels,
+            mode,
+        })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {

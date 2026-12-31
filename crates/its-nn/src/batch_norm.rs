@@ -110,11 +110,7 @@ impl BatchNorm2d {
                 .sum_keepdim(3)?
                 .affine(1.0 / n as f64, 0.0)?;
             let diff = x.broadcast_sub(&mean)?;
-            let sq_sum = diff
-                .sqr()?
-                .sum_keepdim(0)?
-                .sum_keepdim(2)?
-                .sum_keepdim(3)?;
+            let sq_sum = diff.sqr()?.sum_keepdim(0)?.sum_keepdim(2)?.sum_keepdim(3)?;
             let var_biased = sq_sum.affine(1.0 / n as f64, 0.0)?;
             let var_unbiased = sq_sum.affine(1.0 / (n - 1) as f64, 0.0)?;
 

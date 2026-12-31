@@ -24,7 +24,7 @@ conv = [
     "recurrent", "its-nn/conv",
 ]
 frequency = [
-    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/frequency",
+    "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/frequency",
     "dep:tempfile",
 ]
 future-cv = [

@@ -24,7 +24,7 @@ conv = [
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
 ]
 frequency = [
-    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/frequency",
+    "dep:candle-core", "dep:its-models", "its-models/frequency",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
 ]
 future-cv = [

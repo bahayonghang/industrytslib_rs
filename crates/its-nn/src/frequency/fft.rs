@@ -107,7 +107,11 @@ pub fn rfft_1d(x: &Tensor, dim: usize) -> Result<(Tensor, Tensor)> {
 /// 沿 `dim` 执行精确一维逆实数 FFT；`out_len` 为 `None` 时取 `2 * (K - 1)`。
 pub fn irfft_1d(re: &Tensor, im: &Tensor, dim: usize, out_len: Option<usize>) -> Result<Tensor> {
     if re.dims() != im.dims() {
-        candle_core::bail!("irfft_1d 实部/虚部形状不符：{:?} vs {:?}", re.dims(), im.dims());
+        candle_core::bail!(
+            "irfft_1d 实部/虚部形状不符：{:?} vs {:?}",
+            re.dims(),
+            im.dims()
+        );
     }
     let k_len = re.dim(dim)?;
     if k_len == 0 {
@@ -177,8 +181,16 @@ impl CustomOp2 for ComplexAbsOp {
             .contiguous()?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let re = arg1.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
-        let im = arg2.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+        let re = arg1
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let im = arg2
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let mut gre = Vec::with_capacity(r.len());
         let mut gim = Vec::with_capacity(r.len());
         for i in 0..r.len() {

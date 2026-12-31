@@ -20,11 +20,15 @@ pub struct RevIN {
 
 impl RevIN {
     pub fn norm(&self, x: &Tensor) -> Result<(Tensor, RevinStats)> {
-        let (_, _, features) = x.dims3()?;
+        let (_, seq_len, features) = x.dims3()?;
         if features != self.num_features {
-            candle_core::bail!("RevIN 输入特征数不符：期望 {}，实际 {features}", self.num_features);
+            candle_core::bail!(
+                "RevIN 输入特征数不符：期望 {}，实际 {features}",
+                self.num_features
+            );
         }
-        let mean = x.mean_keepdim(1)?.detach();
+        let denom_n = Tensor::full(seq_len as f32, (1, 1, 1), x.device())?;
+        let mean = x.sum_keepdim(1)?.broadcast_div(&denom_n)?.detach();
         let stdev = var_along_dim(x, 1, false)?
             .affine(1.0, self.eps)?
             .sqrt()?
@@ -41,7 +45,10 @@ impl RevIN {
     pub fn denorm(&self, x: &Tensor, stats: &RevinStats) -> Result<Tensor> {
         let (_, _, features) = x.dims3()?;
         if features != self.num_features {
-            candle_core::bail!("RevIN 反归一化特征数不符：期望 {}，实际 {features}", self.num_features);
+            candle_core::bail!(
+                "RevIN 反归一化特征数不符：期望 {}，实际 {features}",
+                self.num_features
+            );
         }
         let mut y = x.clone();
         if let (Some(w), Some(b)) = (&self.affine_weight, &self.affine_bias) {
