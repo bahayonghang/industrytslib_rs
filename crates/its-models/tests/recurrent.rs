@@ -1,3 +1,5 @@
+#![cfg(feature = "recurrent")]
+
 use std::collections::BTreeMap;
 
 use candle_core::{Device, Tensor};
