@@ -7,7 +7,7 @@ from pathlib import Path
 
 from case_sources import register_objects
 from casebook import GENERATORS, UNITS, VERSION, candidate, describe, link
-from evidence import ROOT, _instant, digest, load, resolve_output, verify_freeze
+from evidence import ROOT, _approved_at, _instant, digest, load, resolve_output, verify_freeze
 from samples import CHANNEL, SOURCES
 
 
@@ -30,8 +30,12 @@ def check(root, private, env):
     public, private = resolve_output(root, private)
     book = load(public / f'rules/{VERSION}.json')
     stamp = _instant(book['frozen_at'])
-    if not stamp or stamp > datetime.now(UTC) or book['approval'] is not None:
-        raise ValueError('采集须记录实际冻结时间，不能预填批准')
+    if not stamp or stamp > datetime.now(UTC):
+        raise ValueError('采集须记录实际冻结时间')
+    if book['approval'] is not None:
+        if not _approved_at(book):
+            raise ValueError('已归档规则与获批的摘要或审核记录不同')
+        book['approval'] = None
     rules, tickets, counts = {}, {}, {}
     for number in GENERATORS:
         packs = {scene: _read(public, private, number, scene, env) for scene in UNITS}

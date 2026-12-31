@@ -3,6 +3,8 @@
 from evidence import digest
 
 VERSION = '4.0.1-cpu-2'
+APPROVAL = dict(reviewer='bahayonghang', date='2026-12-31T00:54:16.891Z',
+                sha256='13d437c62b438837268e46be8b01f0e4e6030ee4a64a8aa683780d3ff310c890')
 GENERATORS = {18: 'recurrent', 19: 'attention', 29: 'trajectory', 34: 'regression',
               35: 'ensemble', 72: 'monitoring'}
 IDS = {

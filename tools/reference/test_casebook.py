@@ -6,11 +6,24 @@ from copy import deepcopy
 from pathlib import Path
 
 import monitoring
-from casebook import describe, scope
+from casebook import APPROVAL, VERSION, describe, scope
 from check_cases import compare
-from evidence import digest, numerical_rule, preapproved
+from evidence import ROOT, _approved_at, digest, load, numerical_rule, preapproved
 from freeze_cases import capture
 from samples import synthetic
+
+
+class ApprovalTest(unittest.TestCase):
+    def test_other_versions_dates_and_recomputed_seals_cannot_grant_approval(self):
+        book = load(ROOT / f'evidence/rules/{VERSION}.json')
+        self.assertIsNotNone(_approved_at(book))
+        self.assertFalse(preapproved(book, APPROVAL['date']))
+        self.assertIsNone(_approved_at(dict(book, approval=None)))
+        self.assertIsNone(_approved_at(dict(book, version='4.0.1-p1-candidate-1')))
+        self.assertIsNone(_approved_at(dict(book, approval=dict(APPROVAL, reviewer='other'))))
+        book['rules'][0]['atol'] = 100.
+        book['approval']['sha256'] = digest({k: v for k, v in book.items() if k != 'approval'})
+        self.assertIsNone(_approved_at(book))
 
 
 class CasebookTest(unittest.TestCase):

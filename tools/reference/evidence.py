@@ -113,10 +113,12 @@ def _instant(value):
 
 
 def _approved_at(book):
-    from rules import APPROVAL, VERSION
+    import casebook
+    import rules
+    expected = {rules.VERSION: rules.APPROVAL, casebook.VERSION: casebook.APPROVAL}.get(book.get('version'))
     approval = book.get('approval')
-    if (book.get('version') != VERSION or approval != APPROVAL
-            or APPROVAL['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
+    if (not expected or approval != expected
+            or expected['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
         return None
     frozen, approved = map(_instant, (book.get('frozen_at'), approval.get('date')))
     return approved if frozen and approved and frozen <= approved <= datetime.now(UTC) else None
