@@ -281,9 +281,19 @@ fn standardize(values: &[f32], fit_range: [usize; 2], eps: f32) -> Result<(f32, 
         return Err(err("输入序列或拟合区间无效"));
     }
     let slice = &values[left..right];
-    let n = slice.len() as f32;
-    let mean = slice.iter().copied().sum::<f32>() / n;
-    let var = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    // 与 PyTorch torch.std_mean(..., correction=0) 一致：对 f32 样本以 f64 累加均值和方差后转回 f32。
+    let n = slice.len() as f64;
+    let mean_f64 = slice.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let var_f64 = slice
+        .iter()
+        .map(|&v| {
+            let d = f64::from(v) - mean_f64;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let mean = mean_f64 as f32;
+    let var = var_f64 as f32;
     let scale = (var + eps).sqrt();
     if !mean.is_finite() || !scale.is_finite() || scale <= 0.0 {
         return Err(err("标准化统计量无效"));
@@ -1466,4 +1476,26 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
     );
 
     Ok(Value::Object(outputs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::standardize;
+
+    #[test]
+    fn standardize_reduces_widened_f32_samples_in_f64() {
+        let values: Vec<f32> = (0..48).map(|i| 100.0 + (i as f32) * 0.0125).collect();
+        let (mean, scale) = standardize(&values, [0, 48], 1e-5).unwrap();
+        let mean_f64 = values.iter().map(|&v| f64::from(v)).sum::<f64>() / 48.0;
+        let var_f64 = values
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v) - mean_f64;
+                d * d
+            })
+            .sum::<f64>()
+            / 48.0;
+        assert_eq!(mean.to_bits(), (mean_f64 as f32).to_bits());
+        assert_eq!(scale.to_bits(), ((var_f64 as f32) + 1e-5).sqrt().to_bits());
+    }
 }
