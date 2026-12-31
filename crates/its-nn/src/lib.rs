@@ -2,6 +2,8 @@
 
 #[cfg(feature = "dlinear")]
 pub mod decomposition;
+#[cfg(feature = "attention")]
+pub mod attention;
 
 use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Deserialize, Serialize};
