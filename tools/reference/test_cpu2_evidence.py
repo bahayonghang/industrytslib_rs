@@ -157,3 +157,33 @@ class Cpu2EvidenceTest(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, '相对路径'):
                     _case(bad, rec, base, base, {})
+
+    def test_conversion_scripts_reject_tampered_sha256_before_importing_ml_libs(self):
+        import importlib.util
+        import sys
+
+        rules = self.root / f'rules/{VERSION}.json'
+        for script_name, module_name, blocked_lib in (
+            ('convert_attention_pth.py', '_test_conv_pth', 'torch'),
+            ('convert_cpu2_joblib.py', '_test_conv_joblib', 'joblib'),
+        ):
+            spec = importlib.util.spec_from_file_location(module_name, ROOT / 'tools' / script_name)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            allowlist = mod.load_allowlist(rules)
+            sample_name, sample_spec = next(iter(sorted(allowlist.items())))
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                tampered = base / sample_name
+                tampered.write_bytes(b'tampered-bytes')
+                prev = sys.modules.get(blocked_lib)
+                sys.modules[blocked_lib] = None
+                try:
+                    with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                        mod.convert_one(tampered, base / 'out', sample_spec)
+                    self.assertFalse((base / 'out').exists())
+                finally:
+                    if prev is None:
+                        sys.modules.pop(blocked_lib, None)
+                    else:
+                        sys.modules[blocked_lib] = prev
