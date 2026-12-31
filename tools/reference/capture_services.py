@@ -107,7 +107,38 @@ def trial(name, program, case):
         forward = tuple(f'ITS_{driver}_{field}' for driver in suite.containers for field in ('URL', 'TOKEN'))
         command.extend(['--ignored', '--exact', suite.exact])
     runtime = observed_images(name, case)
-    data, elapsed, peak = run(command, b'', cwd=ROOT / 'crates' / suite.package, forward=forward)
+    try:
+        data, elapsed, peak = run(command, b'', cwd=ROOT / 'crates' / suite.package, forward=forward)
+    except RuntimeError:
+        if name == 'mssql':
+            temp_dir = tempfile.gettempdir()
+            diag_env = {
+                'PATH': '', 'RAYON_NUM_THREADS': '1',
+                'TMPDIR': temp_dir, 'TMP': temp_dir, 'TEMP': temp_dir,
+            }
+            if sys.platform == 'win32':
+                diag_env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+            for key in forward:
+                diag_env[key] = os.environ[key]
+            proc = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=diag_env, cwd=ROOT / 'crates' / suite.package,
+            )
+            secrets = sorted(
+                {
+                    os.environ[k] for k in forward
+                    if any(tag in k for tag in ('PASSWORD', 'USER', 'CERT', 'TOKEN', 'URL'))
+                    and os.environ.get(k)
+                },
+                key=len, reverse=True,
+            )
+            pattern = re.compile(r'^(running |test |failures:|---- |thread |panicked at|  left:| right:|test result:)')
+            for line in proc.stdout.decode('utf-8', errors='replace').splitlines():
+                for secret in secrets:
+                    line = line.replace(secret, '<redacted>')
+                if pattern.match(line):
+                    print(line, file=sys.stderr, flush=True)
+        raise
     text = data.decode()
     tests = checked_tests(name, text)
     if name == 'sqlite':
