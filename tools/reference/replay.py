@@ -89,9 +89,11 @@ def collect(root, binary, public, private, number, book, build, *, write_private
         if digest(case['inputs']) != source['input_sha256']:
             raise ValueError(f'输入摘要不同：{name}/{branch}')
         args = ('--package', root / 'references' / PACKAGE) if branch == IMPORT else ()
-        request = encode(dict(id=name, scenario=scenario,
-                              branch='rank_deficient' if branch == IMPORT else branch,
-                              inputs=case['inputs'])).encode()
+        payload = dict(id=name, branch='rank_deficient' if branch == IMPORT else branch,
+                       inputs=case['inputs'])
+        if number in CPU2_TICKETS:
+            payload['scenario'] = scenario
+        request = encode(payload).encode()
         if not preapproved(book, current_time()):
             raise ValueError('生成结果前必须有有效预批')
         outputs, performance, failure = run_case(program, request, case, hardware, number, branch,
