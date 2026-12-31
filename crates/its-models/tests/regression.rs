@@ -61,18 +61,22 @@ fn package_roundtrip_rejects_column_reorder_and_tampering() {
 
 #[test]
 fn cross_process_export_and_reload_for_all_models() {
-    let exe = std::env::current_exe().unwrap();
-    let bin = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(if cfg!(windows) {
-            "regression_reference.exe"
-        } else {
-            "regression_reference"
-        });
+    let bin = match std::env::var_os("ITS_REGRESSION_EXAMPLE") {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let exe = std::env::current_exe().unwrap();
+            exe.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("examples")
+                .join(if cfg!(windows) {
+                    "regression_reference.exe"
+                } else {
+                    "regression_reference"
+                })
+        }
+    };
     assert!(bin.is_file(), "缺少示例可执行文件：{}", bin.display());
     // Ensure all 6 package types round-trip cleanly via direct API & cross-process for Linear + PLS
     let ctx = RunContext::new(4 << 20, None);

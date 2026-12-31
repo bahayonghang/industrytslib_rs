@@ -224,7 +224,17 @@ with open(sys.argv[1], encoding="utf-8") as stream:
             return 1
         fi
         if [[ "$label" == regression ]]; then
-            "${cargo[@]}" build "${args[@]}" -p "$pkg" --features "$feat" --example regression_reference
+            "${cargo[@]}" build "${args[@]}" -p "$pkg" --features "$feat" --example regression_reference \
+                --message-format=json-render-diagnostics > "$out/regression-example.debug.jsonl"
+            ITS_REGRESSION_EXAMPLE=$("$python" -B -S -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    entries = map(json.loads, stream)
+    binary, = [e["executable"] for e in entries if e["reason"] == "compiler-artifact"
+               and e["target"]["name"] == "regression_reference" and e["target"]["kind"] == ["example"]]
+    print(binary, end="")
+' "$out/regression-example.debug.jsonl")
+            export ITS_REGRESSION_EXAMPLE
         fi
         "${cargo[@]}" test "${args[@]}" -p "$pkg" --features "$feat" --tests --examples
     done
