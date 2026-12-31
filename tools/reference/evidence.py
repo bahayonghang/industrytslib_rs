@@ -122,8 +122,13 @@ def _instant(value):
 
 def _approved_at(book):
     import casebook
+    import casebook_cpu3
     import rules
-    expected = {rules.VERSION: rules.APPROVAL, casebook.VERSION: casebook.APPROVAL}.get(book.get('version'))
+    expected = {
+        rules.VERSION: rules.APPROVAL,
+        casebook.VERSION: casebook.APPROVAL,
+        casebook_cpu3.VERSION: casebook_cpu3.APPROVAL,
+    }.get(book.get('version'))
     approval = book.get('approval')
     if (not expected or approval != expected
             or expected['sha256'] != digest({k: v for k, v in book.items() if k != 'approval'})):
