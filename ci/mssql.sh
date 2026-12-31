@@ -9,14 +9,21 @@ docker_cmd() { MSYS_NO_PATHCONV=1 command docker "$@"; }
 cid=''
 cert_dir=''
 cleanup() {
+    local status=$?
+    if [[ -n "$cid" ]]; then
+        if (( status != 0 )); then
+            echo "=== mssql container state ===" >&2
+            docker_cmd inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$cid" >&2 || true
+            echo "=== mssql container logs (redacted) ===" >&2
+            docker_cmd logs --tail 80 "$cid" 2>&1 | sed -E 's/(PASSWORD|Password|password|PW|pw|secret|SECRET)=[^ ;"]+/\1=<redacted>/g' >&2 || true
+        fi
+        docker_cmd rm -fv "$cid" >/dev/null 2>&1 || true
+    fi
     unset MSSQL_SA_PASSWORD ITS_MSSQL_PORT \
         ITS_MSSQL_ADMIN_USER ITS_MSSQL_ADMIN_PASSWORD \
         ITS_MSSQL_READER_USER ITS_MSSQL_READER_PASSWORD \
         ITS_MSSQL_WRITER_USER ITS_MSSQL_WRITER_PASSWORD \
         ITS_MSSQL_CERT_PATH ITS_MSSQL_WRONG_CERT_PATH
-    if [[ -n "$cid" ]]; then
-        docker_cmd rm -fv "$cid" >/dev/null || true
-    fi
     if [[ -n "$cert_dir" && -d "$cert_dir" ]]; then
         rm -rf "$cert_dir"
     fi
@@ -43,17 +50,20 @@ ITS_MSSQL_READER_PASSWORD=$(rand_pw)
 ITS_MSSQL_WRITER_PASSWORD=$(rand_pw)
 export MSSQL_SA_PASSWORD
 
-cid=$(docker_cmd run --detach --rm --publish 127.0.0.1::1433 \
+cid=$(docker_cmd run --detach --publish 127.0.0.1::1433 \
     --tmpfs /run/its:mode=0700,uid=10001,gid=0 \
     --tmpfs /var/opt/mssql/data:uid=10001,gid=0 \
     --tmpfs /var/opt/mssql/log:uid=10001,gid=0 \
     --env ACCEPT_EULA=Y \
     --env MSSQL_PID=Developer \
+    --env MSSQL_MEMORY_LIMIT_MB=2048 \
     --env MSSQL_SA_PASSWORD \
     --env MSSQL_FORCE_ENCRYPTION=1 \
     --user 10001:0 \
     "$image" bash -euo pipefail -c '
     umask 077
+    echo "[its-mssql] generating self-signed cert" >&2
+    command -v openssl >&2
     openssl req -x509 -nodes -newkey rsa:2048 -days 2 \
         -subj "/CN=127.0.0.1" \
         -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
@@ -66,6 +76,7 @@ tlskey = /run/its/server.key
 tlsprotocols = 1.2
 forceencryption = 1
 EOF
+    echo "[its-mssql] exec sqlservr" >&2
     exec /opt/mssql/bin/sqlservr
 ')
 
