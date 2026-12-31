@@ -23,3 +23,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 [[example]]
 name = "trajectory_reference"
 required-features = ["ridge"]
+
+[[example]]
+name = "pg_moead_reference"
+required-features = ["pg-moead"]
