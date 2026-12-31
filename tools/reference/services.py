@@ -43,7 +43,7 @@ CAPTURE_ISSUES = {suite.issue for suite in ALL_SUITES.values()}
 REFERENCE = 'references/history.json'
 REFERENCE_DIGEST = 'a41225c196c42caa247a154c61b986db14f7b37f91ab4abbc5764461e24798e1'
 MSSQL_REFERENCE = 'references/history-mssql.json'
-MSSQL_REFERENCE_DIGEST = None
+MSSQL_REFERENCE_DIGEST = 'b2e1ce731d8a24b766ba506ce5708f858bdcc07a57a08e2847e75df8b1e2d0a7'
 SCENARIO = 'revision-history'
 
 

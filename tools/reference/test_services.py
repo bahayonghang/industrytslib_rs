@@ -109,3 +109,102 @@ class ServiceReceiptTest(unittest.TestCase):
         lines = '\n'.join(f'test {name} ... ok' for name in expected)
         footer = f'\ntest result: ok. {len(expected)} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;'
         self.assertEqual(checked_tests('mssql', lines + footer), expected)
+
+    def test_mssql_reference_digest_is_frozen_and_rejects_tampering(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from evidence import ROOT, digest, load, save
+        from services import MSSQL_REFERENCE, MSSQL_REFERENCE_DIGEST, contracts
+        self.assertIsInstance(MSSQL_REFERENCE_DIGEST, str)
+        self.assertRegex(MSSQL_REFERENCE_DIGEST, r'^[0-9a-f]{64}$')
+        self.assertEqual(digest(load(ROOT / 'evidence' / MSSQL_REFERENCE)), MSSQL_REFERENCE_DIGEST)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'evidence'
+            shutil.copytree(ROOT / 'evidence/references', root / 'references')
+            tampered = load(root / MSSQL_REFERENCE)
+            tampered['items']['revision-history']['mssql']['inputs']['rows'] = 9
+            save(root / MSSQL_REFERENCE, tampered)
+            with self.assertRaisesRegex(ValueError, 'SQL Server 参考契约摘要不符'):
+                contracts(root, include_optional=True)
+
+    def test_mssql_receipt_passes_evidence_verify_and_rejects_invalid_fields(self):
+        import tempfile
+        from pathlib import Path
+        from evidence import ROOT, digest, inventory, load, save, verify
+        from services import SCENARIO, contracts, identity, summarize
+        root = ROOT / 'evidence'
+        case = contracts(root, include_optional=True)['mssql']
+        old = load(root / 'issues/6.json')['records'][0]
+        old_build = old['performance']['build']
+        tests = case['outputs']['tests']
+        wall_ns = [1900000000, 1950000000, 1980000000]
+        peak_bytes = [26000000, 26100000, 26200000]
+        cost = summarize([{'tests': tests, 'wall_ns': t, 'peak_bytes': p}
+                          for t, p in zip(wall_ns, peak_bytes)])
+        binary_sha = '1' * 64
+        batch = 'history-20261231T000000000000Z'
+        stamp = '2026-12-31T00:00:01+00:00'
+        base_row = dict(
+            identity('mssql', case, root=root),
+            platform='linux-x86_64',
+            implementation_version=old_build['commit'],
+            batch=batch,
+            comparison_at=stamp,
+            result_sha256=digest(case['outputs']),
+            performance=dict(
+                method='cold_release_test',
+                memory='wait4_maxrss',
+                threads=1,
+                warmups=0,
+                cpu='synthetic-cpu',
+                os='synthetic-linux',
+                binary_sha256=binary_sha,
+                sql_server='16.0.4335.0',
+                images=list(case['inputs']['images']),
+                image_ids=['sha256:' + 'a' * 64],
+                build=dict(
+                    commit=old_build['commit'],
+                    dirty=False,
+                    profile='release',
+                    binary_sha256=binary_sha,
+                    package='its-data',
+                    features=['files', 'mssql'],
+                    test='mssql',
+                    target='x86_64-unknown-linux-gnu',
+                    rustc=old_build['rustc'],
+                    rustc_commit=old_build['rustc_commit'],
+                    source_sha256=old_build['source_sha256'],
+                    lock_sha256=old_build['lock_sha256'],
+                ),
+                **cost,
+            ),
+        )
+        ids = set(inventory())
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            run_path = out / 'runs/7.json'
+            idx_path = out / 'issues/7.json'
+
+            def run_case(row, outputs):
+                save(run_path, {'items': {SCENARIO: {'mssql': {
+                    'client': row['client'], 'batch': row['batch'],
+                    'input_sha256': row['input_sha256'], 'comparison_at': row['comparison_at'],
+                    'outputs': outputs,
+                }}}})
+                save(idx_path, {'schema_version': 1, 'issue': 7, 'records': [row]})
+                return verify(idx_path, ids, frozen=root)
+
+            self.assertEqual(run_case(base_row, case['outputs']), (1, 0))
+            for label, mutate_row, outputs in [
+                ('sql_server_version', lambda r: r['performance'].update(sql_server='15.0.0.0'), case['outputs']),
+                ('approval_non_null', lambda r: r.update(approval='self'), case['outputs']),
+                ('wrong_image_id', lambda r: r['performance'].update(image_ids=['sha256:invalid']), case['outputs']),
+                ('wrong_image_ref', lambda r: r['performance'].update(images=['mcr.microsoft.com/mssql/server:2022-latest']), case['outputs']),
+                ('missing_test', lambda r: r.update(result_sha256=digest({'tests': tests[:-1]})), {'tests': tests[:-1]}),
+            ]:
+                import copy
+                bad = copy.deepcopy(base_row)
+                mutate_row(bad)
+                with self.subTest(case=label), self.assertRaises(ValueError):
+                    run_case(bad, outputs)

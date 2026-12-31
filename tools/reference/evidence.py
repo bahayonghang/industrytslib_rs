@@ -245,10 +245,10 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
-    from services import ISSUES, check_observed, validate_services
+    from services import CAPTURE_ISSUES, check_observed, validate_services
     number = index['issue']
     native = number in TICKETS
-    service = number in ISSUES
+    service = number in CAPTURE_ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
