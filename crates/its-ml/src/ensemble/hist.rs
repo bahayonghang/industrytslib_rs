@@ -721,13 +721,13 @@ fn find_best_split(
             } else {
                 n_non_miss
             };
-            for bin_idx in 0..limit {
+            for (bin_idx, bucket) in hist.iter().enumerate().take(limit) {
                 if !f_has_miss && bin_idx + 1 == n_non_miss {
                     break;
                 }
-                g_l += hist[bin_idx].g;
-                h_l += hist[bin_idx].h;
-                c_l += hist[bin_idx].count;
+                g_l += bucket.g;
+                h_l += bucket.h;
+                c_l += bucket.count;
                 let c_r = n_samples - c_l;
                 if c_l < min_samples_leaf || c_r < min_samples_leaf {
                     continue;
