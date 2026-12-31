@@ -50,11 +50,26 @@ pub(crate) fn error(e: Error) -> PyErr {
         | "invalid_scan"
         | "invalid_preprocess"
         | "unsupported_preprocess"
-        | "unsupported_capability" => ConfigurationError::new_err(message),
+        | "unsupported_capability"
+        | "invalid_monitoring"
+        | "invalid_request"
+        | "invalid_id"
+        | "unknown_scenario"
+        | "unknown_branch"
+        | "invalid_scenario_branch"
+        | "invalid_inputs"
+        | "duplicate_id"
+        | "missing_extension"
+        | "missing_capability" => ConfigurationError::new_err(message),
         "invalid_source" | "decode_failed" | "version_changed" | "read_input" | "read_project" => {
             DataSourceError::new_err(message)
         }
-        "candidate_insensitive" | "invalid_solver" => OptimizationError::new_err(message),
+        "candidate_insensitive"
+        | "invalid_solver"
+        | "invalid_response"
+        | "invalid_dispatch"
+        | "invalid_parameterization"
+        | "invalid_tracking" => OptimizationError::new_err(message),
         "invalid_observation"
         | "invalid_time"
         | "invalid_data"
@@ -64,7 +79,9 @@ pub(crate) fn error(e: Error) -> PyErr {
         | "revision_conflict" => DataQualityError::new_err(message),
         "invalid_score" | "numerical_error" => NumericalError::new_err(message),
         "invalid_model" | "invalid_ridge" | "invalid_package" | "invalid_training"
-        | "tensor_error" | "invalid_checkpoint" => ModelError::new_err(message),
+        | "invalid_regression" | "invalid_ensemble" | "tensor_error" | "invalid_checkpoint" => {
+            ModelError::new_err(message)
+        }
         _ if e.origin == "its-opt" => OptimizationError::new_err(message),
         _ => IndustryTSError::new_err(message),
     };

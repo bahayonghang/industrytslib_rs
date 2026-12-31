@@ -4,7 +4,23 @@ from collections import UserList
 from typing import Any, assert_type
 
 import numpy as np
-from industrytslib_rs import CancelToken, Dataset, DatasetBatch, DLinear, IndustryTSError, Ridge, capabilities, opt, run
+from industrytslib_rs import (
+    CancelToken,
+    Dataset,
+    DatasetBatch,
+    DLinear,
+    IndustryTSError,
+    Ridge,
+    capabilities,
+    opt,
+    run,
+    run_attention,
+    run_ensemble,
+    run_monitoring,
+    run_recurrent,
+    run_regression,
+    run_trajectory,
+)
 from numpy.typing import NDArray
 
 
@@ -52,3 +68,9 @@ def consume(
     step = model.step(x, batch.labels.astype(np.float32), channels=data.features, lr=0.001)
     assert_type(step["prediction"], NDArray[np.float32])
     assert_type(model.predict(x, channels=("x",)), NDArray[np.float32])
+    assert_type(run_recurrent({}, token=token), dict[str, Any])
+    assert_type(run_attention("{}", token=token), dict[str, Any])
+    assert_type(run_trajectory({}, token=token), dict[str, Any])
+    assert_type(run_regression("{}", token=token), dict[str, Any])
+    assert_type(run_ensemble({}, token=token), dict[str, Any])
+    assert_type(run_monitoring("{}", token=token), dict[str, Any])

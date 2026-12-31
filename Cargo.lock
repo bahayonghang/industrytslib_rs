@@ -1869,6 +1869,7 @@ dependencies = [
  "its-core",
  "its-data",
  "its-dataset",
+ "its-decision",
  "its-models",
  "its-opt",
  "its-preprocess",
