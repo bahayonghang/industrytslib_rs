@@ -13,6 +13,7 @@ pub use its_ml::regression::{
 use serde::{Deserialize, Serialize};
 
 mod package;
+pub mod reference;
 
 pub const LINEAR_ID: &str = "MLTrainer:regressor:LinearRegression";
 pub const LASSO_ID: &str = "MLTrainer:regressor:Lasso";

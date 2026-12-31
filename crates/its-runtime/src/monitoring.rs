@@ -18,7 +18,73 @@ pub use events::{
 };
 pub use rolling::{Fold, RollingInput, RollingOutput, run_rolling};
 
-use its_core::Error;
+use its_core::{Error, RunContext};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceRequest {
+    id: Option<String>,
+    scenario: String,
+    branch: String,
+    inputs: serde_json::Value,
+}
+
+/// 统一离线参考分派入口：仅返回稳定错误码，不包含输入值、字段原文或底层序列化错误。
+pub fn run_reference_json(raw: &str, ctx: &RunContext) -> Result<serde_json::Value, Error> {
+    let static_err =
+        |code: &'static str, field: &'static str| Error::new(code, field, "monitoring", code);
+    ctx.check()?;
+    let request: ReferenceRequest =
+        serde_json::from_str(raw).map_err(|_| static_err("invalid_request", "request"))?;
+    if request.id.is_some() {
+        return Err(static_err("invalid_id", "id"));
+    }
+    if request.scenario != "synthetic" && request.scenario != "yangquan" {
+        return Err(static_err("unknown_scenario", "scenario"));
+    }
+    let to_json = |res: Result<serde_json::Value, serde_json::Error>| {
+        res.map_err(|_| static_err("output_error", "output"))
+    };
+    match request.branch.as_str() {
+        "rolling" | "perturbed" => {
+            let parsed: RollingInput = serde_json::from_value(request.inputs)
+                .map_err(|_| static_err("invalid_inputs", "inputs"))?;
+            let result = run_rolling(&parsed, ctx)?;
+            if ctx.used_bytes() != 0 {
+                return Err(static_err("resource_leak", "memory"));
+            }
+            to_json(serde_json::to_value(&result))
+        }
+        "events" => {
+            if request.scenario != "synthetic" {
+                return Err(static_err("invalid_scenario_branch", "branch"));
+            }
+            let parsed: EventsInput = serde_json::from_value(request.inputs)
+                .map_err(|_| static_err("invalid_inputs", "inputs"))?;
+            let result = run_events(&parsed)?;
+            to_json(serde_json::to_value(&result))
+        }
+        "drift" => {
+            if request.scenario != "synthetic" {
+                return Err(static_err("invalid_scenario_branch", "branch"));
+            }
+            let parsed: DriftInput = serde_json::from_value(request.inputs)
+                .map_err(|_| static_err("invalid_inputs", "inputs"))?;
+            let result = run_drift(&parsed)?;
+            to_json(serde_json::to_value(&result))
+        }
+        "consumer" => {
+            if request.scenario != "synthetic" {
+                return Err(static_err("invalid_scenario_branch", "branch"));
+            }
+            let parsed: ConsumerInput = serde_json::from_value(request.inputs)
+                .map_err(|_| static_err("invalid_inputs", "inputs"))?;
+            let result = run_consumer(&parsed)?;
+            to_json(serde_json::to_value(&result))
+        }
+        _ => Err(static_err("unknown_branch", "branch")),
+    }
+}
 
 pub(crate) fn invalid(field: impl Into<String>, origin: &str, reason: impl Into<String>) -> Error {
     Error::new("invalid_monitoring", field, origin, reason)

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod package;
+pub mod reference;
 #[cfg(test)]
 mod tests;
 

@@ -5,70 +5,16 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use its_core::RunContext;
-use its_runtime::monitoring::{
-    ConsumerInput, DriftInput, EventsInput, RollingInput, run_consumer, run_drift, run_events,
-    run_rolling,
-};
-use serde::Deserialize;
-use serde_json::Value;
+use its_runtime::monitoring::run_reference_json;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    id: Option<String>,
-    scenario: String,
-    branch: String,
-    inputs: Value,
-}
-
-fn run(input: impl Read, output: impl Write) -> Result<(), &'static str> {
-    let request: Request = serde_json::from_reader(input).map_err(|_| "invalid_request")?;
-    if request.id.is_some() {
-        return Err("invalid_id");
-    }
-    if request.scenario != "synthetic" && request.scenario != "yangquan" {
-        return Err("unknown_scenario");
-    }
-    match request.branch.as_str() {
-        "rolling" | "perturbed" => {
-            let parsed: RollingInput =
-                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
-            let ctx = RunContext::new(1 << 22, None);
-            let result = run_rolling(&parsed, &ctx).map_err(|error| error.code)?;
-            if ctx.used_bytes() != 0 {
-                return Err("resource_leak");
-            }
-            serde_json::to_writer(output, &result).map_err(|_| "output_error")
-        }
-        "events" => {
-            if request.scenario != "synthetic" {
-                return Err("invalid_scenario_branch");
-            }
-            let parsed: EventsInput =
-                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
-            let result = run_events(&parsed).map_err(|error| error.code)?;
-            serde_json::to_writer(output, &result).map_err(|_| "output_error")
-        }
-        "drift" => {
-            if request.scenario != "synthetic" {
-                return Err("invalid_scenario_branch");
-            }
-            let parsed: DriftInput =
-                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
-            let result = run_drift(&parsed).map_err(|error| error.code)?;
-            serde_json::to_writer(output, &result).map_err(|_| "output_error")
-        }
-        "consumer" => {
-            if request.scenario != "synthetic" {
-                return Err("invalid_scenario_branch");
-            }
-            let parsed: ConsumerInput =
-                serde_json::from_value(request.inputs).map_err(|_| "invalid_inputs")?;
-            let result = run_consumer(&parsed).map_err(|error| error.code)?;
-            serde_json::to_writer(output, &result).map_err(|_| "output_error")
-        }
-        _ => Err("unknown_branch"),
-    }
+fn run(mut input: impl Read, output: impl Write) -> Result<(), &'static str> {
+    let mut raw = String::new();
+    input
+        .read_to_string(&mut raw)
+        .map_err(|_| "invalid_request")?;
+    let ctx = RunContext::new(1 << 22, None);
+    let value = run_reference_json(&raw, &ctx).map_err(|error| error.code)?;
+    serde_json::to_writer(output, &value).map_err(|_| "output_error")
 }
 
 fn main() -> ExitCode {

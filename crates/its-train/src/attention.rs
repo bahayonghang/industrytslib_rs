@@ -1483,6 +1483,19 @@ pub fn run_reference(req: &Request, ctx: &RunContext) -> Result<Value, Error> {
     Ok(Value::Object(outputs))
 }
 
+pub fn run_reference_json(raw: &str, ctx: &RunContext) -> Result<Value, Error> {
+    ctx.check()?;
+    let request: Request = serde_json::from_str(raw).map_err(|e| {
+        Error::new(
+            "invalid_config",
+            "request",
+            "attention_reference",
+            e.to_string(),
+        )
+    })?;
+    run_reference(&request, ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::standardize;

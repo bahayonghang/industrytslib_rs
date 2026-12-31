@@ -7,11 +7,12 @@ publish = false
 
 [features]
 default = []
-ridge = ["dep:its-models", "its-models/ridge"]
+ridge = ["dep:its-models", "its-models/ridge", "dep:serde_json"]
 
 [dependencies]
 its-core.workspace = true
 its-models = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["float_roundtrip"] }
