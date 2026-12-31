@@ -540,15 +540,13 @@ impl MssqlSource {
                 "不支持订阅，且页行数与连接上限须大于零",
             ));
         }
-        if matches!(
-            config.to_client_context().encryption_options.mode,
-            EncryptionSetting::PreferOff
-        ) {
+        let enc = config.to_client_context().encryption_options;
+        if matches!(enc.mode, EncryptionSetting::PreferOff) || enc.trust_server_certificate {
             return Err(Error::new(
                 "invalid_source",
                 "encryption",
                 id,
-                "SQL Server 适配器要求启用 TLS 加密（Required 或 Strict）",
+                "SQL Server 适配器要求启用 TLS 加密且禁止跳过证书校验",
             ));
         }
         let pool = mssql_rs::TdsManager::create_pool(config.clone(), max_connections)
@@ -729,8 +727,14 @@ impl MssqlSource {
         .await;
         guard.disarm();
         self.completed("begin", begun, ctx)?;
-        // 确保 LOCK_TIMEOUT 在快照事务内生效。
-        exec_batch_no_rows(self, &mut conn, "timeouts", LOCK_TIMEOUT_MS, ctx).await?;
+        // 确保 LOCK_TIMEOUT 在快照事务内生效；失败时先回滚再淘汰连接，避免归还活跃事务。
+        if let Err(err) =
+            exec_batch_no_rows(self, &mut conn, "timeouts", LOCK_TIMEOUT_MS, ctx).await
+        {
+            rollback_tx(self, &mut conn, ctx).await;
+            conn.inner_mut().mark_connection_dead();
+            return Err(err);
+        }
 
         let mut writer = VersionRowWriter::default();
         let found = run_query_single_row(
@@ -1000,7 +1004,10 @@ impl<'a> MssqlRead<'a> {
     pub async fn finish(mut self) -> Result<Snapshot, Error> {
         while self.next_page().await?.is_some() {}
         let (mut conn, _bindings) = self.take_conn()?;
-        commit_tx(self.checkpoint.source, &mut conn, self.checkpoint.ctx).await?;
+        if let Err(err) = commit_tx(self.checkpoint.source, &mut conn, self.checkpoint.ctx).await {
+            conn.inner_mut().mark_connection_dead();
+            return Err(err);
+        }
         self.checkpoint.builder.finish()
     }
 }
@@ -1510,6 +1517,15 @@ mod tests {
         plain.encryption(EncryptionLevel::Off);
         assert_eq!(
             MssqlSource::new("ok", plain, 1, Access::READ_ONLY, 2)
+                .err()
+                .unwrap()
+                .code,
+            "invalid_source"
+        );
+        let mut insecure = sample_config();
+        insecure.trust_cert();
+        assert_eq!(
+            MssqlSource::new("ok", insecure, 1, Access::READ_ONLY, 2)
                 .err()
                 .unwrap()
                 .code,

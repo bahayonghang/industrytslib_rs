@@ -15,7 +15,7 @@ cleanup() {
             echo "=== mssql container state ===" >&2
             docker_cmd inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$cid" >&2 || true
             echo "=== mssql container logs (redacted) ===" >&2
-            docker_cmd logs --tail 80 "$cid" 2>&1 | sed -E 's/Its![0-9a-f]{32}9a/<redacted>/g; s/(PASSWORD|Password|password|PW|pw|secret|SECRET)=[^ ;"]+/\1=<redacted>/g' >&2 || true
+            docker_cmd logs --tail 80 "$cid" 2>&1 | sed -E "s/Its![0-9a-f]{32}9a/<redacted>/g; s/(PASSWORD|Password|password|PWD|Pwd|pwd|PW|pw|secret|SECRET)=[^ ;'\"]+/\1=<redacted>/g" >&2 || true
         fi
         docker_cmd rm -fv "$cid" >/dev/null 2>&1 || true
     fi
@@ -95,7 +95,6 @@ docker_cmd exec -u 0:0 -i "$cid" bash -euo pipefail -c '
     mkdir -p /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
     chown -R 10001:0 /var/opt/mssql
     chmod 0770 /var/opt/mssql /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
-    ls -ld /run/its /var/opt/mssql /var/opt/mssql/data >&2
 '
 docker_cmd exec -i "$cid" bash -euo pipefail -c '
     umask 022
@@ -117,7 +116,7 @@ EOF
 ready=0
 for _ in $(seq 1 90); do
     ensure_running
-    if docker_cmd exec -i -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$cid" bash -euo pipefail -c '
+    if SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" docker_cmd exec -i -e SQLCMDPASSWORD "$cid" bash -euo pipefail -c '
         sqlcmd_bin=/opt/mssql-tools18/bin/sqlcmd
         [[ -x "$sqlcmd_bin" ]] || sqlcmd_bin=/opt/mssql-tools/bin/sqlcmd
         "$sqlcmd_bin" -S 127.0.0.1 -U sa -C -l 2 -Q "SELECT 1" >/dev/null 2>&1
@@ -129,20 +128,24 @@ for _ in $(seq 1 90); do
 done
 (( ready == 1 )) || { echo 'SQL Server 容器未在 90 秒内就绪' >&2; exit 1; }
 
+SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" \
+ITS_ADMIN_PW="$ITS_MSSQL_ADMIN_PASSWORD" \
+ITS_READER_PW="$ITS_MSSQL_READER_PASSWORD" \
+ITS_WRITER_PW="$ITS_MSSQL_WRITER_PASSWORD" \
 docker_cmd exec -i \
-    -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" \
-    -e ITS_ADMIN_PW="$ITS_MSSQL_ADMIN_PASSWORD" \
-    -e ITS_READER_PW="$ITS_MSSQL_READER_PASSWORD" \
-    -e ITS_WRITER_PW="$ITS_MSSQL_WRITER_PASSWORD" \
+    -e SQLCMDPASSWORD \
+    -e ITS_ADMIN_PW \
+    -e ITS_READER_PW \
+    -e ITS_WRITER_PW \
     "$cid" bash -euo pipefail <<'BOOTSTRAP'
 sqlcmd_bin=/opt/mssql-tools18/bin/sqlcmd
 if [[ ! -x "$sqlcmd_bin" ]]; then
     sqlcmd_bin=/opt/mssql-tools/bin/sqlcmd
 fi
-"$sqlcmd_bin" -S 127.0.0.1 -U sa -C -b -v ADMIN_PW="$ITS_ADMIN_PW" READER_PW="$ITS_READER_PW" WRITER_PW="$ITS_WRITER_PW" <<'SQL'
-CREATE LOGIN its_fixture WITH PASSWORD = N'$(ADMIN_PW)', CHECK_POLICY = ON;
-CREATE LOGIN its_reader WITH PASSWORD = N'$(READER_PW)', CHECK_POLICY = ON;
-CREATE LOGIN its_writer WITH PASSWORD = N'$(WRITER_PW)', CHECK_POLICY = ON;
+"$sqlcmd_bin" -S 127.0.0.1 -U sa -C -b <<'SQL'
+CREATE LOGIN its_fixture WITH PASSWORD = N'$(ITS_ADMIN_PW)', CHECK_POLICY = ON;
+CREATE LOGIN its_reader WITH PASSWORD = N'$(ITS_READER_PW)', CHECK_POLICY = ON;
+CREATE LOGIN its_writer WITH PASSWORD = N'$(ITS_WRITER_PW)', CHECK_POLICY = ON;
 GRANT CREATE ANY DATABASE TO its_fixture;
 GRANT VIEW SERVER STATE TO its_fixture;
 GRANT ALTER ANY CONNECTION TO its_fixture;
