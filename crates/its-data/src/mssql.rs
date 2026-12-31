@@ -974,6 +974,7 @@ impl<'a> MssqlRead<'a> {
         guard.disarm();
         if let Err(err) = cp.source.completed("page", outcome, cp.ctx) {
             rollback_tx(cp.source, &mut conn, cp.ctx).await;
+            conn.inner_mut().mark_connection_dead();
             return Err(err);
         }
         if let Err(err) = accepted {
