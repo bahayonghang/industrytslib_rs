@@ -136,7 +136,8 @@ fn run_directions_and_neighbors(inputs: &Value) -> Result<Value, Error> {
         Some(&f64_mat(inputs, "base_energy_3d")?),
         None,
     )?;
-    let neighbors = build_neighbor_index(&corners_dirs, n_nb);
+    let neighbor_dirs = f64_mat(inputs, "neighbor_dirs")?;
+    let neighbors = build_neighbor_index(&neighbor_dirs, n_nb);
     let (guided_dirs, guided_sources) = resolve_reference_directions(
         n_obj,
         pop,
