@@ -15,7 +15,7 @@ attention = ["its-models/attention", "dep:candle-core", "dep:serde_json"]
 trajectory = ["dep:its-decision", "its-decision/ridge", "dep:serde_json"]
 regression = ["its-models/regression", "dep:serde_json"]
 ensemble = ["its-models/ensemble", "dep:serde_json"]
-monitoring = ["ridge", "dep:serde_json"]
+monitoring = ["its-models/ridge", "dep:tempfile", "dep:serde_json"]
 project = ["ridge", "dlinear", "dep:its-opt", "dep:its-preprocess", "dep:its-train", "dep:chrono", "serde_json/raw_value"]
 
 [dependencies]
