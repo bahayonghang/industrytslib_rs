@@ -15,8 +15,11 @@ from industrytslib_rs import (
     opt,
     run,
     run_attention,
+    run_conv,
     run_ensemble,
+    run_future_cv,
     run_monitoring,
+    run_pg_moead,
     run_recurrent,
     run_regression,
     run_trajectory,
@@ -74,3 +77,6 @@ def consume(
     assert_type(run_regression("{}", token=token), dict[str, Any])
     assert_type(run_ensemble({}, token=token), dict[str, Any])
     assert_type(run_monitoring("{}", token=token), dict[str, Any])
+    assert_type(run_conv({}, token=token), dict[str, Any])
+    assert_type(run_future_cv("{}", token=token), dict[str, Any])
+    assert_type(run_pg_moead({}, token=token), dict[str, Any])

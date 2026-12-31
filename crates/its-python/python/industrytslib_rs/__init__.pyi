@@ -11,6 +11,11 @@ from .cpu2 import (
     run_regression as run_regression,
     run_trajectory as run_trajectory,
 )
+from .cpu3 import (
+    run_conv as run_conv,
+    run_future_cv as run_future_cv,
+    run_pg_moead as run_pg_moead,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess
