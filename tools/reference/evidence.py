@@ -468,12 +468,12 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from bindings import ISSUE as BINDING_ISSUE
-    from native import P1_TICKETS
+    from native import CPU2_TICKETS, P1_TICKETS
     from projects import ISSUE as PROJECT_ISSUE
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *P1_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
+    required = {2, 3, *P1_TICKETS, *CPU2_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')
