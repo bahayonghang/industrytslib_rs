@@ -11,6 +11,14 @@ dlinear = [
     "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/dlinear",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2", "dep:rand", "dep:rand_chacha",
 ]
+recurrent = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/recurrent",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
+attention = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/attention",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
 
 [dependencies]
 its-core.workspace = true
@@ -27,3 +35,11 @@ serde_json = { workspace = true, optional = true, features = ["float_roundtrip"]
 [[example]]
 name = "dlinear_reference"
 required-features = ["dlinear"]
+
+[[example]]
+name = "recurrent_reference"
+required-features = ["recurrent"]
+
+[[example]]
+name = "attention_reference"
+required-features = ["attention"]

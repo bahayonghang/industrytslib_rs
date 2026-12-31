@@ -14,7 +14,7 @@ default = []
 cpu = [
     "dep:pyo3", "dep:numpy", "dep:ndarray", "dep:self_cell",
     "dep:its-core", "dep:its-data", "dep:its-dataset", "dep:its-preprocess",
-    "dep:its-models", "dep:its-train", "dep:candle-core", "dep:its-runtime", "dep:its-opt",
+    "dep:its-models", "dep:its-train", "dep:its-decision", "dep:candle-core", "dep:its-runtime", "dep:its-opt",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
     "dep:rustix", "dep:windows-sys",
 ]
@@ -25,13 +25,14 @@ numpy = { workspace = true, optional = true }
 ndarray = { workspace = true, optional = true }
 self_cell = { workspace = true, optional = true }
 its-core = { workspace = true, optional = true }
-its-runtime = { workspace = true, features = ["project"], optional = true }
+its-runtime = { workspace = true, features = ["project", "monitoring"], optional = true }
 its-opt = { workspace = true, optional = true }
 its-data = { workspace = true, optional = true }
 its-dataset = { workspace = true, optional = true }
 its-preprocess = { workspace = true, optional = true }
-its-models = { workspace = true, features = ["ridge", "dlinear"], optional = true }
-its-train = { workspace = true, features = ["dlinear"], optional = true }
+its-models = { workspace = true, features = ["ridge", "dlinear", "recurrent", "attention", "regression", "ensemble"], optional = true }
+its-train = { workspace = true, features = ["dlinear", "recurrent", "attention"], optional = true }
+its-decision = { workspace = true, features = ["ridge"], optional = true }
 candle-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }

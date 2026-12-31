@@ -11,7 +11,7 @@ from pathlib import Path
 
 from evidence import ROOT, load, save
 from measure import HOST, PLATFORMS
-from native import SDK_VERSION, TICKETS
+from native import CPU2_TICKETS, P1_TICKETS, SDK_VERSION, TICKETS
 from provenance import PATHS, committed, git
 
 
@@ -66,25 +66,25 @@ def compiler_tools(build_path=None):
     return str(tools / ('cargo' + suffix)), env
 
 
-def build(build_path):
+def build(build_path, numbers=None):
     identity = source()
     tool = toolchain()
     target = PLATFORMS[HOST].target
     cargo, env = compiler_tools(build_path)
+    selected = tuple(P1_TICKETS if numbers is None else numbers)
     command = [cargo, 'build', '--release', '--locked', '--no-default-features',
                '--target', target, '--target-dir', str(target_dir(tool)), '--examples',
                '--message-format=json-render-diagnostics']
     # 按特性分次构建，避免 DLinear 把 Candle 带进扫描，或让 Ridge 链接神经网络。
     groups = {}
-    for number, ticket in TICKETS.items():
-        groups.setdefault(ticket.features, {})[ticket.example] = number
+    for number in selected:
+        ticket = TICKETS[number]
+        groups.setdefault((ticket.package, ticket.features), {})[ticket.example] = number
     artifacts = {}
-    for features, targets in groups.items():
-        options = []
-        for package in sorted({TICKETS[n].package for n in targets.values()}):
-            options.extend(['-p', package])
-            for feature in features:
-                options.extend(['--features', f'{package}/{feature}'])
+    for (package, features), targets in groups.items():
+        options = ['-p', package]
+        for feature in features:
+            options.extend(['--features', f'{package}/{feature}'])
         messages = subprocess.check_output(command + options, cwd=ROOT, env=env)
         for line in messages.splitlines():
             message = json.loads(line)
@@ -106,10 +106,15 @@ def build(build_path):
             artifacts[name] = dict(**identity, **tool, target=target,
                                    package=TICKETS[n].package, version=SDK_VERSION, features=message['features'],
                                    profile='release', binary_sha256=sha256(path))
-    if len(artifacts) != len(TICKETS) or source() != identity:
+    if len(artifacts) != len(selected) or source() != identity:
         raise ValueError('缺少原生示例或构建期间源码发生变更')
-    save(directory(tool) / 'build.json', artifacts)
-    print(f'{target}：已登记 {len(artifacts)} 个 release 示例，源码 {identity["commit"]}')
+    manifest = directory(tool) / 'build.json'
+    if manifest.is_file():
+        existing = load(manifest)
+        existing.update(artifacts)
+        artifacts = existing
+    save(manifest, artifacts)
+    print(f'{target}：已登记 {len(selected)} 个 release 示例，源码 {identity["commit"]}')
 
 
 def receipts(binary, numbers):
@@ -135,4 +140,15 @@ def receipts(binary, numbers):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-path', help='CI 仅向 Cargo 提供工具链和链接工具目录')
-    build(parser.parse_args().build_path)
+    parser.add_argument('--group', choices=('p1', 'cpu2', 'all'), default='p1')
+    parser.add_argument('--issue', type=int, choices=sorted(TICKETS), action='append')
+    args = parser.parse_args()
+    if args.issue:
+        selected = args.issue
+    elif args.group == 'cpu2':
+        selected = sorted(CPU2_TICKETS)
+    elif args.group == 'all':
+        selected = sorted(TICKETS)
+    else:
+        selected = sorted(P1_TICKETS)
+    build(args.build_path, selected)

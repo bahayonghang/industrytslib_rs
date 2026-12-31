@@ -3,6 +3,14 @@ from typing import Any, TypedDict
 
 from . import opt as opt
 
+from .cpu2 import (
+    run_attention as run_attention,
+    run_ensemble as run_ensemble,
+    run_monitoring as run_monitoring,
+    run_recurrent as run_recurrent,
+    run_regression as run_regression,
+    run_trajectory as run_trajectory,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess
