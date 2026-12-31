@@ -55,3 +55,15 @@ fn reference_rejects_cancelled_context_and_unknown_model() {
     .unwrap_err();
     assert_eq!(err.code, "invalid_config");
 }
+
+#[test]
+fn freqmoe_train_reports_missing_key_for_complex_parameter() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r23: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("evidence/references/23.json")).unwrap())
+            .unwrap();
+    let inputs = &r23["items"][FREQMOE_ID]["train_401"]["inputs"];
+    let ctx = RunContext::new(64 << 20, None);
+    let out = its_train::frequency::run_train_branch(FREQMOE_ID, inputs, &ctx).unwrap();
+    assert_eq!(out["missing_key_error"], "missing_key");
+}

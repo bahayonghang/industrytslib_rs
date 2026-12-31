@@ -941,6 +941,8 @@ pub fn run_train_branch(
     let mut damaged_f = best.f32_buffers();
     let mut damaged_i = best.i64_buffers();
     damaged_p.remove(missing_key);
+    damaged_p.remove(&format!("{missing_key}.real"));
+    damaged_p.remove(&format!("{missing_key}.imag"));
     damaged_f.remove(missing_key);
     damaged_i.remove(missing_key);
     let missing_err = match rebuild_model(id, cfg_json, &damaged_p, &damaged_f, &damaged_i) {
