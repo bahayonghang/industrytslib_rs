@@ -391,7 +391,7 @@ def _contract(key, data):
     return {'inputs': inputs, 'outputs': outputs}
 
 
-def _train_model(key, seed, data, mean, scale):
+def _train_model(key, seed, values, data, mean, scale):
     import torch
 
     canonical = key.split(':')[-1]
@@ -409,6 +409,7 @@ def _train_model(key, seed, data, mean, scale):
         'positions': _positions(model, config['seq_len']),
         'x_hist': xs.tolist(), 'quality_ctx': qctxs.tolist(), 'future_cv': fcvs.tolist(),
         'y_baseline': ybases.tolist(), 'y_history': yhists.tolist(), 'y_target': ys.tolist(),
+        'values': [float(v) for v in values],
         'split': [0, tr_end, va_end, te_end], 'batch_size': _BATCH, 'epochs': _EPOCHS,
         'optimizer': {'name': 'SGD', 'lr': _LR}, 'selection': 'first_min_validation_loss',
         'alpha_quality': 0.3, 'checkpoint_format': 'torch_state_dict',
@@ -605,6 +606,9 @@ def _dual_loss_and_mask(data):
             'preds': [p.tolist() for p in preds], 'targets': [t.tolist() for t in tgts],
             'masks': [m.tolist() for m in masks],
             'q_pred': q_pred.tolist(), 'q_pack': q_pack.tolist(),
+            'quality_correntropy_sigma': 0.2,
+            'combine_main_loss': 0.5,
+            'combine_quality_loss': 0.4,
         },
         'outputs': {
             'main_masked_losses': masked_losses,
@@ -659,6 +663,7 @@ def _dual_accum_clip_schedule(data):
             'future_cv': fcvs[:8].tolist(), 'y_baseline': ybases[:8].tolist(),
             'y_history': yhists[:8].tolist(), 'y_target': ys[:8].tolist(),
             'accum_steps': accum_steps, 'max_grad_norm': max_norm,
+            'alpha_quality': 0.3,
             'optimizer': {'name': 'SGD', 'lr': 0.05, 'momentum': 0.9},
             'scheduler': {'name': 'StepLR', 'step_size': 1, 'gamma': 0.5},
         },
@@ -855,7 +860,7 @@ def generate(values):
             use_data, use_mean, use_scale = (data_pt, mean_pt, scale_pt) if key == _ADAPT_PT else (data, mean, scale)
             branches = {'contract': _contract(key, use_data)}
             for seed in _SEEDS:
-                branches[f'train_{seed}'] = _train_model(key, seed, use_data, use_mean, use_scale)
+                branches[f'train_{seed}'] = _train_model(key, seed, values, use_data, use_mean, use_scale)
             result[key] = branches
         dual = {
             'loss_and_mask': _dual_loss_and_mask(data),

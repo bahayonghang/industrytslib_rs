@@ -224,7 +224,9 @@ def _directions_and_neighbors(values):
     ))
     corners_dirs = eng_corners._build_reference_directions(
         n_obj=3, population_size=6, preference_corners=eng_corners.config.preference_corners)
-    neighbors = [arr.tolist() for arr in eng_corners._build_neighbor_index(corners_dirs, 3)]
+    # 一般位置方向矩阵用于确定性验证 build_neighbor_index，避免 Das-Dennis 网格对称顶点等距平局受快排实现影响。
+    neighbor_dirs = np.random.default_rng(42).dirichlet(np.array([2.0, 3.0, 5.0], dtype=float), size=6)
+    neighbors = [arr.tolist() for arr in eng_corners._build_neighbor_index(neighbor_dirs, 3)]
 
     eng_guided = make(PGMOEADIEpsilonConfig(
         population_size=6, objective_count=3, n_neighbors=2,
@@ -244,6 +246,7 @@ def _directions_and_neighbors(values):
             'population_size': 6, 'n_obj': 3, 'n_neighbors': 3,
             'preference_weights_raw': [2.0, 1.0, 1.0],
             'preference_corners': [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.8, 0.1, 0.1]],
+            'neighbor_dirs': neighbor_dirs.tolist(),
             'guided_global': 4, 'guided_local': 2, 'guided_concentration': 40.0, 'guided_seed': 42,
             'guided_weights': [0.5, 0.3, 0.2], 'sample_anchor': float(values[47]),
             'base_energy_3d': eng3.tolist(),
