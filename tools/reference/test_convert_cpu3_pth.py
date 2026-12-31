@@ -52,6 +52,10 @@ class ConvertCpu3PthTest(unittest.TestCase):
                 missing.write_bytes(b'tampered-bytes')
                 with self.assertRaisesRegex(ValueError, 'SHA-256 不匹配'):
                     mod.convert_one(missing, tmp_path / 'out', spec)
+                from unittest.mock import patch
+                with patch.object(Path, 'is_symlink', return_value=True):
+                    with self.assertRaisesRegex(ValueError, '普通文件'):
+                        mod.convert_one(missing, tmp_path / 'out', spec)
                 self.assertFalse((tmp_path / 'out').exists())
         finally:
             sys.meta_path.remove(blocker)

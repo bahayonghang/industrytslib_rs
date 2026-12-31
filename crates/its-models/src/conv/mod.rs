@@ -131,6 +131,7 @@ pub struct ConvError {
     pub field: String,
     pub origin: String,
     pub message: String,
+    pub core_code: Option<&'static str>,
 }
 
 impl ConvError {
@@ -145,6 +146,7 @@ impl ConvError {
             field: field.into(),
             origin: origin.into(),
             message: message.into(),
+            core_code: None,
         }
     }
 
@@ -160,14 +162,14 @@ impl ConvError {
     }
 
     pub fn to_its_error(&self) -> Error {
-        let code = match self.kind {
+        let code = self.core_code.unwrap_or(match self.kind {
             ConvErrorKind::WrongTaskValue | ConvErrorKind::WrongCategory => "invalid_task",
             ConvErrorKind::Width => "invalid_input",
             ConvErrorKind::IncompatibleCheckpoint => "invalid_package",
             ConvErrorKind::InvalidConfig => "invalid_config",
             ConvErrorKind::Tensor => "tensor_error",
             ConvErrorKind::Io => "io_error",
-        };
+        });
         Error::new(code, &self.field, &self.origin, &self.message)
     }
 }
@@ -194,7 +196,9 @@ impl From<Error> for ConvError {
             "invalid_config" => ConvErrorKind::InvalidConfig,
             _ => ConvErrorKind::Tensor,
         };
-        Self::new(kind, err.field, err.origin, err.reason)
+        let mut out = Self::new(kind, err.field, err.origin, err.reason);
+        out.core_code = Some(err.code);
+        out
     }
 }
 
@@ -975,10 +979,28 @@ impl ConvModel {
         }))
     }
 
+    pub fn first_forecasting_tcn_geometry(&self) -> Option<(usize, usize, bool)> {
+        if let Self::ForecastingTcn(m) = self {
+            let blk = m.blocks.first()?;
+            let (out_ch, in_ch, _) = blk.conv1_weight().dims3().ok()?;
+            Some((in_ch, out_ch, blk.has_downsample()))
+        } else {
+            None
+        }
+    }
+
     pub fn from_soft_sensor_tcn(
         config: SoftSensorTcnConfig,
         raw_params: NamedTensors,
     ) -> Result<Self, ConvError> {
+        if config.importance {
+            return Err(ConvError::new(
+                ConvErrorKind::InvalidConfig,
+                "importance",
+                SOFT_SENSOR_TCN_ID,
+                "TCN importance=true 尚未迁移，禁止静默忽略",
+            ));
+        }
         if config.in_channels == 0
             || config.num_channels.is_empty()
             || config.num_channels.iter().any(|&c| c == 0)

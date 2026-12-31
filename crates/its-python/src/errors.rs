@@ -35,7 +35,7 @@ pub(crate) fn error(e: Error) -> PyErr {
         "deadline_exceeded" => TimeoutError::new_err(message),
         "resource_exhausted" => ResourceError::new_err(message),
         "unsupported_device" => DeviceError::new_err(message),
-        "invalid_shape" | "shape" => ShapeError::new_err(message),
+        "invalid_shape" | "shape" | "shape_mismatch" => ShapeError::new_err(message),
         "invalid_config"
         | "invalid_toml"
         | "unknown_field"
@@ -59,6 +59,8 @@ pub(crate) fn error(e: Error) -> PyErr {
         | "invalid_scenario_branch"
         | "invalid_inputs"
         | "duplicate_id"
+        | "unknown_label"
+        | "invalid_label"
         | "missing_extension"
         | "missing_capability" => ConfigurationError::new_err(message),
         "invalid_source" | "decode_failed" | "version_changed" | "read_input" | "read_project"

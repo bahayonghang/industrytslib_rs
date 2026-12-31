@@ -319,11 +319,31 @@ fn run_axis(kind: ConvModelKind, inputs: &Value) -> Result<Value, Error> {
         "accepted"
     };
 
+    let wrong_cat = match kind.category() {
+        "soft_sensor" => "forecasting",
+        _ => "soft_sensor",
+    };
+    let wrong_call_error =
+        match its_models::conv::resolve_conv_model_for_category(kind.canonical_name(), wrong_cat) {
+            Err(e) if e.kind == its_models::conv::ConvErrorKind::WrongCategory => {
+                "category_mismatch"
+            }
+            Ok(_) => {
+                return Err(Error::new(
+                    "invalid_config",
+                    "category",
+                    kind.id(),
+                    "未拒绝错误类别调用",
+                ));
+            }
+            Err(e) => return Err(map_conv_err(e)),
+        };
+
     let mut out = Map::new();
     out.insert("resolved_id".into(), json!(kind.id()));
     out.insert("implementation".into(), json!(kind.implementation()));
     out.insert("wrong_task_allowed".into(), json!(wrong_task_allowed));
-    out.insert("wrong_call_error".into(), json!("category_mismatch"));
+    out.insert("wrong_call_error".into(), json!(wrong_call_error));
     out.insert("width_error".into(), json!(width_error));
     out.insert(
         "bad_label_shape_rejected".into(),
@@ -359,17 +379,18 @@ fn run_axis(kind: ConvModelKind, inputs: &Value) -> Result<Value, Error> {
             out.insert("bn_buffers_after_train".into(), bn_bufs);
         }
         ConvModelKind::ForecastingTcn => {
-            if let ConvConfig::ForecastingTcn(fc) = &cfg {
-                out.insert("first_conv_in_channels".into(), json!(fc.seq_len));
-                out.insert(
-                    "first_conv_out_channels".into(),
-                    json!(fc.effective_pred_len()),
-                );
-                out.insert(
-                    "has_downsample".into(),
-                    json!(fc.seq_len != fc.effective_pred_len()),
-                );
-            }
+            let (in_ch, out_ch, has_ds) =
+                model.first_forecasting_tcn_geometry().ok_or_else(|| {
+                    Error::new(
+                        "invalid_model",
+                        "blocks",
+                        kind.id(),
+                        "缺少 Forecasting_TCN 首层卷积块",
+                    )
+                })?;
+            out.insert("first_conv_in_channels".into(), json!(in_ch));
+            out.insert("first_conv_out_channels".into(), json!(out_ch));
+            out.insert("has_downsample".into(), json!(has_ds));
         }
         ConvModelKind::SoftSensorTcn => {}
     }

@@ -7,15 +7,16 @@ use its_core::RunContext;
 use its_models::future_cv::{
     Buffers, FUTURE_CV_ADAPTER_ITRANSFORMER_ID, FUTURE_CV_ADAPTER_PATCHTST_ID,
     FUTURE_CV_GRU_CONCAT_ID, FutureCvConfig, FutureCvError, FutureCvErrorKind, FutureCvInputs,
-    FutureCvModel, FutureCvOutput, Named, PositionSpec,
+    FutureCvModel, FutureCvOutput, Named, PositionSpec, build_adapter_inner_inputs,
 };
 use serde_json::{Map, Value, json};
 
 use super::{
     DUAL_INPUT_TRAINER_ID, DualLossConfig, DualResumeCheckpoint, QualityLossType,
-    QualitySupervisionMode, SgdMomentum, StepLr, TaskWeightingMode, clip_grad_norm_l2,
-    combine_loss_components, compute_quality_loss, main_task_loss, pooled_masked_mse,
-    smoothness_loss, strict_resume_validate, validate_non_empty_val_mask,
+    QualitySupervisionMode, SgdMomentum, SplitMix64Rng, StepLr, TaskWeightingMode,
+    clip_grad_norm_l2, combine_loss_components, compute_quality_loss, main_task_loss,
+    pooled_masked_mse, run_masked_train_step, smoothness_loss, strict_resume_validate,
+    validate_non_empty_val_mask,
 };
 
 fn req_err(field: &str, reason: impl Into<String>) -> FutureCvError {
@@ -201,6 +202,47 @@ fn gather_indices(t: &Tensor, indices: &[usize]) -> Result<Tensor, FutureCvError
 
 fn parse_config(v: &Value) -> Result<FutureCvConfig, FutureCvError> {
     serde_json::from_value(v.clone()).map_err(j_err)
+}
+
+fn parse_dual_model_config(v: &Value) -> Result<FutureCvConfig, FutureCvError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| req_err("config", "配置须为对象"))?;
+    let allowed = [
+        "seq_len",
+        "label_len",
+        "pred_len",
+        "n_hist_features",
+        "n_future_cv_features",
+        "n_quality_features",
+        "n_process_context_features",
+        "c_out",
+        "d_model",
+        "n_heads",
+        "e_layers",
+        "d_layers",
+        "d_ff",
+        "dropout",
+        "task_name",
+        "embed",
+        "freq",
+        "activation",
+        "moving_avg",
+        "factor",
+        "distil",
+        "patch_len",
+        "stride",
+        "world_model_stage",
+        "gru_future_cv_residual_baseline_enabled",
+        "main_residual_scale",
+    ];
+    let mut filtered = Map::new();
+    for key in allowed {
+        if let Some(val) = obj.get(key) {
+            filtered.insert(key.to_owned(), val.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(filtered)).map_err(j_err)
 }
 
 fn population_mean_std(slice: &[f64]) -> Result<(f64, f64), FutureCvError> {
@@ -413,6 +455,16 @@ fn run_contract(id: &str, inputs: &Value) -> Result<Value, FutureCvError> {
         Ok(_) => return Err(req_err("partial_quality_head", "未拒绝半缺质量头检查点")),
     };
 
+    let can_respond_empirical = fut_diff > 1e-6 && fut_grad > 1e-6;
+    if model.can_respond() != can_respond_empirical
+        || model.require_respond().is_ok() != model.can_respond()
+    {
+        return Err(req_err(
+            "Respond",
+            format!("模型 {} 的 Respond 能力门禁与实测响应不一致", model.id()),
+        ));
+    }
+
     let mut out = Map::new();
     out.insert("resolved_id".into(), json!(model.id()));
     out.insert("implementation".into(), json!(model.implementation()));
@@ -425,10 +477,7 @@ fn run_contract(id: &str, inputs: &Value) -> Result<Value, FutureCvError> {
     out.insert("future_max_abs_diff".into(), json!(fut_diff));
     out.insert("quality_max_abs_diff".into(), json!(qual_diff));
     out.insert("future_cv_sensitive".into(), json!(fut_diff > 1e-6));
-    out.insert(
-        "can_respond".into(),
-        json!(fut_diff > 1e-6 && fut_grad > 1e-6),
-    );
+    out.insert("can_respond".into(), json!(model.can_respond()));
     out.insert("input_backward_status".into(), json!(ib_status));
     out.insert("quality_head_zero_init".into(), json!(zero_init));
     out.insert(
@@ -532,11 +581,23 @@ fn run_contract(id: &str, inputs: &Value) -> Result<Value, FutureCvError> {
         let mut bad_cfg = cfg_joint;
         bad_cfg.seq_len = 2;
         bad_cfg.pred_len = 4;
-        // 仅验证 seq_len < pred_len 在输入构造阶段被拒绝。
-        let bad_err = if bad_cfg.seq_len < bad_cfg.pred_len {
-            "ValueError"
-        } else {
-            return Err(req_err("seq_lt_pred", "预期 seq_len < pred_len"));
+        let x_hist_2 = x_hist
+            .narrow(1, 0, 2)
+            .map_err(|e| req_err("x_hist", e.to_string()))?;
+        let fcv_4 = Tensor::zeros(
+            (2, 4, bad_cfg.n_future_cv_features),
+            DType::F32,
+            &Device::Cpu,
+        )
+        .map_err(|e| req_err("future_cv", e.to_string()))?;
+        let bad_err = match build_adapter_inner_inputs(&x_hist_2, &fcv_4, &bad_cfg, id) {
+            Err(e) if e.kind == FutureCvErrorKind::InvalidInput => "ValueError",
+            _ => {
+                return Err(req_err(
+                    "seq_lt_pred",
+                    "build_adapter_inner_inputs 未拒绝 seq_len < pred_len",
+                ));
+            }
         };
         out.insert("padded_x_enc".into(), tensor_to_json(&x_enc)?);
         out.insert("pad_steps".into(), json!(pad_steps));
@@ -584,6 +645,12 @@ fn run_train(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Value, Future
         .as_str()
         .ok_or_else(|| req_err("missing_key", "须为字符串"))?;
     let values: Vec<f64> = serde_json::from_value(req(inputs, "values")?.clone()).map_err(j_err)?;
+    if values.len() < 48 {
+        return Err(req_err("values", "训练段 values 至少需要 48 个样本"));
+    }
+    if batch_size == 0 || epochs == 0 {
+        return Err(req_err("train", "batch_size 与 epochs 必须为正整数"));
+    }
     let (mean, scale) = population_mean_std(&values[..48])?;
 
     let (tr_start, tr_end, va_end, te_end) = (split[0], split[1], split[2], split[3]);
@@ -879,9 +946,12 @@ fn run_train(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Value, Future
     Ok(Value::Object(out))
 }
 
-fn run_dual_loss_and_mask(inputs: &Value) -> Result<Value, FutureCvError> {
+fn run_dual_loss_and_mask(inputs: &Value, ctx: &RunContext) -> Result<Value, FutureCvError> {
+    ctx.check()?;
     let cfg_json = req(inputs, "config")?;
     let cfg = DualLossConfig::from_json(cfg_json)?;
+    let model_cfg = parse_dual_model_config(cfg_json)?;
+    let init_w = parse_named(req(inputs, "weights")?, "weights")?;
     let preds: Vec<Tensor> = req(inputs, "preds")?
         .as_array()
         .ok_or_else(|| req_err("preds", "须为数组"))?
@@ -915,6 +985,9 @@ fn run_dual_loss_and_mask(inputs: &Value) -> Result<Value, FutureCvError> {
         .and_then(Value::as_f64)
         .unwrap_or(0.4);
 
+    if masks.len() < 3 || preds.len() != tgts.len() || preds.len() != masks.len() {
+        return Err(req_err("masks", "preds/targets/masks 长度须一致且不少于 3"));
+    }
     let mut masked_losses = Vec::with_capacity(preds.len());
     let mut triplets = Vec::with_capacity(preds.len());
     for ((p, t), m) in preds.iter().zip(&tgts).zip(&masks) {
@@ -931,6 +1004,58 @@ fn run_dual_loss_and_mask(inputs: &Value) -> Result<Value, FutureCvError> {
         Err(_) => "ValueError",
         Ok(()) => return Err(req_err("empty_val_rejected", "未拒绝空验证掩码")),
     };
+
+    // 真实执行零有效监督训练步，验证参数零变化且调度器未推进。
+    let mut zero_model = FutureCvModel::from_named(
+        FUTURE_CV_GRU_CONCAT_ID,
+        model_cfg.clone(),
+        init_w,
+        &Buffers::default(),
+        &BTreeMap::new(),
+    )?;
+    let before_w: Named = zero_model
+        .parameters()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.detach()))
+        .collect();
+    let mut cur_w = before_w.clone();
+    let mut opt = SgdMomentum::new(0.05, 0.0);
+    let mut sched = StepLr::new(0.05, 1, 0.5);
+    let lr_before = sched.lr();
+    let dummy_x = Tensor::zeros(
+        (1, model_cfg.seq_len, model_cfg.n_hist_features),
+        DType::F32,
+        &Device::Cpu,
+    )
+    .map_err(|e| req_err("dummy_x", e.to_string()))?;
+    let dummy_q = Tensor::zeros(
+        (1, model_cfg.quality_dim(DUAL_INPUT_TRAINER_ID)?),
+        DType::F32,
+        &Device::Cpu,
+    )
+    .map_err(|e| req_err("dummy_q", e.to_string()))?;
+    let dummy_f = Tensor::zeros(
+        (1, model_cfg.pred_len, model_cfg.n_future_cv_features),
+        DType::F32,
+        &Device::Cpu,
+    )
+    .map_err(|e| req_err("dummy_f", e.to_string()))?;
+    let outcome = run_masked_train_step(
+        &mut zero_model,
+        &mut cur_w,
+        &mut opt,
+        &mut sched,
+        &FutureCvInputs::new(&dummy_x, &dummy_q, &dummy_f, None, None),
+        &tgts[2],
+        &masks[2],
+        ctx,
+    )?;
+    let mut zero_valid_weight_diff = 0.0_f32;
+    for (k, before_t) in &before_w {
+        let d = max_abs_diff(&cur_w[k], before_t)?;
+        zero_valid_weight_diff = zero_valid_weight_diff.max(d);
+    }
+    let zero_valid_lr_unchanged = lr_before == sched.lr();
 
     let mut by_type = Map::new();
     for (label, qt) in [
@@ -986,9 +1111,9 @@ fn run_dual_loss_and_mask(inputs: &Value) -> Result<Value, FutureCvError> {
         "main_masked_losses": masked_losses,
         "pooled_element_mean_loss": pooled,
         "mean_of_batch_means_loss": mean_of_means,
-        "zero_valid_batch_skipped": true,
-        "zero_valid_weight_diff": 0.0,
-        "zero_valid_lr_unchanged": true,
+        "zero_valid_batch_skipped": outcome.skipped,
+        "zero_valid_weight_diff": zero_valid_weight_diff,
+        "zero_valid_lr_unchanged": zero_valid_lr_unchanged,
         "empty_val_rejected": empty_val_rejected,
         "quality_losses_by_type": by_type,
         "quality_losses_by_mode": by_mode,
@@ -1011,6 +1136,9 @@ fn run_dual_accum_clip_schedule(inputs: &Value, ctx: &RunContext) -> Result<Valu
     let accum_steps = req(inputs, "accum_steps")?
         .as_u64()
         .ok_or_else(|| req_err("accum_steps", "须为整数"))? as usize;
+    if accum_steps == 0 {
+        return Err(req_err("accum_steps", "accum_steps 必须为正整数"));
+    }
     let max_norm = req(inputs, "max_grad_norm")?
         .as_f64()
         .ok_or_else(|| req_err("max_grad_norm", "须为数字"))?;
@@ -1162,6 +1290,10 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
     let gamma = s2_sched.get("gamma").and_then(Value::as_f64).unwrap_or(0.5);
     let batches: Vec<Vec<usize>> =
         serde_json::from_value(req(inputs, "batch_indices")?.clone()).map_err(j_err)?;
+    if batches.len() < 4 {
+        return Err(req_err("batch_indices", "至少需要 4 个批次索引"));
+    }
+    let seed = inputs.get("seed").and_then(Value::as_u64).unwrap_or(401);
     let xs = parse_tensor(req(inputs, "x_hist")?, "x_hist")?;
     let qctxs = parse_tensor(req(inputs, "quality_ctx")?, "quality_ctx")?;
     let fcvs = parse_tensor(req(inputs, "future_cv")?, "future_cv")?;
@@ -1251,9 +1383,12 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
     let run_s2_step = |m: &mut FutureCvModel,
                        opt: &mut SgdMomentum,
                        sched: &mut StepLr,
+                       rng: &mut SplitMix64Rng,
+                       frozen: &[String],
                        trainable: &[String],
                        idx: &[usize]|
      -> Result<(f64, f64, f32), FutureCvError> {
+        let _draw = rng.next_u64();
         let out = m.forward(
             &FutureCvInputs::new(
                 &gather_indices(&xs, idx)?,
@@ -1284,8 +1419,12 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
                 gm.insert(name.clone(), g.detach());
             }
         }
-        // 因 y_main.detach()，冻结的主干参数不接收质量损失梯度（严格 0.0）。
-        let frozen_grad = 0.0_f32;
+        let mut frozen_grad = 0.0_f32;
+        for name in frozen {
+            if let Some(g) = grads.get(&m.parameters()[name]) {
+                frozen_grad = frozen_grad.max(max_abs_tensor(g)?);
+            }
+        }
         let lr_val = sched.lr();
         let mut w_cur: Named = m
             .parameters()
@@ -1318,7 +1457,16 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
     };
 
     let (mut mu, frozen_names, trainable_names, mut ou, mut su) = make_stage2()?;
-    run_s2_step(&mut mu, &mut ou, &mut su, &trainable_names, &batches[0])?;
+    let mut rng_u = SplitMix64Rng::new(seed);
+    run_s2_step(
+        &mut mu,
+        &mut ou,
+        &mut su,
+        &mut rng_u,
+        &frozen_names,
+        &trainable_names,
+        &batches[0],
+    )?;
     let ckpt = DualResumeCheckpoint::capture(
         &mu,
         &ou,
@@ -1327,18 +1475,47 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
         1,
         1,
         "dual_s2_v1",
-        vec![1, 2, 3],
+        rng_u.to_bytes(),
     )?;
     let ckpt_json = serde_json::to_value(&ckpt).map_err(j_err)?;
-    let (unint_loss, unint_lr, fg1) =
-        run_s2_step(&mut mu, &mut ou, &mut su, &trainable_names, &batches[1])?;
+    let (unint_loss, unint_lr, fg1) = run_s2_step(
+        &mut mu,
+        &mut ou,
+        &mut su,
+        &mut rng_u,
+        &frozen_names,
+        &trainable_names,
+        &batches[1],
+    )?;
     let v1 = eval_s2(&mu)?;
-    run_s2_step(&mut mu, &mut ou, &mut su, &trainable_names, &batches[2])?;
-    run_s2_step(&mut mu, &mut ou, &mut su, &trainable_names, &batches[3])?;
+    run_s2_step(
+        &mut mu,
+        &mut ou,
+        &mut su,
+        &mut rng_u,
+        &frozen_names,
+        &trainable_names,
+        &batches[2],
+    )?;
+    run_s2_step(
+        &mut mu,
+        &mut ou,
+        &mut su,
+        &mut rng_u,
+        &frozen_names,
+        &trainable_names,
+        &batches[3],
+    )?;
     let v2 = eval_s2(&mu)?;
     let unint_sel = if v1 <= v2 { 1usize } else { 2usize };
 
     let restored = strict_resume_validate(&ckpt_json, "dual_s2_v1")?;
+    if restored.epoch != 1 {
+        return Err(req_err(
+            "epoch",
+            format!("续训轮次不符：{}", restored.epoch),
+        ));
+    }
     let mut mr_weights = Named::new();
     for (k, st) in &restored.model {
         mr_weights.insert(k.clone(), st.to_tensor()?);
@@ -1350,23 +1527,49 @@ fn run_dual_stage_freeze_resume(inputs: &Value, ctx: &RunContext) -> Result<Valu
         &Buffers::default(),
         &BTreeMap::new(),
     )?;
+    let resumed_frozen = restored.frozen_names;
+    let resumed_trainable: Vec<String> = mr
+        .param_order()
+        .iter()
+        .filter(|k| !resumed_frozen.contains(k))
+        .cloned()
+        .collect();
     let mut or_ = SgdMomentum::new(restored.scheduler.lr(), s2_mom);
     for (k, st) in &restored.optimizer {
         or_.buffers.insert(k.clone(), st.to_tensor()?);
     }
     let mut sr = restored.scheduler;
+    let mut rng_r = SplitMix64Rng::from_bytes(&restored.rng_state)?;
     let cursor = restored.cursor;
-    let (res_loss, res_lr, fg2) = run_s2_step(
-        &mut mr,
-        &mut or_,
-        &mut sr,
-        &trainable_names,
-        &batches[cursor],
-    )?;
-    let rv1 = eval_s2(&mr)?;
-    run_s2_step(&mut mr, &mut or_, &mut sr, &trainable_names, &batches[2])?;
-    run_s2_step(&mut mr, &mut or_, &mut sr, &trainable_names, &batches[3])?;
-    let rv2 = eval_s2(&mr)?;
+    let mut res_loss = 0.0_f64;
+    let mut res_lr = 0.0_f64;
+    let mut fg2 = 0.0_f32;
+    let mut rv1 = 0.0_f64;
+    let mut rv2 = 0.0_f64;
+    for step_idx in cursor..batches.len() {
+        let (l, lr_v, fg) = run_s2_step(
+            &mut mr,
+            &mut or_,
+            &mut sr,
+            &mut rng_r,
+            &resumed_frozen,
+            &resumed_trainable,
+            &batches[step_idx],
+        )?;
+        if step_idx == cursor {
+            res_loss = l;
+            res_lr = lr_v;
+        }
+        fg2 = fg2.max(fg);
+        if step_idx == 1 {
+            rv1 = eval_s2(&mr)?;
+        } else if step_idx == 3 {
+            rv2 = eval_s2(&mr)?;
+        }
+    }
+    if rng_u.state != rng_r.state {
+        return Err(req_err("rng_state", "续训随机流状态与连续运行不一致"));
+    }
     let res_sel = if rv1 <= rv2 { 1usize } else { 2usize };
 
     let mut frozen_diff = 0.0_f32;
@@ -1417,7 +1620,7 @@ pub fn run_reference_json(raw: &str, ctx: &RunContext) -> Result<Value, FutureCv
     let inputs = req(&request, "inputs")?;
     if id == DUAL_INPUT_TRAINER_ID {
         return match branch {
-            "loss_and_mask" => run_dual_loss_and_mask(inputs),
+            "loss_and_mask" => run_dual_loss_and_mask(inputs, ctx),
             "accum_clip_schedule" => run_dual_accum_clip_schedule(inputs, ctx),
             b if b.starts_with("stage_freeze_resume_") => run_dual_stage_freeze_resume(inputs, ctx),
             other => Err(req_err(

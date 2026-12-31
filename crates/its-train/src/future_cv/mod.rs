@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candle_core::{DType, Device, Tensor};
+use its_core::RunContext;
 use its_models::future_cv::{
-    Buffers, FutureCvConfig, FutureCvError, FutureCvErrorKind, FutureCvModel, Named,
+    Buffers, FutureCvConfig, FutureCvError, FutureCvErrorKind, FutureCvInputs, FutureCvModel, Named,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,11 +40,15 @@ pub enum QualityLossType {
 }
 
 impl QualityLossType {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Result<Self, FutureCvError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "smooth_l1" => Self::SmoothL1,
-            "correntropy" => Self::Correntropy,
-            _ => Self::Mse,
+            "mse" => Ok(Self::Mse),
+            "smooth_l1" => Ok(Self::SmoothL1),
+            "correntropy" => Ok(Self::Correntropy),
+            other => Err(cfg_err(
+                "quality_loss_type",
+                format!("未知 quality_loss_type：{other}"),
+            )),
         }
     }
 }
@@ -56,11 +61,15 @@ pub enum QualitySupervisionMode {
 }
 
 impl QualitySupervisionMode {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Result<Self, FutureCvError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "anchor" => Self::Anchor,
-            "none" => Self::None,
-            _ => Self::Teacher,
+            "teacher" => Ok(Self::Teacher),
+            "anchor" => Ok(Self::Anchor),
+            "none" => Ok(Self::None),
+            other => Err(cfg_err(
+                "quality_supervision_mode",
+                format!("未知 quality_supervision_mode：{other}"),
+            )),
         }
     }
 }
@@ -72,10 +81,14 @@ pub enum TaskWeightingMode {
 }
 
 impl TaskWeightingMode {
-    pub fn parse(raw: &str) -> Self {
+    pub fn parse(raw: &str) -> Result<Self, FutureCvError> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "uncertainty" => Self::Uncertainty,
-            _ => Self::Static,
+            "static" => Ok(Self::Static),
+            "uncertainty" => Ok(Self::Uncertainty),
+            other => Err(cfg_err(
+                "task_weighting_mode",
+                format!("未知 task_weighting_mode：{other}"),
+            )),
         }
     }
 }
@@ -92,8 +105,6 @@ pub struct DualLossConfig {
     pub trend_weight: f64,
     pub shape_weight: f64,
     pub curve_weight: f64,
-    pub band_weight: f64,
-    pub center_weight: f64,
     pub quality_loss_profile_future_anchor: bool,
 }
 
@@ -110,8 +121,6 @@ impl Default for DualLossConfig {
             trend_weight: 1.0,
             shape_weight: 0.2,
             curve_weight: 0.05,
-            band_weight: 0.1,
-            center_weight: 0.05,
             quality_loss_profile_future_anchor: false,
         }
     }
@@ -122,25 +131,42 @@ impl DualLossConfig {
         let obj = v
             .as_object()
             .ok_or_else(|| cfg_err("config", "配置须为 JSON 对象"))?;
-        let get_f64 = |k: &str, d: f64| obj.get(k).and_then(Value::as_f64).unwrap_or(d);
-        let get_str = |k: &str, d: &'static str| -> String {
-            obj.get(k).and_then(Value::as_str).unwrap_or(d).to_owned()
+        let get_f64 = |k: &str, d: f64| -> Result<f64, FutureCvError> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(d),
+                Some(val) => {
+                    let x = val
+                        .as_f64()
+                        .ok_or_else(|| cfg_err(k, format!("字段 {k} 须为有限数值")))?;
+                    if !x.is_finite() {
+                        return Err(cfg_err(k, format!("字段 {k} 须为有限数值")));
+                    }
+                    Ok(x)
+                }
+            }
+        };
+        let get_str = |k: &str, d: &'static str| -> Result<String, FutureCvError> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(d.to_owned()),
+                Some(val) => val
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| cfg_err(k, format!("字段 {k} 须为字符串"))),
+            }
+        };
+        let get_opt_bool = |k: &str| -> Result<Option<bool>, FutureCvError> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(val) => val
+                    .as_bool()
+                    .map(Some)
+                    .ok_or_else(|| cfg_err(k, format!("字段 {k} 须为布尔值"))),
+            }
         };
 
-        if obj.get("use_srsme").and_then(Value::as_bool) == Some(true) {
-            let aq = get_f64("alpha_quality", 0.3);
-            let lb = get_f64("lambda_moe_balance", 0.0);
-            if aq <= 0.0 && lb <= 0.0 {
-                return Err(cfg_err(
-                    "use_srsme",
-                    "use_srsme=true 但 alpha_quality<=0 且 lambda_moe_balance<=0",
-                ));
-            }
-        }
-
-        let explicit_qte = obj.get("quality_task_enabled").and_then(Value::as_bool);
+        let explicit_qte = get_opt_bool("quality_task_enabled")?;
         if let Some(qte) = explicit_qte {
-            let aq = get_f64("alpha_quality", 0.3);
+            let aq = get_f64("alpha_quality", 0.3)?;
             if !qte && aq > 0.0 {
                 return Err(cfg_err(
                     "quality_task_enabled",
@@ -156,35 +182,40 @@ impl DualLossConfig {
         }
 
         let mut cfg = Self {
-            alpha_quality: get_f64("alpha_quality", 0.3),
-            beta_smooth: get_f64("beta_smooth", 0.1),
-            quality_loss_type: QualityLossType::parse(&get_str("quality_loss_type", "mse")),
-            quality_correntropy_sigma: get_f64("quality_correntropy_sigma", 0.1),
+            alpha_quality: get_f64("alpha_quality", 0.3)?,
+            beta_smooth: get_f64("beta_smooth", 0.1)?,
+            quality_loss_type: QualityLossType::parse(&get_str("quality_loss_type", "mse")?)?,
+            quality_correntropy_sigma: get_f64("quality_correntropy_sigma", 0.1)?,
             quality_supervision_mode: if explicit_qte == Some(false) {
                 QualitySupervisionMode::None
             } else {
-                QualitySupervisionMode::parse(&get_str(
-                    "quality_supervision_mode",
-                    if explicit_qte == Some(false) {
-                        "none"
-                    } else {
-                        "teacher"
-                    },
-                ))
+                QualitySupervisionMode::parse(&get_str("quality_supervision_mode", "teacher")?)?
             },
             task_weighting_mode: TaskWeightingMode::parse(&get_str(
                 "task_weighting_mode",
                 "static",
-            )),
-            anchor_weight: get_f64("quality_loss_anchor_weight", 1.0),
-            trend_weight: get_f64("quality_loss_trend_weight", 1.0),
-            shape_weight: get_f64("quality_loss_shape_weight", 0.2),
-            curve_weight: get_f64("quality_loss_curve_weight", 0.05),
-            band_weight: get_f64("quality_loss_band_weight", 0.1),
-            center_weight: get_f64("quality_loss_center_weight", 0.05),
-            quality_loss_profile_future_anchor: get_str("quality_loss_profile", "legacy_dense")
-                .trim()
-                .eq_ignore_ascii_case("future_anchor"),
+            )?)?,
+            anchor_weight: get_f64("quality_loss_anchor_weight", 1.0)?,
+            trend_weight: get_f64("quality_loss_trend_weight", 1.0)?,
+            shape_weight: get_f64("quality_loss_shape_weight", 0.2)?,
+            curve_weight: get_f64("quality_loss_curve_weight", 0.05)?,
+            quality_loss_profile_future_anchor: match get_str(
+                "quality_loss_profile",
+                "legacy_dense",
+            )?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+            {
+                "legacy_dense" => false,
+                "future_anchor" => true,
+                other => {
+                    return Err(cfg_err(
+                        "quality_loss_profile",
+                        format!("未知 quality_loss_profile：{other}"),
+                    ));
+                }
+            },
         };
         cfg.apply_mode_weights();
         Ok(cfg)
@@ -197,16 +228,12 @@ impl DualLossConfig {
                 self.trend_weight = 0.0;
                 self.shape_weight = 0.0;
                 self.curve_weight = 0.0;
-                self.band_weight = 0.0;
-                self.center_weight = 0.0;
             }
             QualitySupervisionMode::None => {
                 self.anchor_weight = 0.0;
                 self.trend_weight = 0.0;
                 self.shape_weight = 0.0;
                 self.curve_weight = 0.0;
-                self.band_weight = 0.0;
-                self.center_weight = 0.0;
             }
         }
     }
@@ -297,18 +324,17 @@ pub fn masked_quality_residual_loss(
     let losses = match loss_type {
         QualityLossType::Mse => residual.sqr().map_err(|e| t_err("mse", e))?,
         QualityLossType::SmoothL1 => {
-            let vals = residual
-                .flatten_all()
-                .and_then(|t| t.to_vec1::<f32>())
+            // 保持纯张量可微计算图：|r| < 1 取 0.5*r^2，其余取 |r| - 0.5（等价 PyTorch beta=1.0）。
+            let abs_r = residual.abs().map_err(|e| t_err("smooth_l1", e))?;
+            let ones = Tensor::ones_like(&abs_r).map_err(|e| t_err("smooth_l1", e))?;
+            let lt_one = abs_r.lt(&ones).map_err(|e| t_err("smooth_l1", e))?;
+            let quad = abs_r
+                .sqr()
+                .and_then(|s| s.affine(0.5, 0.0))
                 .map_err(|e| t_err("smooth_l1", e))?;
-            let out: Vec<f32> = vals
-                .into_iter()
-                .map(|r| {
-                    let a = r.abs();
-                    if a < 1.0 { 0.5 * a * a } else { a - 0.5 }
-                })
-                .collect();
-            Tensor::from_vec(out, residual.dims(), &Device::Cpu)
+            let lin = abs_r.affine(1.0, -0.5).map_err(|e| t_err("smooth_l1", e))?;
+            lt_one
+                .where_cond(&quad, &lin)
                 .map_err(|e| t_err("smooth_l1", e))?
         }
         QualityLossType::Correntropy => {
@@ -791,6 +817,94 @@ pub fn strict_resume_validate(
         ));
     }
     Ok(ckpt)
+}
+
+pub struct DualStepOutcome {
+    pub skipped: bool,
+    pub loss: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitMix64Rng {
+    pub state: u64,
+}
+
+impl SplitMix64Rng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.state.to_le_bytes().to_vec()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, FutureCvError> {
+        if bytes.len() != 8 {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::IncompatibleCheckpoint,
+                "rng_state",
+                DUAL_INPUT_TRAINER_ID,
+                "rng_state 字节长度须为 8",
+            ));
+        }
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(bytes);
+        Ok(Self {
+            state: u64::from_le_bytes(buf),
+        })
+    }
+}
+
+/// 带零有效监督保护的单步主任务训练：有效掩码和 <= 0 时跳过反向传播、参数更新与学习率调度。
+#[allow(clippy::too_many_arguments)]
+pub fn run_masked_train_step(
+    model: &mut FutureCvModel,
+    weights: &mut Named,
+    opt: &mut SgdMomentum,
+    sched: &mut StepLr,
+    inputs: &FutureCvInputs<'_>,
+    target: &Tensor,
+    mask: &Tensor,
+    ctx: &RunContext,
+) -> Result<DualStepOutcome, FutureCvError> {
+    ctx.check()?;
+    let valid_sum = mask
+        .sum_all()
+        .and_then(|s| s.to_scalar::<f32>())
+        .map_err(|e| t_err("mask", e))?;
+    if valid_sum <= 0.0 {
+        return Ok(DualStepOutcome {
+            skipped: true,
+            loss: 0.0,
+        });
+    }
+    let out = model.forward(inputs, true)?;
+    let loss = main_task_loss(out.y_main(), target, Some(mask))?;
+    let loss_val = loss.to_scalar::<f32>().map_err(|e| t_err("loss", e))? as f64;
+    let grads = loss.backward().map_err(|e| t_err("backward", e))?;
+    let param_order = model.param_order().to_vec();
+    let mut grad_map = BTreeMap::new();
+    for name in &param_order {
+        if let Some(g) = grads.get(&model.parameters()[name]) {
+            grad_map.insert(name.clone(), g.detach());
+        }
+    }
+    let lr = sched.lr();
+    opt.step(weights, &grad_map, &param_order, lr)?;
+    sched.step();
+    *model = rebuild_model_with_buffers(model, model.config(), weights.clone(), &model.buffers())?;
+    Ok(DualStepOutcome {
+        skipped: false,
+        loss: loss_val,
+    })
 }
 
 pub fn rebuild_model_with_buffers(

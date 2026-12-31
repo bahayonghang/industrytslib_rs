@@ -632,3 +632,157 @@ fn adapters_padding_defaults_and_safetensors_package_roundtrip() {
         ]
     );
 }
+
+#[test]
+fn strict_config_residual_respond_dropout_and_legacy_hidden_weights() {
+    let x_hist = fill_tensor(&[2, 6, 3], 1.5);
+    let q_ctx = fill_tensor(&[2, 2], 2.0);
+    let fcv = fill_tensor(&[2, 3, 2], 2.5);
+    let y_base = Tensor::zeros(&[2, 3, 2], DType::F32, &Device::Cpu).unwrap();
+
+    // 残差模式且缩放为 0 时不得声明 Respond。
+    let mut res_cfg = base_config(6, "joint");
+    res_cfg.gru_future_cv_residual_baseline_enabled = true;
+    res_cfg.main_residual_scale = 0.0;
+    let res_zero = FutureCvModel::from_named(
+        FUTURE_CV_GRU_CONCAT_ID,
+        res_cfg,
+        concat_params(true, true),
+        &Buffers::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(!res_zero.can_respond());
+    assert_eq!(
+        res_zero.require_respond().err().unwrap().kind,
+        FutureCvErrorKind::UnsupportedCapability
+    );
+
+    // 训练态非零 dropout 必须在全部 4 类模型上显式拒绝。
+    let mut drop_cfg = base_config(6, "joint");
+    drop_cfg.dropout = 0.1;
+    let mut drop_pt_cfg = base_config(16, "joint");
+    drop_pt_cfg.dropout = 0.1;
+    let (pt_params, pt_bufs) = adapter_pt_params_and_buffers(true, true);
+    let mut models = [
+        FutureCvModel::from_named(
+            FUTURE_CV_GRU_ENC_DEC_ID,
+            drop_cfg.clone(),
+            enc_dec_params(true, true),
+            &Buffers::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+        FutureCvModel::from_named(
+            FUTURE_CV_GRU_CONCAT_ID,
+            drop_cfg.clone(),
+            concat_params(true, true),
+            &Buffers::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+        FutureCvModel::from_named(
+            FUTURE_CV_ADAPTER_ITRANSFORMER_ID,
+            drop_cfg,
+            adapter_it_params(true, true),
+            &Buffers::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+        FutureCvModel::from_named(
+            FUTURE_CV_ADAPTER_PATCHTST_ID,
+            drop_pt_cfg,
+            pt_params,
+            &pt_bufs,
+            &BTreeMap::new(),
+        )
+        .unwrap(),
+    ];
+    for model in &mut models {
+        let x = if model.id() == FUTURE_CV_ADAPTER_PATCHTST_ID {
+            fill_tensor(&[2, 16, 3], 0.7)
+        } else {
+            x_hist.clone()
+        };
+        let err = model
+            .forward(
+                &FutureCvInputs::new(&x, &q_ctx, &fcv, Some(&y_base), None),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, FutureCvErrorKind::InvalidConfig, "{}", model.id());
+    }
+
+    // 非法 world_model_stage 与未知 JSON 字段必须拒绝。
+    let mut bad_stage = base_config(6, "joint");
+    bad_stage.world_model_stage = "unknown_stage".to_owned();
+    assert_eq!(
+        FutureCvModel::from_named(
+            FUTURE_CV_GRU_CONCAT_ID,
+            bad_stage,
+            concat_params(true, true),
+            &Buffers::default(),
+            &BTreeMap::new(),
+        )
+        .err()
+        .unwrap()
+        .kind,
+        FutureCvErrorKind::InvalidConfig
+    );
+    let mut raw_cfg = serde_json::to_value(base_config(6, "joint")).unwrap();
+    raw_cfg
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_key".to_owned(), serde_json::json!(1));
+    assert!(serde_json::from_value::<FutureCvConfig>(raw_cfg).is_err());
+
+    // legacy 兼容默认权重：隐藏层 network.1.weight 非零，输出层 network.4 与评估输出保持严格 0。
+    let legacy = FutureCvModel::from_legacy_compat(
+        FUTURE_CV_GRU_CONCAT_ID,
+        base_config(6, "joint"),
+        concat_params(false, true),
+        &Buffers::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let h1_max = legacy.parameters()["quality_head.network.1.weight"]
+        .abs()
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .fold(0.0_f32, f32::max);
+    let out_w_max = legacy.parameters()["quality_head.network.4.weight"]
+        .abs()
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .fold(0.0_f32, f32::max);
+    let out_b_max = legacy.parameters()["quality_head.network.4.bias"]
+        .abs()
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .fold(0.0_f32, f32::max);
+    assert!(h1_max > 0.0);
+    assert_eq!(out_w_max, 0.0);
+    assert_eq!(out_b_max, 0.0);
+    let FutureCvOutput::Joint { y_quality, .. } = legacy
+        .forward_eval(&FutureCvInputs::new(&x_hist, &q_ctx, &fcv, None, None))
+        .unwrap()
+    else {
+        panic!("expected joint");
+    };
+    assert_eq!(
+        max_abs_diff(&y_quality, &Tensor::zeros_like(&y_quality).unwrap()),
+        0.0
+    );
+}

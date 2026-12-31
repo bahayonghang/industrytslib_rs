@@ -1,8 +1,9 @@
+#![cfg(feature = "future-cv")]
 //! #20 `direct:training:dual_input` 双输入训练、掩码归并、裁剪调度与精确续训集成测试。
 
 use std::collections::BTreeMap;
 
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, Tensor, Var};
 use its_core::RunContext;
 use its_models::future_cv::{
     Buffers, FUTURE_CV_GRU_CONCAT_ID, FutureCvConfig, FutureCvInputs, FutureCvModel, Named,
@@ -10,8 +11,8 @@ use its_models::future_cv::{
 use its_train::future_cv::{
     DualLossConfig, DualResumeCheckpoint, QualityLossType, QualitySupervisionMode, SgdMomentum,
     StepLr, TaskWeightingMode, clip_grad_norm_l2, combine_loss_components, compute_quality_loss,
-    main_task_loss, pooled_masked_mse, smoothness_loss, strict_resume_validate,
-    validate_non_empty_val_mask,
+    main_task_loss, masked_quality_residual_loss, pooled_masked_mse, run_masked_train_step,
+    smoothness_loss, strict_resume_validate, validate_non_empty_val_mask,
 };
 
 fn fill_tensor(shape: &[usize], seed: f32) -> Tensor {
@@ -289,6 +290,153 @@ fn gru_train_reference_emits_nonzero_input_gradient_hist() {
         assert!(
             row.iter().any(|v| v.as_f64().unwrap().abs() > 1e-6),
             "{id} input_gradient_hist 不得全为零: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn smooth_l1_backward_preserves_piecewise_gradient() {
+    let pred = Var::from_vec(vec![0.5_f32, 2.0, -2.0], &[1, 3, 1], &Device::Cpu).unwrap();
+    let target = Tensor::zeros(&[1, 3, 1], DType::F32, &Device::Cpu).unwrap();
+    let mask = Tensor::ones(&[1, 3, 1], DType::F32, &Device::Cpu).unwrap();
+
+    let loss = masked_quality_residual_loss(
+        pred.as_tensor(),
+        &target,
+        &mask,
+        QualityLossType::SmoothL1,
+        0.2,
+    )
+    .unwrap();
+    let loss_val = loss.to_scalar::<f32>().unwrap();
+    // (0.5 * 0.5^2 + (2 - 0.5) + (2 - 0.5)) / 3 = (0.125 + 3.0) / 3 = 1.0416666
+    assert!((loss_val - (3.125_f32 / 3.0)).abs() < 1e-6);
+
+    let grads = loss.backward().unwrap();
+    let g = grads
+        .get(pred.as_tensor())
+        .expect("SmoothL1 须保留对 pred 的梯度")
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let expected = [0.5_f32 / 3.0, 1.0_f32 / 3.0, -1.0_f32 / 3.0];
+    for (idx, (got, exp)) in g.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-6,
+            "idx={idx}: got={got}, expected={exp}"
+        );
+    }
+}
+
+#[test]
+fn run_masked_train_step_skips_zero_mask_and_updates_nonzero() {
+    let ctx = RunContext::new(32 << 20, None);
+    let init_w = concat_params(true);
+    let mut model = FutureCvModel::from_named(
+        FUTURE_CV_GRU_CONCAT_ID,
+        concat_config("joint"),
+        init_w.clone(),
+        &Buffers::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let mut weights: Named = model
+        .parameters()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.detach()))
+        .collect();
+    let before = weights.clone();
+    let mut opt = SgdMomentum::new(0.05, 0.9);
+    let mut sched = StepLr::new(0.05, 1, 0.5);
+    let x_hist = fill_tensor(&[1, 6, 3], 0.2);
+    let q_ctx = fill_tensor(&[1, 2], 0.3);
+    let fcv = fill_tensor(&[1, 3, 2], 0.4);
+    let target = fill_tensor(&[1, 3, 2], 0.9);
+    let zero_mask = Tensor::zeros(&[1, 3, 2], DType::F32, &Device::Cpu).unwrap();
+
+    let skipped = run_masked_train_step(
+        &mut model,
+        &mut weights,
+        &mut opt,
+        &mut sched,
+        &FutureCvInputs::new(&x_hist, &q_ctx, &fcv, None, None),
+        &target,
+        &zero_mask,
+        &ctx,
+    )
+    .unwrap();
+    assert!(skipped.skipped);
+    assert_eq!(skipped.loss, 0.0);
+    assert_eq!(sched.lr(), 0.05);
+    let max_zero_diff = weights
+        .iter()
+        .map(|(k, v)| {
+            v.sub(&before[k])
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0_f32, f32::max)
+        })
+        .fold(0.0_f32, f32::max);
+    assert_eq!(max_zero_diff, 0.0);
+
+    let active_mask = Tensor::ones(&[1, 3, 2], DType::F32, &Device::Cpu).unwrap();
+    let updated = run_masked_train_step(
+        &mut model,
+        &mut weights,
+        &mut opt,
+        &mut sched,
+        &FutureCvInputs::new(&x_hist, &q_ctx, &fcv, None, None),
+        &target,
+        &active_mask,
+        &ctx,
+    )
+    .unwrap();
+    assert!(!updated.skipped);
+    assert!(updated.loss > 0.0);
+    assert!((sched.lr() - 0.025).abs() < 1e-12);
+    let max_active_diff = weights
+        .iter()
+        .map(|(k, v)| {
+            v.sub(&before[k])
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .fold(0.0_f32, f32::max)
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(max_active_diff > 1e-6);
+}
+
+#[test]
+fn strict_enum_and_json_config_reject_invalid_values() {
+    assert!(QualityLossType::parse("huber").is_err());
+    assert!(QualitySupervisionMode::parse("pseudo").is_err());
+    assert!(TaskWeightingMode::parse("dynamic").is_err());
+
+    for bad in [
+        serde_json::json!({ "quality_loss_type": "invalid" }),
+        serde_json::json!({ "quality_supervision_mode": "invalid" }),
+        serde_json::json!({ "task_weighting_mode": "invalid" }),
+        serde_json::json!({ "quality_loss_profile": "invalid" }),
+        serde_json::json!({ "alpha_quality": "0.3" }),
+        serde_json::json!({ "quality_task_enabled": "true" }),
+        serde_json::json!({ "quality_loss_type": 123 }),
+    ] {
+        assert!(
+            DualLossConfig::from_json(&bad).is_err(),
+            "应拒绝非法配置: {bad}"
         );
     }
 }

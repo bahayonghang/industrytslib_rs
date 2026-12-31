@@ -311,7 +311,11 @@ fn run_bootstrap_and_memory(inputs: &Value, ctx: &RunContext) -> Result<Value, E
         ctx,
         |c, d| eval_curve(c, d, false, None),
     )?;
-    let shared_init_thetas: Vec<Vec<f64>> = shared_res.generation_entries[0]
+    let _ = check_outcome(&shared_res)?;
+    let shared_init_thetas: Vec<Vec<f64>> = shared_res
+        .generation_entries
+        .first()
+        .ok_or_else(|| ref_err("generation_entries", "缺少初代记录"))?
         .iter()
         .map(|e| e.theta.clone())
         .collect();
@@ -368,6 +372,29 @@ fn parse_replay(v: &Value, tpl_types: Vec<String>) -> Result<ReplayScript, Error
     })
 }
 
+fn check_outcome<'a>(
+    res: &'a super::engine::PGMOEADSearchResult,
+) -> Result<&'a super::engine::SearchArchiveEntry, Error> {
+    match res.outcome {
+        super::engine::SearchOutcomeStatus::Cancelled => Err(Error::new(
+            "cancelled",
+            "search",
+            ID_PG_MOEAD_IEPSILON,
+            "搜索已取消",
+        )),
+        super::engine::SearchOutcomeStatus::TimedOut => Err(Error::new(
+            "deadline_exceeded",
+            "search",
+            ID_PG_MOEAD_IEPSILON,
+            "搜索已超时",
+        )),
+        _ => res
+            .selected
+            .as_ref()
+            .ok_or_else(|| ref_err("selected", "搜索未返回选中解")),
+    }
+}
+
 fn run_replay_strict_dynamic(inputs: &Value, ctx: &RunContext) -> Result<Value, Error> {
     let current = f64_vec(inputs, "current_point")?;
     let lower = f64_vec(inputs, "lower_bounds")?;
@@ -396,7 +423,7 @@ fn run_replay_strict_dynamic(inputs: &Value, ctx: &RunContext) -> Result<Value, 
     let res = engine.search_with_replay(&current, &lower, &upper, &replay, ctx, |c, d| {
         eval_curve(c, d, false, None)
     })?;
-    let selected = res.selected.as_ref().expect("selected");
+    let selected = check_outcome(&res)?;
     let children_obj: Vec<Vec<Vec<f64>>> = res.evaluation_entries[1..]
         .iter()
         .map(|g_entries| {
@@ -526,14 +553,16 @@ fn run_replay_schedules_tiebreak_rescue(inputs: &Value, ctx: &RunContext) -> Res
             eval_curve(c, d, true, None)
         })?;
 
+    let tie_selected = check_outcome(&tie_res)?;
+    let rescue_selected = check_outcome(&rescue_res)?;
     Ok(json!({
         "fixed_epsilon_trace": fixed_res.epsilon_trace,
         "zero_epsilon_trace": zero_res.epsilon_trace,
         "tiebreak_count": tie_res.stability_tie_break_count,
-        "tiebreak_selected_objectives": tie_res.selected.expect("tie selected").evaluation.objectives,
+        "tiebreak_selected_objectives": tie_selected.evaluation.objectives,
         "rescue_triggered_count": rescue_res.archive.len().saturating_sub(4 * 2),
         "rescue_acceptable_count": rescue_res.acceptable_archive.len(),
-        "rescue_selected_objectives": rescue_res.selected.expect("rescue selected").evaluation.objectives,
+        "rescue_selected_objectives": rescue_selected.evaluation.objectives,
     }))
 }
 
@@ -556,6 +585,12 @@ fn run_free_search_multiseed(inputs: &Value, ctx: &RunContext) -> Result<Value, 
     let pop = usize_v(inputs, "population_size")?;
     let gens = usize_v(inputs, "generation_count")?;
     let hv_ref_vec = f64_vec(inputs, "hv_reference_point")?;
+    if hv_ref_vec.len() != 3 || seeds.is_empty() {
+        return Err(ref_err(
+            "free_search_multiseed",
+            "hv_reference_point 须为 3 维且 seeds 非空",
+        ));
+    }
     let hv_ref = [hv_ref_vec[0], hv_ref_vec[1], hv_ref_vec[2]];
 
     let mut cfg = PGMOEADIEpsilonConfig::default();
@@ -604,7 +639,8 @@ fn run_free_search_multiseed(inputs: &Value, ctx: &RunContext) -> Result<Value, 
         let evals = res.archive.len();
         let unique = unique_theta_count(&res.archive);
         let feas_rate = feas_pts.len() as f64 / evals as f64;
-        let best_score = engine.preference_weighted_score(res.selected.as_ref().expect("selected"));
+        let selected = check_outcome(&res)?;
+        let best_score = engine.preference_weighted_score(selected);
         let hv = hypervolume_3d(&feas_pts, hv_ref);
         hvs.push(hv);
         feas_rates.push(feas_rate);

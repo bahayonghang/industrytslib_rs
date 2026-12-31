@@ -563,6 +563,9 @@ impl PGMOEADIEpsilonSearchEngine {
         if eval.objectives.len() != self.config.objective_count {
             return Err(eng_err("objectives", "目标维度与 objective_count 不符"));
         }
+        if eval.objectives.iter().any(|v| !v.is_finite()) || !eval.cv.is_finite() {
+            return Err(eng_err("evaluation", "目标或约束违背值包含非有限数"));
+        }
         let scalar_score = eval.objectives.iter().sum::<f64>() / eval.objectives.len() as f64;
         Ok(SearchArchiveEntry {
             theta: rep,
@@ -620,12 +623,12 @@ impl PGMOEADIEpsilonSearchEngine {
         cand_cv < inc_cv
     }
 
-    fn check_status(ctx: &RunContext) -> Option<SearchOutcomeStatus> {
+    fn check_status(ctx: &RunContext) -> Result<Option<SearchOutcomeStatus>, Error> {
         match ctx.check() {
-            Ok(()) => None,
-            Err(e) if e.code == "cancelled" => Some(SearchOutcomeStatus::Cancelled),
-            Err(e) if e.code == "deadline_exceeded" => Some(SearchOutcomeStatus::TimedOut),
-            Err(_) => Some(SearchOutcomeStatus::Cancelled),
+            Ok(()) => Ok(None),
+            Err(e) if e.code == "cancelled" => Ok(Some(SearchOutcomeStatus::Cancelled)),
+            Err(e) if e.code == "deadline_exceeded" => Ok(Some(SearchOutcomeStatus::TimedOut)),
+            Err(e) => Err(e),
         }
     }
 
@@ -706,6 +709,25 @@ impl PGMOEADIEpsilonSearchEngine {
         let ref_sources = vec!["global".to_owned(); ref_dirs.len()];
         let neighbor_index = build_neighbor_index(&ref_dirs, self.config.n_neighbors);
 
+        if let Some(status) = Self::check_status(ctx)? {
+            return Ok(self.interrupted_result(
+                status,
+                Vec::new(),
+                ref_dirs,
+                ref_sources,
+                neighbor_index,
+                replay.bootstrap_template_types.clone(),
+                0,
+                vec![0.0; self.config.objective_count],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                0,
+            ));
+        }
+
         let mut bootstrap_entries = Vec::with_capacity(replay.bootstrap_thetas.len());
         for t in &replay.bootstrap_thetas {
             bootstrap_entries.push(self.eval_entry(
@@ -765,7 +787,7 @@ impl PGMOEADIEpsilonSearchEngine {
         ));
 
         for g in 0..evol_gens {
-            if let Some(status) = Self::check_status(ctx) {
+            if let Some(status) = Self::check_status(ctx)? {
                 return Ok(self.interrupted_result(
                     status,
                     archive,
@@ -1020,7 +1042,7 @@ impl PGMOEADIEpsilonSearchEngine {
                 )?
             };
 
-        if let Some(status) = Self::check_status(ctx) {
+        if let Some(status) = Self::check_status(ctx)? {
             return Ok(self.interrupted_result(
                 status,
                 Vec::new(),
@@ -1098,7 +1120,7 @@ impl PGMOEADIEpsilonSearchEngine {
         ));
 
         for g in 0..evol_gens {
-            if let Some(status) = Self::check_status(ctx) {
+            if let Some(status) = Self::check_status(ctx)? {
                 return Ok(self.interrupted_result(
                     status,
                     archive,
@@ -1200,7 +1222,7 @@ impl PGMOEADIEpsilonSearchEngine {
             .cloned()
             .collect();
         if acceptable.is_empty() && self.config.enable_rescue_search {
-            if let Some(status) = Self::check_status(ctx) {
+            if let Some(status) = Self::check_status(ctx)? {
                 return Ok(self.interrupted_result(
                     status,
                     archive,

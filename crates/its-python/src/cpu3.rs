@@ -9,23 +9,15 @@ use pyo3::prelude::*;
 use crate::{CancelToken, context::worker, error};
 
 fn future_cv_err(e: FutureCvError) -> Error {
-    let code = match e.kind {
+    let code = e.core_code.unwrap_or(match e.kind {
         FutureCvErrorKind::InvalidConfig => "invalid_config",
         FutureCvErrorKind::InvalidInput => "invalid_inputs",
         FutureCvErrorKind::IncompatibleCheckpoint => "invalid_checkpoint",
         FutureCvErrorKind::UnsupportedCapability => "unsupported_capability",
         FutureCvErrorKind::Tensor => "tensor_error",
         FutureCvErrorKind::Io => "io",
-        FutureCvErrorKind::Core => {
-            if e.reason.contains("cancelled") || e.reason.contains("取消") {
-                "cancelled"
-            } else if e.reason.contains("deadline") || e.reason.contains("超时") {
-                "deadline_exceeded"
-            } else {
-                "invalid_model"
-            }
-        }
-    };
+        FutureCvErrorKind::Core => "invalid_model",
+    });
     Error::new(code, e.field, e.origin, e.reason)
 }
 

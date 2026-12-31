@@ -43,6 +43,7 @@ pub struct FutureCvError {
     pub field: String,
     pub origin: String,
     pub reason: String,
+    pub core_code: Option<&'static str>,
 }
 
 impl FutureCvError {
@@ -57,6 +58,7 @@ impl FutureCvError {
             field: field.into(),
             origin: origin.into(),
             reason: reason.into(),
+            core_code: None,
         }
     }
 
@@ -90,7 +92,9 @@ impl std::error::Error for FutureCvError {}
 
 impl From<CoreError> for FutureCvError {
     fn from(err: CoreError) -> Self {
-        Self::new(FutureCvErrorKind::Core, err.field, err.origin, err.reason)
+        let mut out = Self::new(FutureCvErrorKind::Core, err.field, err.origin, err.reason);
+        out.core_code = Some(err.code);
+        out
     }
 }
 
@@ -158,8 +162,9 @@ fn default_residual_scale() -> f64 {
     1.0
 }
 
-/// 候选响应模型配置（保留非严格未知字段以便接收 `dual_input` 同字典配置）。
+/// 候选响应模型配置（严格拒绝未知字段）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FutureCvConfig {
     pub seq_len: usize,
     #[serde(default = "default_label_len")]
@@ -212,7 +217,7 @@ pub struct FutureCvConfig {
 
 impl FutureCvConfig {
     pub fn stage(&self) -> WorldModelStage {
-        WorldModelStage::parse(&self.world_model_stage).unwrap_or(WorldModelStage::Joint)
+        WorldModelStage::parse(&self.world_model_stage).expect("validated stage")
     }
 
     pub fn quality_dim(&self, origin: &str) -> std::result::Result<usize, FutureCvError> {
@@ -230,6 +235,19 @@ impl FutureCvConfig {
     pub fn validate(&self, origin: &str) -> std::result::Result<(), FutureCvError> {
         let bad =
             |f: &str, m: &str| FutureCvError::new(FutureCvErrorKind::InvalidConfig, f, origin, m);
+        WorldModelStage::parse(&self.world_model_stage)?;
+        if !matches!(
+            self.task_name.as_str(),
+            "long_term_forecast" | "short_term_forecast"
+        ) {
+            return Err(bad("task_name", "不支持的预测任务"));
+        }
+        if !matches!(self.embed.as_str(), "fixed" | "timeF") {
+            return Err(bad("embed", "仅支持 fixed 或 timeF 时间嵌入"));
+        }
+        if !matches!(self.activation.as_str(), "gelu" | "relu") {
+            return Err(bad("activation", "仅支持 gelu 或 relu 激活函数"));
+        }
         if self.seq_len == 0 || self.pred_len == 0 {
             return Err(bad("seq_len", "seq_len 与 pred_len 必须为正整数"));
         }
@@ -793,6 +811,14 @@ impl FutureCvGruEncDec {
         train: bool,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
         let origin = FUTURE_CV_GRU_ENC_DEC_ID;
+        if train && self.config.dropout > 0.0 {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::InvalidConfig,
+                "dropout",
+                origin,
+                "训练态非零 dropout 需显式掩码，禁止静默跳过",
+            ));
+        }
         let batch =
             validate_hist_and_future(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
         let out = self
@@ -958,12 +984,25 @@ impl FutureCvGruConcat {
         })
     }
 
+    pub fn is_responsive_config(&self) -> bool {
+        !(self.config.gru_future_cv_residual_baseline_enabled
+            && self.config.main_residual_scale == 0.0)
+    }
+
     pub fn forward(
         &self,
         inputs: &FutureCvInputs<'_>,
         train: bool,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
         let origin = FUTURE_CV_GRU_CONCAT_ID;
+        if train && self.config.dropout > 0.0 {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::InvalidConfig,
+                "dropout",
+                origin,
+                "训练态非零 dropout 需显式掩码，禁止静默跳过",
+            ));
+        }
         let batch =
             validate_hist_and_future(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
         let out = self
@@ -1059,7 +1098,7 @@ impl Respond for FutureCvGruConcat {
     }
 }
 
-fn build_inner_inputs(
+pub fn build_adapter_inner_inputs(
     x_hist: &Tensor,
     future_cv: &Tensor,
     config: &FutureCvConfig,
@@ -1220,12 +1259,16 @@ impl FutureCvAdapterITransformer {
         })
     }
 
+    pub fn is_responsive_config(&self) -> bool {
+        self.config.seq_len >= self.config.pred_len
+    }
+
     pub fn build_inner_inputs(
         &self,
         x_hist: &Tensor,
         future_cv: &Tensor,
     ) -> std::result::Result<(Tensor, Tensor, usize), FutureCvError> {
-        build_inner_inputs(
+        build_adapter_inner_inputs(
             x_hist,
             future_cv,
             &self.config,
@@ -1239,8 +1282,16 @@ impl FutureCvAdapterITransformer {
         train: bool,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
         let origin = FUTURE_CV_ADAPTER_ITRANSFORMER_ID;
+        if train && self.config.dropout > 0.0 {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::InvalidConfig,
+                "dropout",
+                origin,
+                "训练态非零 dropout 需显式掩码，禁止静默跳过",
+            ));
+        }
         let (x_enc, x_mark_enc, _) =
-            build_inner_inputs(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
+            build_adapter_inner_inputs(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
         let mut opts = ForwardOptions {
             train,
             replay: None,
@@ -1397,12 +1448,16 @@ impl FutureCvAdapterPatchTst {
         })
     }
 
+    pub fn is_responsive_config(&self) -> bool {
+        self.config.seq_len >= self.config.pred_len
+    }
+
     pub fn build_inner_inputs(
         &self,
         x_hist: &Tensor,
         future_cv: &Tensor,
     ) -> std::result::Result<(Tensor, Tensor, usize), FutureCvError> {
-        build_inner_inputs(
+        build_adapter_inner_inputs(
             x_hist,
             future_cv,
             &self.config,
@@ -1440,8 +1495,16 @@ impl FutureCvAdapterPatchTst {
         train: bool,
     ) -> std::result::Result<FutureCvOutput, FutureCvError> {
         let origin = FUTURE_CV_ADAPTER_PATCHTST_ID;
+        if train && self.config.dropout > 0.0 {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::InvalidConfig,
+                "dropout",
+                origin,
+                "训练态非零 dropout 需显式掩码，禁止静默跳过",
+            ));
+        }
         let (x_enc, _, _) =
-            build_inner_inputs(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
+            build_adapter_inner_inputs(inputs.x_hist, inputs.future_cv, &self.config, origin)?;
         let mut opts = ForwardOptions {
             train,
             replay: None,
@@ -1663,17 +1726,25 @@ impl FutureCvModel {
     }
 
     pub fn can_respond(&self) -> bool {
-        !matches!(self, Self::GruEncDec(_))
+        match self {
+            Self::GruEncDec(_) => false,
+            Self::GruConcat(m) => m.is_responsive_config(),
+            Self::AdapterITransformer(m) => m.is_responsive_config(),
+            Self::AdapterPatchTst(m) => m.is_responsive_config(),
+        }
     }
 
     pub fn require_respond(&self) -> std::result::Result<&dyn Respond, FutureCvError> {
-        match self {
-            Self::GruEncDec(_) => Err(FutureCvError::new(
+        if !self.can_respond() {
+            return Err(FutureCvError::new(
                 FutureCvErrorKind::UnsupportedCapability,
                 "Respond",
-                FUTURE_CV_GRU_ENC_DEC_ID,
-                "历史负对照模型未接入 future_cv，禁止声明 Respond",
-            )),
+                self.id(),
+                "当前模型或配置未证实对 future_cv 敏感，禁止声明 Respond",
+            ));
+        }
+        match self {
+            Self::GruEncDec(_) => unreachable!("can_respond is false"),
             Self::GruConcat(m) => Ok(m),
             Self::AdapterITransformer(m) => Ok(m),
             Self::AdapterPatchTst(m) => Ok(m),

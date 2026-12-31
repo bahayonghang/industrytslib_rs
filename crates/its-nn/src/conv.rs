@@ -174,6 +174,14 @@ pub struct TemporalBlock {
 }
 
 impl TemporalBlock {
+    pub fn conv1_weight(&self) -> &Tensor {
+        &self.conv1_v
+    }
+
+    pub fn has_downsample(&self) -> bool {
+        self.downsample.is_some()
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,

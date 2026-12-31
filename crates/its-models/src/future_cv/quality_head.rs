@@ -22,14 +22,19 @@ pub enum WorldModelStage {
 }
 
 impl WorldModelStage {
-    pub fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> std::result::Result<Self, FutureCvError> {
         let normalized = raw.trim().to_ascii_lowercase();
         if normalized.is_empty() || normalized == "joint" {
             Ok(Self::Joint)
         } else if normalized == "process_pretrain" {
             Ok(Self::ProcessPretrain)
         } else {
-            Ok(Self::Joint)
+            Err(FutureCvError::new(
+                FutureCvErrorKind::InvalidConfig,
+                "world_model_stage",
+                "quality_head",
+                format!("未知的 world_model_stage：{raw}"),
+            ))
         }
     }
 
@@ -169,9 +174,12 @@ pub fn legacy_default_weights(
         "quality_head.network.0.bias".to_owned(),
         Tensor::zeros(&[in_dim], DType::F32, &Device::Cpu)?,
     );
+    let h1_vals: Vec<f32> = (0..(hidden_dim * in_dim))
+        .map(|i| 0.05 * ((i + 1) as f32).sin())
+        .collect();
     out.insert(
         "quality_head.network.1.weight".to_owned(),
-        Tensor::zeros(&[hidden_dim, in_dim], DType::F32, &Device::Cpu)?,
+        Tensor::from_vec(h1_vals, &[hidden_dim, in_dim], &Device::Cpu)?,
     );
     out.insert(
         "quality_head.network.1.bias".to_owned(),
