@@ -146,7 +146,8 @@ def trial(name, program, case):
         runtime.update(sqlite=version, cc=compiler)
         print(f'SQLite {version} / {compiler}', flush=True)
     elif name == 'mssql':
-        (version,), = re.findall(r'^ITS_MSSQL_VERSION=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)', text, re.M)
+        # --show-output 与汇总段可能各打印一次版本行；去重后仍强制要求唯一且非空。
+        (version,) = set(re.findall(r'^ITS_MSSQL_VERSION=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)', text, re.M))
         runtime.update(sql_server=version)
         print(f'SQL Server {version}', flush=True)
     check_observed(name, case, {'tests': tests})
