@@ -67,8 +67,7 @@ export MSSQL_SA_PASSWORD
 
 cid=$(docker_cmd run --detach --publish 127.0.0.1::1433 \
     --tmpfs /run/its:mode=0700,uid=10001,gid=0,size=16m \
-    --tmpfs /var/opt/mssql/data:uid=10001,gid=0,size=1g \
-    --tmpfs /var/opt/mssql/log:uid=10001,gid=0,size=256m \
+    --tmpfs /var/opt/mssql:uid=10001,gid=0,mode=0770,size=1536m \
     --env ACCEPT_EULA=Y \
     --env MSSQL_PID=Developer \
     --env MSSQL_MEMORY_LIMIT_MB=2048 \
@@ -94,6 +93,7 @@ rm -f "$cert_dir/server.key"
 docker_cmd exec -i "$cid" bash -euo pipefail -c 'umask 022; cat > /run/its/server.crt' < "$cert_dir/server.crt"
 docker_cmd exec -i "$cid" bash -euo pipefail -c '
     umask 022
+    mkdir -p /var/opt/mssql/data /var/opt/mssql/log /var/opt/mssql/secrets
     cat > /var/opt/mssql/mssql.conf <<EOF
 [network]
 tlscert = /run/its/server.crt
