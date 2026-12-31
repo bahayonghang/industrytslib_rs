@@ -102,14 +102,12 @@ impl Standardize {
         }
         let mean = sum / n;
         let mean = mean + ((-mean).mul_add(n, sum) + corr) / n;
-        let mut residual = 0.0;
         let mut squares = 0.0;
         for &v in slice {
             let d = v - mean;
-            residual += d;
             squares += d * d;
         }
-        let var = (squares - residual * residual / n) / n;
+        let var = squares / n;
         let roundoff = n * f64::EPSILON;
         let bound = roundoff * var + (roundoff * mean).powi(2);
         let scale = if var.is_finite() && var <= bound {
