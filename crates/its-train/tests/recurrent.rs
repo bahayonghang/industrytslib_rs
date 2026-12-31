@@ -1,7 +1,5 @@
 #![cfg(feature = "recurrent")]
 
-#![cfg(feature = "recurrent")]
-
 use candle_core::{Device, Tensor};
 use its_core::RunContext;
 use its_models::recurrent::{
