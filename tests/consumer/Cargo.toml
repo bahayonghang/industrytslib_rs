@@ -8,7 +8,13 @@ edition = "2024"
 rust-version = "1.95.0"
 publish = false
 
+[features]
+default = []
+monitoring = ["dep:its-core", "its-runtime/monitoring", "dep:tempfile"]
+
 [dependencies]
+its-core = { path = "../../crates/its-core", default-features = false, optional = true }
 its-models = { path = "../../crates/its-models", default-features = false }
 its-runtime = { path = "../../crates/its-runtime", default-features = false }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+tempfile = { version = "=3.27.0", default-features = false, optional = true }
