@@ -157,7 +157,7 @@ enum FoldData {
 }
 
 fn err(msg: impl Into<String>) -> Error {
-    Error::new("attention_reference", "run", "attention", msg.into())
+    Error::new("invalid_config", "run", "attention_reference", msg.into())
 }
 
 fn cerr(e: candle_core::Error) -> Error {

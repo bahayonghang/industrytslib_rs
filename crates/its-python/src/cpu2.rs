@@ -29,6 +29,7 @@ fn dispatch<'py>(
     token.record_copy("cpu2_request_json", owned.len(), start.elapsed());
     let value = worker(py, token, move |ctx| f(&owned, ctx))?;
     drop(req_permit);
+    // 仅返回静态脱敏错误，不将可能含受控字段或数值的底层序列化错误透传给 Python。
     let bytes = serde_json::to_vec(&value).map_err(|_| {
         error(Error::new(
             "encode",

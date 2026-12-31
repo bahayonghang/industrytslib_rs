@@ -86,27 +86,27 @@ impl AffinePackage {
     pub fn save_to_path(&self, path: &Path) -> Result<(), Error> {
         self.validate()?;
         let bytes = serde_json::to_vec(self)
-            .map_err(|e| Error::new("encode", "package", ORIGIN, e.to_string()))?;
+            .map_err(|_| Error::new("encode", "package", ORIGIN, "模型包序列化失败"))?;
         let parent = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
         let mut temp = NamedTempFile::new_in(parent)
-            .map_err(|e| Error::new("io", "package", ORIGIN, e.to_string()))?;
+            .map_err(|_| Error::new("io", "package", ORIGIN, "模型包临时文件创建失败"))?;
         temp.write_all(&bytes)
             .and_then(|()| temp.flush())
             .and_then(|()| temp.as_file().sync_all())
-            .map_err(|e| Error::new("io", "package", ORIGIN, e.to_string()))?;
+            .map_err(|_| Error::new("io", "package", ORIGIN, "模型包写入失败"))?;
         temp.persist(path)
-            .map_err(|e| Error::new("io", "package", ORIGIN, e.error.to_string()))?;
+            .map_err(|_| Error::new("io", "package", ORIGIN, "模型包落盘失败"))?;
         Ok(())
     }
 
     pub fn reload_from_path(path: &Path, expected_version: u32) -> Result<Self, Error> {
         let bytes =
-            fs::read(path).map_err(|e| Error::new("io", "package", ORIGIN, e.to_string()))?;
+            fs::read(path).map_err(|_| Error::new("io", "package", ORIGIN, "模型包读取失败"))?;
         let pkg: Self = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::new("decode", "package", ORIGIN, e.to_string()))?;
+            .map_err(|_| Error::new("decode", "package", ORIGIN, "模型包解析失败"))?;
         if pkg.version != expected_version {
             return Err(Error::new(
                 "invalid_package",
@@ -515,7 +515,7 @@ impl Model for AffineModel {
         };
         pkg.validate()?;
         serde_json::to_string(&pkg)
-            .map_err(|e| Error::new("encode", "package", &self.descriptor.id, e.to_string()))
+            .map_err(|_| Error::new("encode", "package", &self.descriptor.id, "模型包序列化失败"))
     }
 
     fn reload_package(
@@ -524,7 +524,7 @@ impl Model for AffineModel {
         package_json: &str,
     ) -> Result<ConsumerParameters, Error> {
         let pkg: AffinePackage = serde_json::from_str(package_json)
-            .map_err(|e| Error::new("decode", "package", &self.descriptor.id, e.to_string()))?;
+            .map_err(|_| Error::new("decode", "package", &self.descriptor.id, "模型包解析失败"))?;
         if pkg.version != expected_version || pkg.model != self.descriptor.id {
             return Err(Error::new(
                 "invalid_package",

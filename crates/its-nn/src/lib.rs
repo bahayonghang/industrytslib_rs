@@ -1,4 +1,4 @@
-//! 单样本 CPU f32 选择性扫描参考算子，不包含外层卷积、门控和预测模型。
+//! CPU f32 神经网络基础算子：包含选择性扫描参考算子、注意力共用算子与循环层。
 
 #[cfg(feature = "attention")]
 pub mod attention;
