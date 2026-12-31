@@ -15,8 +15,8 @@ from build import compiler_tools, sha256, source, target_dir, toolchain
 from evidence import ROOT, digest, inventory, load, save, verify
 from measure import HOST, PLATFORMS, describe, run
 from native import SDK_VERSION
-from services import (ISSUES, SCENARIO, SUITES, check_observed, checked_tests, contracts,
-                      identity, summarize)
+from services import (ALL_SUITES, CAPTURE_ISSUES, ISSUES, SCENARIO, check_observed, checked_tests,
+                      contracts, identity, summarize)
 
 
 def compile_tests(suite, compiler, *, build_path=None):
@@ -71,7 +71,7 @@ def observed_images(name, case):
     # 按容器实际使用的镜像 ID 反查，不能以脚本里的标签代替启动结果。
     refs = case['inputs']['images']
     ids = []
-    for driver, ref in zip(SUITES[name].containers, refs, strict=True):
+    for driver, ref in zip(ALL_SUITES[name].containers, refs, strict=True):
         cid = os.environ[f'ITS_{driver}_CONTAINER']
         actual = subprocess.check_output(
             ['docker', 'container', 'inspect', '--format', '{{.Image}}', cid], text=True).strip()
@@ -86,7 +86,7 @@ def observed_images(name, case):
 
 
 def trial(name, program, case):
-    suite = SUITES[name]
+    suite = ALL_SUITES[name]
     command = [program, '--test-threads=1', '--color', 'never', '--format', 'pretty']
     forward = ()
     if name == 'sqlite':
@@ -94,6 +94,15 @@ def trial(name, program, case):
     elif name == 'postgres':
         forward = ('ITS_PG_ADMIN_URL', 'ITS_PG_READER_URL', 'ITS_PG_WRITER_URL')
         command.extend(['--ignored', 'postgres::'])
+    elif name == 'mssql':
+        forward = (
+            'ITS_MSSQL_PORT',
+            'ITS_MSSQL_ADMIN_USER', 'ITS_MSSQL_ADMIN_PASSWORD',
+            'ITS_MSSQL_READER_USER', 'ITS_MSSQL_READER_PASSWORD',
+            'ITS_MSSQL_WRITER_USER', 'ITS_MSSQL_WRITER_PASSWORD',
+            'ITS_MSSQL_CERT_PATH', 'ITS_MSSQL_WRONG_CERT_PATH',
+        )
+        command.extend(['--show-output', '--ignored'])
     elif suite.exact:
         forward = tuple(f'ITS_{driver}_{field}' for driver in suite.containers for field in ('URL', 'TOKEN'))
         command.extend(['--ignored', '--exact', suite.exact])
@@ -105,6 +114,10 @@ def trial(name, program, case):
         (version, compiler), = re.findall(r'^ITS_SQLITE_VERSION=(\S+) ITS_SQLITE_CC=([^\r\n]+)', text, re.M)
         runtime.update(sqlite=version, cc=compiler)
         print(f'SQLite {version} / {compiler}', flush=True)
+    elif name == 'mssql':
+        (version,), = re.findall(r'^ITS_MSSQL_VERSION=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)', text, re.M)
+        runtime.update(sql_server=version)
+        print(f'SQL Server {version}', flush=True)
     check_observed(name, case, {'tests': tests})
     print(f'{name}: {len(tests)} 项，{elapsed} ns，{peak} bytes', flush=True)
     return dict(tests=tests, wall_ns=elapsed, peak_bytes=peak, runtime=runtime)
@@ -113,6 +126,7 @@ def trial(name, program, case):
 # 一次脚本启动共用一个测试程序。停服验证沿用正常阶段的两个端点。
 PHASES = {
     'postgres': {'connected': ('postgres',)},
+    'mssql': {'connected': ('mssql',)},
     'influx': {'connected': ('influx2', 'influx3'), 'disconnected': ('disconnected',)},
 }
 
@@ -126,7 +140,7 @@ def worker(driver, directory, program, cases):
 def samples(programs, compiler, cases):
     records = {key: [] for key in programs}
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir(compiler)), CARGO_BUILD_TARGET=PLATFORMS[HOST].target)
-    local = [name for name in programs if not SUITES[name].containers]
+    local = [name for name in programs if not ALL_SUITES[name].containers]
     groups = []
     for driver, phases in PHASES.items():
         names = [name for phase in phases.values() for name in phase if name in programs]
@@ -157,7 +171,7 @@ def capture(output, issues, cases):
     output.mkdir(parents=True, exist_ok=False)
     origin, compiler = source(), toolchain()
     targets, programs = {}, {}
-    for name, suite in SUITES.items():
+    for name, suite in ALL_SUITES.items():
         if suite.issue in issues:
             if suite.binary not in targets:
                 targets[suite.binary] = build_test(suite, origin, compiler)
@@ -169,7 +183,7 @@ def capture(output, issues, cases):
     for issue in sorted(issues):
         rows, results = [], {}
         for name, (program, env) in programs.items():
-            if SUITES[name].issue != issue:
+            if ALL_SUITES[name].issue != issue:
                 continue
             if env['binary_sha256'] != sha256(program):
                 raise ValueError(f'{name} 实测期间测试程序发生变更')
@@ -180,7 +194,7 @@ def capture(output, issues, cases):
                 raise ValueError(f'{name} 各次运行的库或容器镜像不一致')
             observed = {'tests': trials[name][0]['tests']}
             check_observed(name, case, observed)
-            row = identity(name, case)
+            row = identity(name, case, root=root)
             row.update(platform=HOST, implementation_version=origin['commit'], batch=batch,
                        comparison_at=datetime.now(UTC).isoformat(), performance=dict(**env, **cost, **runtime),
                        result_sha256=digest(observed))
@@ -198,10 +212,10 @@ def capture(output, issues, cases):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--issue', type=int, choices=sorted(ISSUES), action='append')
+    parser.add_argument('--issue', type=int, choices=sorted(CAPTURE_ISSUES), action='append')
     parser.add_argument('--worker', nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    cases = contracts(ROOT / 'evidence')
+    cases = contracts(ROOT / 'evidence', include_optional=bool(args.worker and args.worker[0] == 'mssql' or args.issue and 7 in args.issue))
     if args.worker:
         driver, directory, program = args.worker
         worker(driver, Path(directory), Path(program), cases)

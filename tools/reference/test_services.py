@@ -98,3 +98,14 @@ class ServiceReceiptTest(unittest.TestCase):
             check_observed('postgres', cases['postgres'], {'tests': without_lock})
         with self.assertRaisesRegex(ValueError, 'influx2'):
             check_observed('influx2', cases['influx2'], cases['influx3']['outputs'])
+
+    def test_mssql_contract_requires_all_cases_without_breaking_published_history(self):
+        from evidence import ROOT
+        from services import check_observed, checked_tests, contracts
+        cases = contracts(ROOT / 'evidence', include_optional=True)
+        expected = cases['mssql']['outputs']['tests']
+        with self.assertRaisesRegex(ValueError, 'mssql'):
+            check_observed('mssql', cases['mssql'], {'tests': expected[:-1]})
+        lines = '\n'.join(f'test {name} ... ok' for name in expected)
+        footer = f'\ntest result: ok. {len(expected)} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;'
+        self.assertEqual(checked_tests('mssql', lines + footer), expected)

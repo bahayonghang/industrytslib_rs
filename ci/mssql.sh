@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# 临时凭据与自签 TLS 证书仅存于容器 tmpfs 与验证进程环境，不传命令行或 Docker 配置。
+set +x
+set -euo pipefail
+cd "$(dirname "$0")/.."
+image='mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff'
+
+docker_cmd() { MSYS_NO_PATHCONV=1 command docker "$@"; }
+cid=''
+cert_dir=''
+cleanup() {
+    unset MSSQL_SA_PASSWORD ITS_MSSQL_PORT \
+        ITS_MSSQL_ADMIN_USER ITS_MSSQL_ADMIN_PASSWORD \
+        ITS_MSSQL_READER_USER ITS_MSSQL_READER_PASSWORD \
+        ITS_MSSQL_WRITER_USER ITS_MSSQL_WRITER_PASSWORD \
+        ITS_MSSQL_CERT_PATH ITS_MSSQL_WRONG_CERT_PATH
+    if [[ -n "$cid" ]]; then
+        docker_cmd rm -fv "$cid" >/dev/null || true
+    fi
+    if [[ -n "$cert_dir" && -d "$cert_dir" ]]; then
+        rm -rf "$cert_dir"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# 在宿主临时目录仅生成公开自签证书副本（无私钥留在宿主），测试结束后立即删除。
+cert_dir=$(mktemp -d)
+chmod 700 "$cert_dir"
+openssl req -x509 -nodes -newkey rsa:2048 -days 2 \
+    -subj "/CN=127.0.0.1" \
+    -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+    -keyout "$cert_dir/wrong.key" -out "$cert_dir/wrong.crt" >/dev/null 2>&1
+rm -f "$cert_dir/wrong.key"
+
+rand_pw() {
+    printf 'Its!%s9a' "$(openssl rand -hex 16 | tr -d '\r')"
+}
+MSSQL_SA_PASSWORD=$(rand_pw)
+ITS_MSSQL_ADMIN_PASSWORD=$(rand_pw)
+ITS_MSSQL_READER_PASSWORD=$(rand_pw)
+ITS_MSSQL_WRITER_PASSWORD=$(rand_pw)
+export MSSQL_SA_PASSWORD
+
+cid=$(docker_cmd run --detach --rm --publish 127.0.0.1::1433 \
+    --tmpfs /run/its:mode=0700,uid=10001,gid=0 \
+    --tmpfs /var/opt/mssql/data:uid=10001,gid=0 \
+    --tmpfs /var/opt/mssql/log:uid=10001,gid=0 \
+    --env ACCEPT_EULA=Y \
+    --env MSSQL_PID=Developer \
+    --env MSSQL_SA_PASSWORD \
+    --env MSSQL_FORCE_ENCRYPTION=1 \
+    --user 10001:0 \
+    "$image" bash -euo pipefail -c '
+    umask 077
+    openssl req -x509 -nodes -newkey rsa:2048 -days 2 \
+        -subj "/CN=127.0.0.1" \
+        -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+        -keyout /run/its/server.key -out /run/its/server.crt >/dev/null 2>&1
+    chmod 644 /run/its/server.crt
+    cat > /var/opt/mssql/mssql.conf <<EOF
+[network]
+tlscert = /run/its/server.crt
+tlskey = /run/its/server.key
+tlsprotocols = 1.2
+forceencryption = 1
+EOF
+    exec /opt/mssql/bin/sqlservr
+')
+
+docker_cmd exec "$cid" bash -euo pipefail -c '
+    for _ in $(seq 1 30); do
+        [[ -s /run/its/server.crt ]] && break
+        sleep 1
+    done
+    test -s /run/its/server.crt
+    cat /run/its/server.crt
+' > "$cert_dir/server.crt"
+
+# 通过容器内环境变量传入初始化密码，避免出现在命令行或日志。
+docker_cmd exec -i \
+    -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" \
+    -e ITS_ADMIN_PW="$ITS_MSSQL_ADMIN_PASSWORD" \
+    -e ITS_READER_PW="$ITS_MSSQL_READER_PASSWORD" \
+    -e ITS_WRITER_PW="$ITS_MSSQL_WRITER_PASSWORD" \
+    "$cid" bash -euo pipefail <<'BOOTSTRAP'
+sqlcmd_bin=/opt/mssql-tools18/bin/sqlcmd
+if [[ ! -x "$sqlcmd_bin" ]]; then
+    sqlcmd_bin=/opt/mssql-tools/bin/sqlcmd
+fi
+ready=0
+for _ in $(seq 1 90); do
+    if "$sqlcmd_bin" -S 127.0.0.1 -U sa -C -l 2 -Q "SELECT 1" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+(( ready == 1 )) || { echo 'SQL Server 容器未在 90 秒内就绪' >&2; exit 1; }
+"$sqlcmd_bin" -S 127.0.0.1 -U sa -C -b -v ADMIN_PW="$ITS_ADMIN_PW" READER_PW="$ITS_READER_PW" WRITER_PW="$ITS_WRITER_PW" <<'SQL'
+CREATE LOGIN its_fixture WITH PASSWORD = N'$(ADMIN_PW)', CHECK_POLICY = ON;
+CREATE LOGIN its_reader WITH PASSWORD = N'$(READER_PW)', CHECK_POLICY = ON;
+CREATE LOGIN its_writer WITH PASSWORD = N'$(WRITER_PW)', CHECK_POLICY = ON;
+GRANT CREATE ANY DATABASE TO its_fixture;
+GO
+SQL
+BOOTSTRAP
+
+unset MSSQL_SA_PASSWORD
+endpoint=$(docker_cmd port "$cid" 1433/tcp)
+endpoint=${endpoint%$'\r'}
+[[ "$endpoint" =~ ^127\.0\.0\.1:([0-9]+)$ ]]
+ITS_MSSQL_PORT="${BASH_REMATCH[1]}"
+ITS_MSSQL_ADMIN_USER=its_fixture
+ITS_MSSQL_READER_USER=its_reader
+ITS_MSSQL_WRITER_USER=its_writer
+ITS_MSSQL_CERT_PATH="$cert_dir/server.crt"
+ITS_MSSQL_WRONG_CERT_PATH="$cert_dir/wrong.crt"
+export ITS_MSSQL_PORT \
+    ITS_MSSQL_ADMIN_USER ITS_MSSQL_ADMIN_PASSWORD \
+    ITS_MSSQL_READER_USER ITS_MSSQL_READER_PASSWORD \
+    ITS_MSSQL_WRITER_USER ITS_MSSQL_WRITER_PASSWORD \
+    ITS_MSSQL_CERT_PATH ITS_MSSQL_WRONG_CERT_PATH
+
+if (( $# )); then
+    ITS_MSSQL_CONTAINER="$cid" "$@"
+else
+    cargo test --locked -p its-data --no-default-features --features files,mssql --test mssql -- --ignored --test-threads=1
+fi

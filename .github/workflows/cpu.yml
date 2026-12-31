@@ -91,9 +91,9 @@ jobs:
           if-no-files-found: error
 
   history:
-    name: SQLite / PostgreSQL / InfluxDB 2 + 3 / 分区回放
+    name: SQLite / PostgreSQL / SQL Server / InfluxDB 2 + 3 / 分区回放
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-unknown-linux-gnu
       PYTHONUTF8: '1'
@@ -112,15 +112,22 @@ jobs:
           cargo -V >> target/history/toolchain.txt
           common=(-p its-data --locked --no-default-features --target x86_64-unknown-linux-gnu)
           combined=files,sqlite,postgres,influx
-          for driver in sqlite postgres influx "$combined"; do
+          for driver in sqlite postgres influx mssql files,mssql "$combined"; do
             args=("${common[@]}" --features "$driver")
             cargo tree "${args[@]}" -e normal,build --prefix depth --format '{p} [{f}]' > "target/history/$driver.normal-build.txt"
             cargo tree "${args[@]}" -e features > "target/history/$driver.features.txt"
             cargo tree "${args[@]}" -e normal,build -d > "target/history/$driver.duplicates.txt"
             cargo check "${args[@]}"
           done
+          if grep -Eq '^[0-9]+arrow-array v55\.' target/history/mssql.normal-build.txt target/history/files,mssql.normal-build.txt; then
+            echo 'mssql 特性不得引入 Arrow 55' >&2
+            exit 1
+          fi
           cargo test "${common[@]}" --features "$combined" --test sql --test influx_decode --test live
+          cargo test "${common[@]}" --features files,mssql --lib mssql
+          cargo test "${common[@]}" --features files,mssql --test mssql
           python3 -B -S tools/reference/capture_services.py --output target/history/native | tee target/history/verify.log
+          python3 -B -S tools/reference/capture_services.py --issue 7 --output target/history/mssql | tee target/history/mssql.log
       - name: 保存实库版本、用例和测量
         if: always()
         uses: actions/upload-artifact@v4
