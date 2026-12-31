@@ -47,6 +47,45 @@ class Cpu4CasebookTest(unittest.TestCase):
         finally:
             casebook_cpu4.IDS = old_ids
 
+    def test_cpu4_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU4_TICKETS, evaluate, expected_records
+
+        root = ROOT / 'evidence'
+        book = load(root / 'rules/4.0.1-cpu-4.json')
+        self.assertEqual(set(CPU4_TICKETS), {23})
+        self.assertEqual(len(expected_records(root, 23)), 60)
+        stamp = datetime.now(UTC).isoformat()
+
+        name = 'time_series:forecasting:WaveForMSharedAdjacency'
+        ref = load(root / 'references/23.json')['items'][name]['contract']
+        ok_st, ok_err = evaluate(
+            book, name, 'contract', 'synthetic', ref,
+            deepcopy(ref['outputs']), stamp, issue=23, task='long_term_forecast',
+        )
+        self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
+        bad_exact = deepcopy(ref['outputs'])
+        bad_exact['adj_build_calls'] = 3
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_exact, stamp, issue=23, task='long_term_forecast')[0],
+            'failed',
+        )
+        bad_num = deepcopy(ref['outputs'])
+        bad_num['output'][0][0][0] += 1e-2
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_num, stamp, issue=23, task='long_term_forecast')[0],
+            'failed',
+        )
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     deepcopy(ref['outputs']), book['approval']['date'], issue=23, task='long_term_forecast')[0],
+            'difference_only',
+        )
+
     @unittest.skipUnless(HAS_TORCH, 'requires torch in fixed reference env')
     def test_generated_pack_contracts_and_waveform_equivalence(self):
         items = frequency.generate(synthetic())

@@ -298,7 +298,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from bindings import validate_bindings, validate_run
     from casebook import VERSION as CPU2_VERSION
     from casebook_cpu3 import VERSION as CPU3_VERSION
-    from native import CPU2_TICKETS, CPU3_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
+    from casebook_cpu4 import VERSION as CPU4_VERSION
+    from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
@@ -306,13 +307,14 @@ def verify(path, ids, controlled=None, *, frozen=None):
     number = index['issue']
     cpu2 = number in CPU2_TICKETS
     cpu3 = number in CPU3_TICKETS
+    cpu4 = number in CPU4_TICKETS
     native = number in TICKETS
     service = number in CAPTURE_ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
-    if cpu2 or cpu3:
-        version = CPU3_VERSION if cpu3 else CPU2_VERSION
+    if cpu2 or cpu3 or cpu4:
+        version = CPU4_VERSION if cpu4 else (CPU3_VERSION if cpu3 else CPU2_VERSION)
         book = load(public / f'rules/{version}.json')
         if not _approved_at(book):
             raise ValueError(f'{version} 规则表缺少有效预批记录')

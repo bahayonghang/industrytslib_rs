@@ -11,7 +11,7 @@ from pathlib import Path
 
 from evidence import ROOT, load, save
 from measure import HOST, PLATFORMS
-from native import CPU2_TICKETS, CPU3_TICKETS, P1_TICKETS, SDK_VERSION, TICKETS
+from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, P1_TICKETS, SDK_VERSION, TICKETS
 from provenance import PATHS, committed, git
 
 
@@ -140,7 +140,7 @@ def receipts(binary, numbers):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-path', help='CI 仅向 Cargo 提供工具链和链接工具目录')
-    parser.add_argument('--group', choices=('p1', 'cpu2', 'cpu3', 'all'), default='p1')
+    parser.add_argument('--group', choices=('p1', 'cpu2', 'cpu3', 'cpu4', 'all'), default='p1')
     parser.add_argument('--issue', type=int, choices=sorted(TICKETS), action='append')
     args = parser.parse_args()
     if args.issue:
@@ -149,6 +149,8 @@ if __name__ == '__main__':
         selected = sorted(CPU2_TICKETS)
     elif args.group == 'cpu3':
         selected = sorted(CPU3_TICKETS)
+    elif args.group == 'cpu4':
+        selected = sorted(CPU4_TICKETS)
     elif args.group == 'all':
         selected = sorted(TICKETS)
     else:
