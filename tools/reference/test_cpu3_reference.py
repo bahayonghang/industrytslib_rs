@@ -58,6 +58,8 @@ class Cpu3GeneratorsTest(unittest.TestCase):
         self.assertEqual(ct['bad_label_shape_rejected'], 'shape_mismatch')
         self.assertEqual(
             self.conv['time_series:forecasting:Forecasting_TCN']['axis']['outputs']['first_conv_in_channels'], 5)
+        self.assertIn('train_dropout_masks', self.conv['time_series:classification:CNN1D']['axis']['inputs'])
+        self.assertIn('alt_initial_state', self.conv['time_series:soft_sensor:CNN']['random_state']['inputs'])
 
     def test_future_cv_negative_and_positive_controls_and_masked_pooling(self):
         enc_dec = self.future['time_series:forecasting:FutureCVGRUEncDec']['contract']['outputs']
@@ -81,7 +83,9 @@ class Cpu3GeneratorsTest(unittest.TestCase):
         self.assertNotAlmostEqual(loss_out['pooled_element_mean_loss'], loss_out['mean_of_batch_means_loss'])
         self.assertTrue(loss_out['zero_valid_batch_skipped'])
         self.assertTrue(loss_out['zero_valid_lr_unchanged'])
-        res_out = self.future['direct:training:dual_input']['stage_freeze_resume_401']['outputs']
+        res_case = self.future['direct:training:dual_input']['stage_freeze_resume_401']
+        self.assertIn('stage2_quality_head_initial_weights', res_case['inputs'])
+        res_out = res_case['outputs']
         self.assertEqual(res_out['frozen_grad_max_abs'], 0.0)
         self.assertEqual(res_out['frozen_weight_diff'], 0.0)
         self.assertEqual(res_out['uninterrupted_loss'], res_out['resumed_loss'])
@@ -103,18 +107,49 @@ class Cpu3GeneratorsTest(unittest.TestCase):
             self.assertTrue(state)
 
     def test_pg_moead_replay_schedules_tiebreak_and_rescue(self):
-        rep = self.pg['direct:search:pg_moead_iepsilon']['replay_strict_dynamic']['outputs']
+        pg_cases = self.pg['direct:search:pg_moead_iepsilon']
+        bm_in = pg_cases['bootstrap_and_memory']['inputs']
+        for key in ('single_seed_noise', 'cycle_seeds_noise', 'theta_box_draws', 'memory_noise', 'shared_init_input'):
+            self.assertIn(key, bm_in)
+        rep_case = pg_cases['replay_strict_dynamic']
+        for key in ('reference_directions', 'bootstrap_thetas', 'bootstrap_template_types',
+                    'evolution_events', 'children_thetas'):
+            self.assertIn(key, rep_case['inputs'])
+        rep = rep_case['outputs']
         self.assertEqual(rep['budget_accounting']['total_events'], 24)
         self.assertEqual(rep['epsilon_trace'][-1], 0.0)
-        self.assertEqual(len(rep['evolution_events']), 18)
-        sch = self.pg['direct:search:pg_moead_iepsilon']['replay_schedules_tiebreak_rescue']['outputs']
+        self.assertEqual(len(rep_case['inputs']['evolution_events']), 18)
+        sch_case = pg_cases['replay_schedules_tiebreak_rescue']
+        for sub in ('fixed_zero', 'tiebreak', 'rescue'):
+            self.assertIn('reference_directions', sch_case['inputs'][sub])
+            self.assertIn('bootstrap_thetas', sch_case['inputs'][sub])
+            self.assertIn('evolution_events', sch_case['inputs'][sub])
+            self.assertIn('children_thetas', sch_case['inputs'][sub])
+        self.assertEqual(len(sch_case['inputs']['rescue']['rescue_trial_thetas']), 3)
+        sch = sch_case['outputs']
         self.assertEqual(sch['fixed_epsilon_trace'][0], sch['fixed_epsilon_trace'][-1])
         self.assertEqual(sch['zero_epsilon_trace'], [0.0, 0.0, 0.0])
         self.assertGreater(sch['tiebreak_count'], 0)
         self.assertEqual(sch['rescue_triggered_count'], 3)
-        free = self.pg['direct:search:pg_moead_iepsilon']['free_search_multiseed']['outputs']
+        free = pg_cases['free_search_multiseed']['outputs']
         self.assertEqual(len(free['free_runs']), 5)
         self.assertGreater(digest(free), '')
+        # 校验 casebook_cpu3 将 free_search_multiseed 标为 stochastic 且不生成确定性规则。
+        rules = {}
+        packs = {
+            'synthetic': {'items': self.pg},
+            'yangquan': {'items': deepcopy(self.pg)},
+        }
+        packs['yangquan']['items']['direct:search:pg_moead_iepsilon']['directions_and_neighbors']['inputs']['sample_anchor'] += 1.0
+        for b, case in packs['yangquan']['items']['direct:search:pg_moead_iepsilon'].items():
+            if b != 'directions_and_neighbors':
+                case['inputs']['current_point'][0] += 0.01
+        ticket = casebook_cpu3.describe(30, packs, pg_moead, rules)
+        self.assertEqual(
+            ticket['references']['synthetic']['cases']['direct:search:pg_moead_iepsilon']['free_search_multiseed']['protocol'],
+            'stochastic',
+        )
+        self.assertFalse(any(r['output'] == 'free_median_hv' for r in rules.values()))
 
 
 if __name__ == '__main__':

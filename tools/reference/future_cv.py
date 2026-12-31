@@ -731,6 +731,7 @@ def _dual_stage_freeze_resume(seed, data):
 
     # 连续运行 2 轮（每轮 2 批）。
     mu, ou, su, frozen_names = make_stage2()
+    qhead_init = {k: v.detach().tolist() for k, v in mu.named_parameters() if 'quality_head.' in k}
     run_step(mu, ou, su, order_batches[0])
     ckpt = {
         'model': {k: v.detach().clone() for k, v in mu.state_dict().items()},
@@ -782,7 +783,12 @@ def _dual_stage_freeze_resume(seed, data):
     return {
         'inputs': {
             'seed': seed, 'stage1_config': cfg_s1, 'stage2_config': cfg_s2,
-            'stage1_initial_weights': s1_init, 'batch_indices': order_batches,
+            'stage1_initial_weights': s1_init,
+            'stage2_quality_head_initial_weights': qhead_init,
+            'stage1_optimizer': {'name': 'SGD', 'lr': 0.02},
+            'stage2_optimizer': {'name': 'SGD', 'lr': 0.04, 'momentum': 0.9},
+            'stage2_scheduler': {'name': 'StepLR', 'step_size': 1, 'gamma': 0.5},
+            'batch_indices': order_batches,
             'x_hist': xs[:16].tolist(), 'quality_ctx': qctxs[:16].tolist(),
             'future_cv': fcvs[:16].tolist(), 'y_baseline': ybases[:16].tolist(),
             'y_history': yhists[:16].tolist(), 'y_target': ys[:16].tolist(),

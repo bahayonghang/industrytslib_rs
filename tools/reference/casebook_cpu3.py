@@ -24,6 +24,8 @@ IDS = {
     ),
 }
 UNITS = {'synthetic': 'synthetic', 'yangquan': 'degC'}
+# 随机统计协议分支按多种子分布门槛判定，不登记确定性 1e-10 数值规则。
+STOCHASTIC = {'direct:search:pg_moead_iepsilon': {'free_search_multiseed'}}
 
 
 def link(number, scene):
@@ -68,6 +70,9 @@ def _case(name, branch, case, units, task, precision, scene, rules):
             or not isinstance(case, dict) or case.keys() != {'inputs', 'outputs'}
             or not all(isinstance(v, dict) and v for v in case.values())):
         raise ValueError(f'参考分支格式不符：{name}/{branch}')
+    if branch in STOCHASTIC.get(name, set()):
+        return dict(task=task, protocol='stochastic',
+                    input_sha256=digest(case['inputs']), result_sha256=digest(case['outputs']))
     for field in case['outputs']:
         unit = units.get(field)
         if not isinstance(unit, str) or not unit:
@@ -113,7 +118,8 @@ def describe(number, packs, module, rules):
                 entries[name][branch] = _case(name, branch, case, bindings[name], task, precision, scene, rules)
                 if scene == 'yangquan' and entries[name][branch]['input_sha256'] == synth[branch]['input_sha256']:
                     raise ValueError(f'原阳泉参考重复使用合成输入：{name}/{branch}')
-                used[name].update(case['outputs'])
+                if branch not in STOCHASTIC.get(name, set()):
+                    used[name].update(case['outputs'])
         references[scene] = dict(reference=link(number, scene), reference_sha256=digest(pack), cases=entries)
     for name in names:
         if used[name] != bindings[name].keys():
@@ -138,6 +144,15 @@ def candidate(tickets, rules, frozen_at):
                 '20': [401, 402, 403],
                 '30_free_search': [401, 402, 403, 404, 405],
             },
+            free_search_protocol=dict(
+                id='direct:search:pg_moead_iepsilon',
+                branch='free_search_multiseed',
+                seeds=[401, 402, 403, 404, 405],
+                budget_per_seed=32,
+                hv_reference_point=[2.0, 2.0, 2.0],
+                max_hv_degradation=0.01,
+                max_feasible_rate_degradation=0.05,
+            ),
             budget='按各输入冻结的批次、轮数、有效元素数、代际与预算；自由搜索每种子 32 次评价（含初代 8 次）',
             statistic='确定性项逐元素绝对差 <= atol + rtol * |ref|；自由搜索以 HV 差值中位数 >= -0.01 且可行率不退化判定',
             hv_reference_point=[2.0, 2.0, 2.0],

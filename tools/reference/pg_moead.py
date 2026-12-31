@@ -1,4 +1,4 @@
-"""4.0.1 PG-MOEA/D-IEpsilon 偏好搜索（#30）的 CPU 参考采集。"""
+"""4.0.1 PG-MOEA/D-IEpsilon 偏好搜索（#30）的 CPU 参考采集（跨语言自包含输入）。"""
 
 import numpy as np
 
@@ -6,11 +6,10 @@ import numpy as np
 _ID = 'direct:search:pg_moead_iepsilon'
 _FREE_SEEDS = (401, 402, 403, 404, 405)
 
+# 随机统计协议分支不绑定确定性逐元素容差，单独由 casebook_cpu3.STOCHASTIC 管理。
 OUTPUTS = {
     _ID: {
         'uniform_truncated_3d': 'direction',
-        'energy_3d': 'direction',
-        'energy_4d': 'direction',
         'corners_dedup_dirs': 'direction',
         'guided_dirs': 'direction',
         'guided_sources': 'exact',
@@ -29,12 +28,7 @@ OUTPUTS = {
         'band_upper': 'trajectory',
         'shared_init_thetas': 'trajectory',
         'shared_init_mismatch_error': 'exact',
-        'reference_directions': 'direction',
         'neighbor_index': 'exact',
-        'bootstrap_thetas': 'trajectory',
-        'bootstrap_template_types': 'exact',
-        'evolution_events': 'exact',
-        'children_thetas': 'trajectory',
         'children_objectives': 'score',
         'children_cv': 'score',
         'epsilon_trace': 'score',
@@ -56,10 +50,6 @@ OUTPUTS = {
         'rescue_triggered_count': 'exact',
         'rescue_acceptable_count': 'exact',
         'rescue_selected_objectives': 'score',
-        'free_runs': 'exact',
-        'free_median_hv': 'score',
-        'free_median_feasible_rate': 'score',
-        'hv_reference_point': 'score',
     },
 }
 TASKS = {
@@ -71,6 +61,31 @@ TASKS = {
         'free_search_multiseed': 'search',
     },
 }
+
+
+class _RecordingRng:
+    """包装 numpy RNG 并记录全部 normal/uniform 抽样，使 Rust 端可脱离 Python 随机流精确复算。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.normal_draws = []
+        self.uniform_draws = []
+
+    def normal(self, *args, **kwargs):
+        out = self._inner.normal(*args, **kwargs)
+        self.normal_draws.append(np.asarray(out, dtype=float).tolist())
+        return out
+
+    def uniform(self, *args, **kwargs):
+        out = self._inner.uniform(*args, **kwargs)
+        self.uniform_draws.append(np.asarray(out, dtype=float).tolist())
+        return out
+
+    def random(self, *args, **kwargs):
+        return self._inner.random(*args, **kwargs)
+
+    def choice(self, *args, **kwargs):
+        return self._inner.choice(*args, **kwargs)
 
 
 def _bounds_from_series(values):
@@ -151,6 +166,41 @@ def _reject(call):
     raise AssertionError('预期抛出 ValueError')
 
 
+def _trace_search(engine, *, current, lower, upper, rng, pop_size, history_band_per_var=None):
+    """运行一次搜索并捕获冻结重放所需的参考方向、初代、交配事件、子代与救援序列。"""
+    events = []
+    sub_idx_box = [0]
+    orig_select = engine._select_parent_b
+
+    def trace_select(*, representatives, neighborhood, rng):
+        use_nb = bool(rng.random() < float(engine.config.prob_neighbor_mating))
+        cands = neighborhood if use_nb else np.arange(len(representatives))
+        if use_nb:
+            engine._neighborhood_mating_count += 1
+        else:
+            engine._global_mating_count += 1
+        chosen = int(rng.choice(cands))
+        events.append([sub_idx_box[0] // pop_size, sub_idx_box[0] % pop_size, int(use_nb), chosen])
+        sub_idx_box[0] += 1
+        return representatives[chosen]
+
+    engine._select_parent_b = trace_select
+    try:
+        res = engine.search(
+            current_point=current, lower_bounds=lower, upper_bounds=upper,
+            history_band_per_var=history_band_per_var, rng=rng,
+        )
+    finally:
+        engine._select_parent_b = orig_select
+
+    evol_gens = engine.config.generation_count - int(engine.config.bootstrap_counts_toward_generation_budget)
+    children_thetas = [[e.theta.tolist() for e in gen] for gen in res.evaluation_entries[1:]]
+    rescue_thetas = []
+    if engine.config.enable_rescue_search and len(res.generation_entries) > 1 + evol_gens:
+        rescue_thetas = [e.theta.tolist() for e in res.generation_entries[-1]]
+    return res, events, children_thetas, rescue_thetas
+
+
 def _directions_and_neighbors(values):
     from industrytslib.core.decision_agents.decision_agents_seq.world_model.search_engines.pg_moead_iepsilon import (
         PGMOEADIEpsilonConfig,
@@ -183,6 +233,10 @@ def _directions_and_neighbors(values):
         preference_local_concentration=40.0, preference_local_seed=42,
         preference_weights=(0.5, 0.3, 0.2),
     ))
+    base_guided_global = build_reference_direction_lattice(n_obj=3, population_size=4, method='energy')
+    center = np.array([0.5, 0.3, 0.2], dtype=float)
+    center /= float(np.sum(center))
+    base_guided_local = np.random.default_rng(42).dirichlet(center * 40.0, size=2)
     guided_dirs = eng_guided._build_reference_directions(n_obj=3, population_size=6)
 
     return {
@@ -192,11 +246,13 @@ def _directions_and_neighbors(values):
             'preference_corners': [[0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.8, 0.1, 0.1]],
             'guided_global': 4, 'guided_local': 2, 'guided_concentration': 40.0, 'guided_seed': 42,
             'guided_weights': [0.5, 0.3, 0.2], 'sample_anchor': float(values[47]),
+            'base_energy_3d': eng3.tolist(),
+            'base_energy_4d': eng4.tolist(),
+            'base_guided_global': base_guided_global.tolist(),
+            'base_guided_local': base_guided_local.tolist(),
         },
         'outputs': {
             'uniform_truncated_3d': ref3.tolist(),
-            'energy_3d': eng3.tolist(),
-            'energy_4d': eng4.tolist(),
             'corners_dedup_dirs': corners_dirs.tolist(),
             'guided_dirs': guided_dirs.tolist(),
             'guided_sources': list(eng_guided._reference_direction_sources),
@@ -233,26 +289,31 @@ def _bootstrap_and_memory(values):
         )
 
     out = {'band_lower': lo_vec.tolist(), 'band_upper': hi_vec.tolist()}
+    draws = {}
     for mode in ('single_seed', 'cycle_seeds', 'theta_box'):
+        rec = _RecordingRng(np.random.default_rng(2026))
         thetas, _, _ = make(mode)._build_bootstrap_thetas(
             current_point=current, anchor_point=current, lower_bounds=lower, upper_bounds=upper,
             lower_vec=lo_vec, upper_vec=hi_vec, nominal_curve=None, reference_history_curve=None,
-            rolling_memory=None, memory_shift_steps=0, rng=np.random.default_rng(2026),
+            rolling_memory=None, memory_shift_steps=0, rng=rec,
         )
         out[f'{mode}_thetas'] = [t.tolist() for t in thetas]
+        draws[mode] = rec
 
     prev_anchor = current - 0.05
     mem_theta = param.encode_safe_template(anchor_point=prev_anchor, lower_bounds=lower, upper_bounds=upper)
+    mem_rec = _RecordingRng(np.random.default_rng(2026))
     mem_thetas, _, shifted_cnt = make('cycle_seeds')._build_bootstrap_thetas(
         current_point=current, anchor_point=current, lower_bounds=lower, upper_bounds=upper,
         lower_vec=lo_vec, upper_vec=hi_vec, nominal_curve=None, reference_history_curve=None,
         rolling_memory=[RollingMemoryEntry(theta=mem_theta, anchor_point=prev_anchor)],
-        memory_shift_steps=1, rng=np.random.default_rng(2026),
+        memory_shift_steps=1, rng=mem_rec,
     )
     out['memory_thetas'] = [t.tolist() for t in mem_thetas]
     out['shifted_memory_count'] = int(shifted_cnt)
 
-    shared = [np.asarray(t, dtype=float) for t in out['theta_box_thetas']]
+    shared_input = list(out['theta_box_thetas'])
+    shared = [np.asarray(t, dtype=float) for t in shared_input]
     res = make('single_seed').search(
         current_point=current, lower_bounds=lower, upper_bounds=upper,
         history_band_per_var=band, initial_thetas=shared, rng=np.random.default_rng(2026),
@@ -270,6 +331,11 @@ def _bootstrap_and_memory(values):
             'history_band_per_var': band.tolist(), 'prev_anchor': prev_anchor.tolist(),
             'memory_theta': mem_theta.tolist(), 'memory_shift_steps': 1, 'seed': 2026,
             'population_size': 6,
+            'single_seed_noise': draws['single_seed'].normal_draws,
+            'cycle_seeds_noise': draws['cycle_seeds'].normal_draws,
+            'theta_box_draws': draws['theta_box'].uniform_draws,
+            'memory_noise': mem_rec.normal_draws,
+            'shared_init_input': shared_input,
         },
         'outputs': out,
     }
@@ -283,9 +349,6 @@ def _replay_strict_dynamic(values):
 
     param = _parameterizer()
     current, lower, upper = _bounds_from_series(values)
-    events = []
-    seen_unique = set()
-
     cfg = PGMOEADIEpsilonConfig(
         population_size=6, generation_count=4, n_neighbors=2,
         prob_neighbor_mating=0.7, pbi_theta=5.0, mutation_scale=0.08,
@@ -297,30 +360,9 @@ def _replay_strict_dynamic(values):
     )
     engine = PGMOEADIEpsilonSearchEngine(
         parameterizer=param, evaluator=lambda c, d: _eval_curve(c, d), config=cfg)
-    # 拦截每代子问题交配事件（parent_b 选择）。
-    orig_select = engine._select_parent_b
-    sub_idx_box = [0]
-
-    def trace_select(*, representatives, neighborhood, rng):
-        use_nb = bool(rng.random() < float(engine.config.prob_neighbor_mating))
-        cands = neighborhood if use_nb else np.arange(len(representatives))
-        if use_nb:
-            engine._neighborhood_mating_count += 1
-        else:
-            engine._global_mating_count += 1
-        chosen = int(rng.choice(cands))
-        events.append([sub_idx_box[0] // 6, sub_idx_box[0] % 6, int(use_nb), chosen])
-        sub_idx_box[0] += 1
-        return representatives[chosen]
-
-    engine._select_parent_b = trace_select
-    res = engine.search(
-        current_point=current, lower_bounds=lower, upper_bounds=upper,
-        rng=np.random.default_rng(401),
-    )
-    engine._select_parent_b = orig_select
-    for entry in res.archive:
-        seen_unique.add(tuple(np.round(entry.theta, 12).tolist()))
+    res, events, children_thetas, _ = _trace_search(
+        engine, current=current, lower=lower, upper=upper, rng=np.random.default_rng(401), pop_size=6)
+    seen_unique = {tuple(np.round(entry.theta, 12).tolist()) for entry in res.archive}
     total_evals = len(res.archive)
     unique_count = len(seen_unique)
     pool = res.acceptable_archive or res.generation_entries[-1]
@@ -331,14 +373,14 @@ def _replay_strict_dynamic(values):
             'seed': 401, 'population_size': 6, 'generation_count': 4, 'n_neighbors': 2,
             'prob_neighbor_mating': 0.7, 'pbi_theta': 5.0, 'mutation_scale': 0.08,
             'preference_weights': [0.4, 0.4, 0.2], 'reference_direction_method': 'energy',
-        },
-        'outputs': {
             'reference_directions': res.reference_directions.tolist(),
-            'neighbor_index': [arr.tolist() for arr in engine._build_neighbor_index(res.reference_directions, 2)],
             'bootstrap_thetas': [e.theta.tolist() for e in res.generation_entries[0]],
             'bootstrap_template_types': list(res.bootstrap_template_types),
             'evolution_events': events,
-            'children_thetas': [[e.theta.tolist() for e in gen] for gen in res.evaluation_entries[1:]],
+            'children_thetas': children_thetas,
+        },
+        'outputs': {
+            'neighbor_index': [arr.tolist() for arr in engine._build_neighbor_index(res.reference_directions, 2)],
             'children_objectives': [[e.evaluation.objectives.tolist() for e in gen] for gen in res.evaluation_entries[1:]],
             'children_cv': [[float(e.evaluation.cv) for e in gen] for gen in res.evaluation_entries[1:]],
             'epsilon_trace': [float(v) for v in res.epsilon_trace],
@@ -387,11 +429,10 @@ def _replay_schedules_tiebreak_rescue(values):
                 reference_direction_method='energy',
             ),
         )
-        return eng.search(current_point=current, lower_bounds=lower, upper_bounds=upper,
-                          rng=np.random.default_rng(402))
+        return _trace_search(eng, current=current, lower=lower, upper=upper, rng=np.random.default_rng(402), pop_size=6)
 
-    fixed_res = run_sched('fixed')
-    zero_res = run_sched('zero')
+    fixed_res, fixed_events, fixed_children, _ = run_sched('fixed')
+    zero_res, _, _, _ = run_sched('zero')
 
     # PBI 同分叠加 stability_tie_break 必触发。
     call_idx = [0]
@@ -415,8 +456,8 @@ def _replay_schedules_tiebreak_rescue(values):
             objective_count=3, reference_direction_method='energy',
         ),
     )
-    tie_res = tie_eng.search(current_point=current, lower_bounds=lower, upper_bounds=upper,
-                             rng=np.random.default_rng(403))
+    tie_res, tie_events, tie_children, _ = _trace_search(
+        tie_eng, current=current, lower=lower, upper=upper, rng=np.random.default_rng(403), pop_size=6)
 
     # 全无可接受解触发救援，但救援仍无合格解，返回诊断。
     rescue_eng = PGMOEADIEpsilonSearchEngine(
@@ -429,12 +470,32 @@ def _replay_schedules_tiebreak_rescue(values):
             objective_count=3, reference_direction_method='energy',
         ),
     )
-    rescue_res = rescue_eng.search(current_point=current, lower_bounds=lower, upper_bounds=upper,
-                                   rng=np.random.default_rng(404))
+    rescue_res, rescue_events, rescue_children, rescue_trials = _trace_search(
+        rescue_eng, current=current, lower=lower, upper=upper, rng=np.random.default_rng(404), pop_size=4)
+
     return {
         'inputs': {
             'current_point': current.tolist(), 'lower_bounds': lower.tolist(), 'upper_bounds': upper.tolist(),
             'seeds': [402, 403, 404], 'pbi_tie_tolerance': 1e-6, 'rescue_trials': 3,
+            'fixed_zero': {
+                'reference_directions': fixed_res.reference_directions.tolist(),
+                'bootstrap_thetas': [e.theta.tolist() for e in fixed_res.generation_entries[0]],
+                'evolution_events': fixed_events,
+                'children_thetas': fixed_children,
+            },
+            'tiebreak': {
+                'reference_directions': tie_res.reference_directions.tolist(),
+                'bootstrap_thetas': [e.theta.tolist() for e in tie_res.generation_entries[0]],
+                'evolution_events': tie_events,
+                'children_thetas': tie_children,
+            },
+            'rescue': {
+                'reference_directions': rescue_res.reference_directions.tolist(),
+                'bootstrap_thetas': [e.theta.tolist() for e in rescue_res.generation_entries[0]],
+                'evolution_events': rescue_events,
+                'children_thetas': rescue_children,
+                'rescue_trial_thetas': rescue_trials,
+            },
         },
         'outputs': {
             'fixed_epsilon_trace': [float(v) for v in fixed_res.epsilon_trace],

@@ -300,7 +300,7 @@ def _axis(key, x):
         if key == _CNN1D:
             long_x = torch.cat([x_use, x_use[:, :2, :]], dim=1)
             bn_model = _build(canonical, config, _SEED).train()
-            train_logits = _forward(bn_model, key, x_use)
+            train_logits, train_drop_masks = _capture_drop_draws(bn_model, _CNN1D, x_use)
             bn_buffers = _state_buffers(bn_model)
             eval_logits = _forward(bn_model.eval(), key, x_use)
             extra.update(
@@ -310,7 +310,7 @@ def _axis(key, x):
                 eval_mode_logits=eval_logits.tolist(),
                 bn_buffers_after_train=bn_buffers,
             )
-            axis_inputs = {'long_x': long_x.tolist()}
+            axis_inputs = {'long_x': long_x.tolist(), 'train_dropout_masks': train_drop_masks}
         elif key == _FTCN:
             first_block = model.tcn[0]
             extra.update(
@@ -379,7 +379,7 @@ def _cnn_random_state(x):
         lstm_seq, (lstm_h, lstm_c) = model.lstm(conv_out, (h0, c0))
         repeat_fixed = model.dropout(model.fc(lstm_seq))[:, -1, :]
         torch.random.default_generator.manual_seed(1702)
-        eval_pred_alt, _, _, _ = _capture_cnn_draws(model, x)
+        eval_pred_alt, alt_h0, alt_c0, _ = _capture_cnn_draws(model, x)
     model.train()
     torch.random.default_generator.manual_seed(1703)
     train_pred, tr_h0, tr_c0, drop_masks = _capture_cnn_draws(model, x)
@@ -388,6 +388,7 @@ def _cnn_random_state(x):
             'name': 'CNN', 'config': config, 'seed': _SEED, 'weights': _state_all(model),
             'x': x.tolist(),
             'eval_initial_state': {'hidden': h0.tolist(), 'cell': c0.tolist()},
+            'alt_initial_state': {'hidden': alt_h0.tolist(), 'cell': alt_c0.tolist()},
             'train_initial_state': {'hidden': tr_h0.tolist(), 'cell': tr_c0.tolist()},
             'dropout_masks': drop_masks,
         },
