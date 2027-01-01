@@ -403,18 +403,28 @@ impl FusionModel {
         // encode_fusion_safetensors 同时持有 BTreeMap<String, RawTensor> 与 serialize 输出 Vec<u8>
         let weights_est = weights_payload.saturating_mul(2);
         let cfg_val = self.config_json()?;
-        let cfg_est = cfg_val
-            .to_string()
-            .len()
-            .saturating_mul(2)
-            .saturating_add(256);
+        struct ByteCounter(usize);
+        impl Write for ByteCounter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &cfg_val)
+            .map_err(|_| FusionError::from(invalid("structure", "结构 JSON 序列化失败")))?;
+        let cfg_est = counter.0.saturating_mul(2).saturating_add(256);
         let manifest_est = cols
             .iter()
             .fold(1024usize, |acc, c| {
-                acc.saturating_add(c.len().saturating_add(4))
+                acc.saturating_add(c.len().saturating_mul(6))
+                    .saturating_add(std::mem::size_of::<Value>())
             })
-            .saturating_add(pkg_id.len().saturating_mul(2))
-            .saturating_add(self.id().len().saturating_mul(2));
+            .saturating_add(pkg_id.len().saturating_mul(6))
+            .saturating_add(self.id().len().saturating_mul(6));
         let _save_permit = match ctx {
             Some(ctx) => Some(
                 ctx.reserve(
