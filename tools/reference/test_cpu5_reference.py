@@ -42,6 +42,45 @@ class Cpu5CasebookTest(unittest.TestCase):
         finally:
             casebook_cpu5.IDS = old_ids
 
+    def test_cpu5_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU5_TICKETS, evaluate, expected_records
+
+        root = ROOT / 'evidence'
+        book = load(root / 'rules/4.0.1-cpu-5.json')
+        self.assertEqual(set(CPU5_TICKETS), {27})
+        self.assertEqual(len(expected_records(root, 27)), 42)
+        stamp = datetime.now(UTC).isoformat()
+
+        name = 'time_series:fusion:WaFiNetControlOnly'
+        ref = load(root / 'references/27.json')['items'][name]['contract']
+        ok_st, ok_err = evaluate(
+            book, name, 'contract', 'synthetic', ref,
+            deepcopy(ref['outputs']), stamp, issue=27, task='soft_sensor',
+        )
+        self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
+        bad_exact = deepcopy(ref['outputs'])
+        bad_exact['omitted_vs_orig_max_diff'] = 1e-6
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_exact, stamp, issue=27, task='soft_sensor')[0],
+            'failed',
+        )
+        bad_num = deepcopy(ref['outputs'])
+        bad_num['output_orig'][0][0][0] += 1e-2
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_num, stamp, issue=27, task='soft_sensor')[0],
+            'failed',
+        )
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     deepcopy(ref['outputs']), book['approval']['date'], issue=27, task='soft_sensor')[0],
+            'difference_only',
+        )
+
     @unittest.skipUnless(HAS_TORCH, 'requires torch in fixed reference env')
     def test_generated_pack_contracts_and_causality(self):
         items = fusion.generate(synthetic())

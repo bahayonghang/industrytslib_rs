@@ -27,6 +27,10 @@ frequency = [
     "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/frequency",
     "dep:tempfile",
 ]
+fusion = [
+    "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/fusion",
+    "dep:tempfile",
+]
 future-cv = [
     "recurrent", "attention",
 ]

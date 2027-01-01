@@ -2,7 +2,12 @@
 
 #[cfg(feature = "attention")]
 pub mod attention;
-#[cfg(any(feature = "attention", feature = "conv", feature = "frequency"))]
+#[cfg(any(
+    feature = "attention",
+    feature = "conv",
+    feature = "frequency",
+    feature = "fusion"
+))]
 pub mod batch_norm;
 #[cfg(feature = "conv")]
 pub mod conv;
@@ -10,8 +15,12 @@ pub mod conv;
 pub mod decomposition;
 #[cfg(feature = "frequency")]
 pub mod frequency;
+#[cfg(feature = "fusion")]
+pub mod fusion;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
+#[cfg(any(feature = "frequency", feature = "fusion"))]
+pub mod wavelet_filters;
 
 use its_core::{Error, MemoryPermit, RunContext};
 use serde::{Deserialize, Serialize};
