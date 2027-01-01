@@ -73,7 +73,7 @@ def build(build_path, numbers=None):
     cargo, env = compiler_tools(build_path)
     selected = tuple(P1_TICKETS if numbers is None else numbers)
     command = [cargo, 'build', '--release', '--locked', '--no-default-features',
-               '--target', target, '--target-dir', str(target_dir(tool)), '--examples',
+               '--target', target, '--target-dir', str(target_dir(tool)),
                '--message-format=json-render-diagnostics']
     # 按特性分次构建，避免 DLinear 把 Candle 带进扫描，或让 Ridge 链接神经网络。
     groups = {}
@@ -85,6 +85,9 @@ def build(build_path, numbers=None):
         options = ['-p', package]
         for feature in features:
             options.extend(['--features', f'{package}/{feature}'])
+        # 逐个显式传 --example，防止高特性集合（如 mamba,multiscale-mamba）重建并覆盖已登记的低特性同名示例。
+        for example_name in sorted(targets):
+            options.extend(['--example', example_name])
         messages = subprocess.check_output(command + options, cwd=ROOT, env=env)
         for line in messages.splitlines():
             message = json.loads(line)
