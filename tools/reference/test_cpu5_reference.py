@@ -13,18 +13,18 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu5CasebookTest(unittest.TestCase):
-    def test_version_and_approval_manifest(self):
+    def test_version_and_pending_approval(self):
         from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu5.VERSION, '4.0.1-cpu-5')
-        self.assertIsNotNone(casebook_cpu5.APPROVAL)
+        self.assertIsNone(casebook_cpu5.APPROVAL)
         self.assertEqual(set(casebook_cpu5.GENERATORS), {27})
         self.assertEqual(len(casebook_cpu5.IDS[27]), 4)
         book = load(ROOT / 'evidence/rules/4.0.1-cpu-5.json')
         self.assertEqual(book['version'], '4.0.1-cpu-5')
         self.assertEqual(set(book['tickets']), {'27'})
-        self.assertEqual(book['approval'], casebook_cpu5.APPROVAL)
-        self.assertIsNotNone(_approved_at(book))
+        self.assertIsNone(book['approval'])
+        self.assertIsNone(_approved_at(book))
 
     def test_rejects_unregistered_output_and_reused_yangquan_input(self):
         sample = {'m': {'b': {'inputs': {'x': [1.0]}, 'outputs': {'y': [2.0]}}}}
@@ -56,6 +56,13 @@ class Cpu5CasebookTest(unittest.TestCase):
 
         name = 'time_series:fusion:WaFiNetControlOnly'
         ref = load(root / 'references/27.json')['items'][name]['contract']
+        if casebook_cpu5.APPROVAL is None:
+            self.assertEqual(
+                evaluate(book, name, 'contract', 'synthetic', ref,
+                         deepcopy(ref['outputs']), stamp, issue=27, task='soft_sensor')[0],
+                'difference_only',
+            )
+            return
         ok_st, ok_err = evaluate(
             book, name, 'contract', 'synthetic', ref,
             deepcopy(ref['outputs']), stamp, issue=27, task='soft_sensor',
@@ -97,13 +104,21 @@ class Cpu5CasebookTest(unittest.TestCase):
         self.assertTrue(oa['variants']['outputs']['mixer_delta_grad_reachable'])
         self.assertEqual(oa['minute_trace']['outputs']['future_rewrite_max_diff'], 0.0)
         self.assertGreater(oa['minute_trace']['outputs']['delayed_assay_effect'], 1e-6)
+        import math
+        fused_row = oa['contract']['outputs']['fused_representation'][0]
+        fn = math.sqrt(sum(v * v for v in fused_row))
+        ov_row = oa['contract']['outputs']['state_overlap_embedding'][0]
+        self.assertGreater(max(abs(a - b / fn) for a, b in zip(ov_row, fused_row)), 1e-4)
+        self.assertEqual(oa['train_401']['inputs']['adam_eps'], 1e-8)
 
         wf = items['time_series:fusion:WaFiNet']
+        self.assertEqual(wf['train_401']['inputs']['adam_eps'], 1e-5)
         self.assertTrue(wf['contract']['outputs']['backward_reachable'])
         self.assertEqual(wf['minute_trace']['outputs']['future_rewrite_max_diff'], 0.0)
         self.assertGreater(wf['minute_trace']['outputs']['delayed_assay_effect'], 1e-6)
 
         wc = items['time_series:fusion:WaFiNetControlOnly']
+        self.assertEqual(wc['train_401']['inputs']['adam_eps'], 1e-5)
         self.assertEqual(wc['contract']['outputs']['omitted_vs_orig_max_diff'], 0.0)
         self.assertEqual(wc['contract']['outputs']['perturbed_vs_orig_max_diff'], 0.0)
         self.assertGreater(wc['contract']['outputs']['control_sensitivity'], 1e-6)
@@ -112,6 +127,7 @@ class Cpu5CasebookTest(unittest.TestCase):
         self.assertEqual(wc['minute_trace']['outputs']['delayed_assay_max_diff'], 0.0)
 
         w2 = items['time_series:fusion:WaFiNetV2']
+        self.assertEqual(w2['train_401']['inputs']['adam_eps'], 1e-8)
         self.assertEqual(w2['contract']['outputs']['equiv_wafinet_max_diff'], 0.0)
         self.assertTrue(w2['contract']['outputs']['const_channel_all_finite'])
         self.assertEqual(w2['contract']['outputs']['invalid_norm_type_error'], 'ValueError')

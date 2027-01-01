@@ -540,7 +540,8 @@ def _run_train_branch(name: str, series: list[float], config: dict, seed: int, s
     test_idx = [24, 26, 28, 30]
     model = _build_model(name, config, seed)
     init_sha = _weights_sha256(model)
-    opt = torch.optim.Adam(model.parameters(), lr=_LR, eps=_ADAM_EPS)
+    adam_eps = 1e-5 if name in (_WAFINET, _WAFINET_CTRL) else _ADAM_EPS
+    opt = torch.optim.Adam(model.parameters(), lr=_LR, eps=adam_eps)
     loss_fn = torch.nn.MSELoss()
 
     def _call(m, x_t, q_t, qm_t, qa_t):
@@ -670,7 +671,7 @@ def _run_train_branch(name: str, series: list[float], config: dict, seed: int, s
         'epochs': _EPOCHS,
         'batch_size': _BATCH,
         'lr': _LR,
-        'adam_eps': _ADAM_EPS,
+        'adam_eps': adam_eps,
         'optimizer': 'adam',
         'missing_key': missing_key,
     }
@@ -726,11 +727,17 @@ def _oamnet_branches(series: list[float]) -> dict:
     qa = torch.tensor(qa_l, dtype=torch.float32)
 
     captured = {}
-    h = m.overlap_head.register_forward_hook(lambda _mod, inp, _out: captured.setdefault('overlap_in', inp[0]))
+
+    def _capture_overlap(_mod, inp, _out):
+        captured.setdefault('overlap_in', inp[0])
+
+    h = m.overlap_head.register_forward_hook(_capture_overlap)
     aux = m(xc, qv, qm, qa, return_aux=True)
     h.remove()
     _assert_norm_away_from_zero('OAMNet/overlap_head_in', captured['overlap_in'])
     _assert_finite('OAMNet/mean', aux.mean)
+    fused_unit = torch.nn.functional.normalize(aux.fused_representation.detach(), dim=-1)
+    assert float((aux.state_overlap_embedding.detach() - fused_unit).abs().max().item()) > 1e-4, 'overlap_head hook污染未消除'
     loss = aux.mean.sum() + 0.1 * aux.log_variance.sum()
     loss.backward()
     ig_c = xc.grad.detach()
