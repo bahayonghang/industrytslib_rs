@@ -30,8 +30,8 @@ its-opt = { workspace = true, optional = true }
 its-data = { workspace = true, optional = true }
 its-dataset = { workspace = true, optional = true }
 its-preprocess = { workspace = true, optional = true }
-its-models = { workspace = true, features = ["ridge", "dlinear", "recurrent", "attention", "conv", "future-cv", "regression", "ensemble"], optional = true }
-its-train = { workspace = true, features = ["dlinear", "recurrent", "attention", "conv", "future-cv"], optional = true }
+its-models = { workspace = true, features = ["ridge", "dlinear", "recurrent", "attention", "conv", "future-cv", "frequency", "regression", "ensemble"], optional = true }
+its-train = { workspace = true, features = ["dlinear", "recurrent", "attention", "conv", "future-cv", "frequency"], optional = true }
 its-decision = { workspace = true, features = ["ridge", "pg-moead"], optional = true }
 candle-core = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

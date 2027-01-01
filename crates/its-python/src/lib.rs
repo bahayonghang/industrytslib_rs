@@ -5,6 +5,7 @@ mod buffer;
 mod context;
 mod cpu2;
 mod cpu3;
+mod cpu4;
 mod dataset;
 mod dlinear;
 mod errors;
@@ -42,5 +43,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     ridge::register(m)?;
     dlinear::register(m)?;
     cpu2::register(m)?;
-    cpu3::register(m)
+    cpu3::register(m)?;
+    cpu4::register(m)
 }
