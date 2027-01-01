@@ -307,7 +307,8 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from casebook_cpu4 import VERSION as CPU4_VERSION
     from casebook_cpu5 import VERSION as CPU5_VERSION
     from casebook_cpu6 import VERSION as CPU6_VERSION
-    from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
+    from casebook_cpu7 import VERSION as CPU7_VERSION
+    from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
@@ -318,14 +319,16 @@ def verify(path, ids, controlled=None, *, frozen=None):
     cpu4 = number in CPU4_TICKETS
     cpu5 = number in CPU5_TICKETS
     cpu6 = number in CPU6_TICKETS
+    cpu7 = number in CPU7_TICKETS
     native = number in TICKETS
     service = number in CAPTURE_ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
-    if cpu2 or cpu3 or cpu4 or cpu5 or cpu6:
+    if cpu2 or cpu3 or cpu4 or cpu5 or cpu6 or cpu7:
         version = (
-            CPU6_VERSION if cpu6
+            CPU7_VERSION if cpu7
+            else CPU6_VERSION if cpu6
             else CPU5_VERSION if cpu5
             else CPU4_VERSION if cpu4
             else CPU3_VERSION if cpu3

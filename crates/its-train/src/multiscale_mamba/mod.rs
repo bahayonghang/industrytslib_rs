@@ -246,29 +246,25 @@ pub(crate) fn check_st_moe_block(
         .gate
         .forward(&ov_x, true, Some(&ov_rp))
         .map_err(|e| ms_c_err(origin, "ov_gate", e))?;
-    let (db, dn, ne, cap) = ov_gate
-        .dispatch
-        .dims4()
-        .map_err(|e| ms_c_err(origin, "ov_disp", e))?;
-    let d_vals = ov_gate
+    // 对齐上游 st_moe.py:530 与 int(disp.sum(...))：先按 f32 沿 (0, 1, 3) 累加，再截断为整数。
+    let ov_sums = ov_gate
         .dispatch
         .detach()
-        .contiguous()
-        .and_then(|t| t.flatten_all())
+        .sum(3)
+        .and_then(|t| t.sum(1))
+        .and_then(|t| t.sum(0))
         .and_then(|t| t.to_vec1::<f32>())
         .map_err(|e| ms_c_err(origin, "ov_disp", e))?;
-    let mut ov_counts = vec![0u64; ne];
-    for b_idx in 0..db {
-        for n_idx in 0..dn {
-            for e in 0..ne {
-                let base = (((b_idx * dn + n_idx) * ne) + e) * cap;
-                for c_idx in 0..cap {
-                    ov_counts[e] += d_vals[base + c_idx].round() as u64;
-                }
-            }
-        }
-    }
-    let ov_dropped = (ov_len as u64).saturating_sub(ov_counts[0]);
+    let first_sum = *ov_sums.first().ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::Tensor,
+            "ov_disp",
+            origin,
+            "overflow dispatch 张量专家维度为空",
+        )
+    })?;
+    let ov_counts: Vec<u64> = ov_sums.iter().map(|&v| v.max(0.0) as u64).collect();
+    let ov_dropped = ((ov_len as f64) - (first_sum as f64)).max(0.0) as u64;
 
     let mut tie_block = moe_block.clone();
     tie_block.moe.gate.to_gates_weight =

@@ -2,8 +2,6 @@
 
 use candle_core::{Result, Tensor};
 
-use crate::tensor_ops::var_along_dim;
-
 #[derive(Clone, Debug)]
 pub struct RevinStats {
     pub anchor: Tensor,
@@ -21,7 +19,7 @@ pub struct RevIN {
 
 impl RevIN {
     pub fn norm(&self, x: &Tensor) -> Result<(Tensor, RevinStats)> {
-        let (_, seq_len, features) = x.dims3()?;
+        let (batch, seq_len, features) = x.dims3()?;
         if seq_len == 0 {
             candle_core::bail!("RevIN 输入序列长度不能为 0");
         }
@@ -31,16 +29,34 @@ impl RevIN {
                 self.num_features
             );
         }
+        // 在 f64 中累加已 detach 的统计量，避免常量窗口经 sqrt(eps) 放大 f32 累加舍入误差。
+        let x_rows = x.detach().contiguous()?.to_vec3::<f32>()?;
+        let n_f64 = seq_len as f64;
+        let mut mean_vals = vec![0.0_f32; batch * features];
+        let mut stdev_vals = vec![0.0_f32; batch * features];
+        for b in 0..batch {
+            for f in 0..features {
+                let mut sum = 0.0_f64;
+                for row in &x_rows[b] {
+                    sum += row[f] as f64;
+                }
+                let mean = sum / n_f64;
+                let mut var_sum = 0.0_f64;
+                for row in &x_rows[b] {
+                    let d = (row[f] as f64) - mean;
+                    var_sum += d * d;
+                }
+                let var = var_sum / n_f64;
+                mean_vals[b * features + f] = mean as f32;
+                stdev_vals[b * features + f] = (var + self.eps).sqrt() as f32;
+            }
+        }
         let anchor = if self.subtract_last {
-            x.narrow(1, seq_len - 1, 1)?
+            x.narrow(1, seq_len - 1, 1)?.detach()
         } else {
-            let denom_n = Tensor::full(seq_len as f32, (1, 1, 1), x.device())?;
-            x.sum_keepdim(1)?.broadcast_div(&denom_n)?.detach()
+            Tensor::from_vec(mean_vals, (batch, 1, features), x.device())?
         };
-        let stdev = var_along_dim(x, 1, false)?
-            .affine(1.0, self.eps)?
-            .sqrt()?
-            .detach();
+        let stdev = Tensor::from_vec(stdev_vals, (batch, 1, features), x.device())?;
         let mut y = x.broadcast_sub(&anchor)?.broadcast_div(&stdev)?;
         if let (Some(w), Some(b)) = (&self.affine_weight, &self.affine_bias) {
             let ws = w.reshape((1, 1, features))?;
