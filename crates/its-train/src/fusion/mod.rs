@@ -858,14 +858,15 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
     let test_idx = parse_usize_vec(require_obj_field(inputs, "test_idx", id)?, "test_idx", id)?;
     let est_win = values
         .len()
-        .saturating_sub(seq_len.saturating_add(pred_len));
+        .saturating_sub(seq_len.saturating_add(pred_len))
+        .saturating_add(1);
     let est_row_elems = seq_len
         .saturating_mul(control_dim)
         .saturating_add(quality_dim.saturating_mul(3))
         .saturating_add(pred_len.saturating_mul(out_dim));
     let est_bytes = values
         .len()
-        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_mul(std::mem::size_of::<f64>().saturating_mul(2))
         .saturating_add(
             train_idx
                 .len()
@@ -1334,22 +1335,32 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
                 ),
         )
         .map_err(FusionError::from)?;
-    let assays_base = parse_assays(
-        require_obj_field(inputs, "assays_base", id)?,
-        "assays_base",
-        id,
-    )?;
-    let assays_rw = parse_assays(
-        require_obj_field(inputs, "assays_future_rewritten", id)?,
-        "assays_future_rewritten",
-        id,
-    )?;
-    let assays_dl = parse_assays(
-        require_obj_field(inputs, "assays_delayed", id)?,
-        "assays_delayed",
-        id,
-    )?;
-
+    let cutoff_count = timestamps_ms.iter().filter(|&&t| t <= cutoff_ms).count();
+    if cutoff_count == 0 {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "cutoff_ms",
+            id,
+            "cutoff_ms 早于全部 timestamps_ms，无法执行因果前缀比对",
+        ));
+    }
+    let assays_base_val = require_obj_field(inputs, "assays_base", id)?;
+    let assays_rw_val = require_obj_field(inputs, "assays_future_rewritten", id)?;
+    let assays_dl_val = require_obj_field(inputs, "assays_delayed", id)?;
+    let raw_assay_count = [assays_base_val, assays_rw_val, assays_dl_val]
+        .into_iter()
+        .try_fold(0usize, |acc, v| {
+            v.as_array()
+                .map(|a| acc.saturating_add(a.len()))
+                .ok_or_else(|| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidInput,
+                        "assays",
+                        id,
+                        "期望化验记录数组",
+                    )
+                })
+        })?;
     let mut model = init_model(id, cfg_json, seed, &spec)?;
     let (quality_dim, max_age) = match &model {
         FusionModel::OAMNet(m) => (m.config.quality_dim, m.config.max_quality_age_minutes),
@@ -1357,6 +1368,23 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         FusionModel::WaFiNetControlOnly(m) => (m.config.quality_input_size, 180.0),
         FusionModel::WaFiNetV2(m) => (m.config.quality_input_size, 180.0),
     };
+    let res_cell_bytes = std::mem::size_of::<f32>()
+        .saturating_mul(5)
+        .saturating_add(std::mem::size_of::<f64>())
+        .saturating_add(std::mem::size_of::<Option<i64>>());
+    let pre_assays_bytes = raw_assay_count
+        .saturating_mul(std::mem::size_of::<AssayRecord>().saturating_mul(2))
+        .saturating_add(
+            timestamps_ms
+                .len()
+                .saturating_mul(quality_dim)
+                .saturating_mul(res_cell_bytes)
+                .saturating_mul(3),
+        );
+    let _assays_permit = ctx.reserve(pre_assays_bytes).map_err(FusionError::from)?;
+    let assays_base = parse_assays(assays_base_val, "assays_base", id)?;
+    let assays_rw = parse_assays(assays_rw_val, "assays_future_rewritten", id)?;
+    let assays_dl = parse_assays(assays_dl_val, "assays_delayed", id)?;
     let probe_idx = timestamps_ms
         .iter()
         .position(|&t| t == probe_time_ms)
@@ -1381,24 +1409,6 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         Ok::<_, FusionError>((out, res))
     };
 
-    let cutoff_count = timestamps_ms.iter().filter(|&&t| t <= cutoff_ms).count();
-    if cutoff_count == 0 {
-        return Err(FusionError::new(
-            FusionErrorKind::InvalidInput,
-            "cutoff_ms",
-            id,
-            "cutoff_ms 早于全部 timestamps_ms，无法执行因果前缀比对",
-        ));
-    }
-    let _assays_permit = ctx
-        .reserve(
-            assays_base
-                .len()
-                .saturating_add(assays_rw.len())
-                .saturating_add(assays_dl.len())
-                .saturating_mul(std::mem::size_of::<AssayRecord>()),
-        )
-        .map_err(FusionError::from)?;
     let (preds, res_base) = eval_assays(&assays_base)?;
     let (preds_rw, _res_rw) = eval_assays(&assays_rw)?;
     let (preds_dl, res_dl) = eval_assays(&assays_dl)?;

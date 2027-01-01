@@ -386,7 +386,7 @@ impl FusionModel {
             FusionError::new(FusionErrorKind::Io, "directory", self.id(), e.to_string())
         })?;
         let dir = temporary.path();
-        let weights_est = self
+        let weights_payload = self
             .named_parameters()
             .into_iter()
             .chain(self.f32_buffers())
@@ -400,18 +400,33 @@ impl FusionModel {
                     .saturating_add(k.len().saturating_mul(2))
                     .saturating_add(128)
             }));
-        let _weights_permit = match ctx {
-            Some(ctx) => Some(ctx.reserve(weights_est).map_err(FusionError::from)?),
-            None => None,
-        };
-        let struct_est = cols
+        // encode_fusion_safetensors 同时持有 BTreeMap<String, RawTensor> 与 serialize 输出 Vec<u8>
+        let weights_est = weights_payload.saturating_mul(2);
+        let cfg_val = self.config_json()?;
+        let cfg_est = cfg_val
+            .to_string()
+            .len()
+            .saturating_mul(2)
+            .saturating_add(256);
+        let manifest_est = cols
             .iter()
-            .fold(512usize, |acc, c| acc.saturating_add(c.len()));
-        let _struct_permit = match ctx {
-            Some(ctx) => Some(ctx.reserve(struct_est).map_err(FusionError::from)?),
+            .fold(1024usize, |acc, c| {
+                acc.saturating_add(c.len().saturating_add(4))
+            })
+            .saturating_add(pkg_id.len().saturating_mul(2))
+            .saturating_add(self.id().len().saturating_mul(2));
+        let _save_permit = match ctx {
+            Some(ctx) => Some(
+                ctx.reserve(
+                    weights_est
+                        .saturating_add(cfg_est)
+                        .saturating_add(manifest_est),
+                )
+                .map_err(FusionError::from)?,
+            ),
             None => None,
         };
-        let struct_bytes = serde_json::to_vec(&self.config_json()?)
+        let struct_bytes = serde_json::to_vec(&cfg_val)
             .map_err(|_| FusionError::from(invalid("structure", "结构 JSON 序列化失败")))?;
         let structure =
             write_file(dir, "structure.json", &struct_bytes).map_err(FusionError::from)?;
