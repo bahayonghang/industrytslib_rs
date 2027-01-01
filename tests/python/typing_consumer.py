@@ -18,6 +18,7 @@ from industrytslib_rs import (
     run_conv,
     run_ensemble,
     run_frequency,
+    run_fusion,
     run_future_cv,
     run_monitoring,
     run_pg_moead,
@@ -83,3 +84,5 @@ def consume(
     assert_type(run_pg_moead({}, token=token), dict[str, Any])
     assert_type(run_frequency({}, token=token), dict[str, Any])
     assert_type(run_frequency("{}", token=token), dict[str, Any])
+    assert_type(run_fusion({}, token=token), dict[str, Any])
+    assert_type(run_fusion("{}", token=token), dict[str, Any])
