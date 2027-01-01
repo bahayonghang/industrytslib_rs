@@ -12,6 +12,7 @@ recurrent = ["dep:candle-core"]
 attention = ["dep:candle-core"]
 conv = ["recurrent"]
 frequency = ["dep:candle-core"]
+fusion = ["dep:candle-core"]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }

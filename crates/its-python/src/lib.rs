@@ -6,6 +6,7 @@ mod context;
 mod cpu2;
 mod cpu3;
 mod cpu4;
+mod cpu5;
 mod dataset;
 mod dlinear;
 mod errors;
@@ -44,5 +45,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     dlinear::register(m)?;
     cpu2::register(m)?;
     cpu3::register(m)?;
-    cpu4::register(m)
+    cpu4::register(m)?;
+    cpu5::register(m)
 }

@@ -17,6 +17,8 @@ pub mod dlinear;
 pub mod ensemble;
 #[cfg(feature = "frequency")]
 pub mod frequency;
+#[cfg(feature = "fusion")]
+pub mod fusion;
 #[cfg(feature = "future-cv")]
 pub mod future_cv;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]

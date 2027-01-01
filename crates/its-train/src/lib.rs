@@ -8,6 +8,8 @@ pub mod conv;
 pub mod dlinear;
 #[cfg(feature = "frequency")]
 pub mod frequency;
+#[cfg(feature = "fusion")]
+pub mod fusion;
 #[cfg(feature = "future-cv")]
 pub mod future_cv;
 #[cfg(feature = "recurrent")]

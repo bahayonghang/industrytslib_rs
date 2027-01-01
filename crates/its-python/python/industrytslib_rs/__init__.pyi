@@ -19,6 +19,9 @@ from .cpu3 import (
 from .cpu4 import (
     run_frequency as run_frequency,
 )
+from .cpu5 import (
+    run_fusion as run_fusion,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess
