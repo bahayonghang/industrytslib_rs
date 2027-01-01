@@ -195,3 +195,48 @@ fn causal_quality_resolution_respects_available_time_and_tie_breakers() {
     assert_eq!(res.values[2][0], 99.0_f32);
     assert_eq!(res.ages_min[0], vec![180.0, 180.0]);
 }
+
+#[test]
+fn oamnet_delta_temporal_mixer_forward_and_backward() {
+    let spec = InitSpec::default();
+    let cfg: OAMNetConfig = serde_json::from_value(serde_json::json!({
+        "seq_len": 12,
+        "control_dim": 4,
+        "quality_dim": 3,
+        "d_model": 16,
+        "n_heads": 4,
+        "d_ff": 32,
+        "dropout": 0.0,
+        "temporal_mixer": "delta",
+        "temporal_hidden_dim": 16,
+        "temporal_heads": 4
+    }))
+    .unwrap();
+    let model = OAMNet::from_init_spec(cfg, 436, &spec).unwrap();
+    let dev = Device::Cpu;
+    let xc = candle_core::Var::from_tensor(
+        &Tensor::from_vec(
+            (0..96)
+                .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+                .collect::<Vec<_>>(),
+            (2, 12, 4),
+            &dev,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let qv = Tensor::from_vec(vec![0.4_f32, 0.2, -0.3, 0.1, 0.5, -0.1], (2, 3), &dev).unwrap();
+    let qm = Tensor::from_vec(vec![1.0_f32, 0.5, 1.0, 1.0, 1.0, 0.0], (2, 3), &dev).unwrap();
+    let qa =
+        Tensor::from_vec(vec![15.0_f32, 90.0, 170.0, 30.0, 45.0, 220.0], (2, 3), &dev).unwrap();
+    let out = model.forward(xc.as_tensor(), &qv, &qm, &qa).unwrap();
+    let grads = out.mean.sum_all().unwrap().backward().unwrap();
+    let gx = grads
+        .get(xc.as_tensor())
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    assert!(gx.iter().all(|v| v.is_finite()) && gx.iter().any(|&v| v.abs() > 1e-6));
+}

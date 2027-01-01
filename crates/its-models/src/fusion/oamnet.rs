@@ -1403,20 +1403,24 @@ impl DeltaTemporalEncoder {
             let key = keys
                 .narrow(1, step, 1)
                 .and_then(|t| t.squeeze(1))
+                .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_k_step", e))?;
             let val = values
                 .narrow(1, step, 1)
                 .and_then(|t| t.squeeze(1))
+                .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_v_step", e))?;
             let b_step = beta
                 .narrow(1, step, 1)
                 .and_then(|t| t.squeeze(1))
                 .and_then(|t| t.unsqueeze(D::Minus1))
+                .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_b_step", e))?;
             let dec_step = decay
                 .narrow(1, step, 1)
                 .and_then(|t| t.squeeze(1))
                 .and_then(|t| t.unsqueeze(D::Minus1))
+                .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_d_step", e))?;
             // read = einsum("bhd,bhdv->bhv", key, state)
             let read = key
@@ -1426,6 +1430,7 @@ impl DeltaTemporalEncoder {
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_read", e))?;
             let err = val
                 .sub(&read)
+                .and_then(|t| t.contiguous())
                 .map_err(|e| tensor_err(OAMNET_ID, "delta_err", e))?;
             // update = einsum("bhd,bhv->bhdv", key, err)
             let update = key
@@ -1440,6 +1445,7 @@ impl DeltaTemporalEncoder {
         let final_key = keys
             .narrow(1, seq_len - 1, 1)
             .and_then(|t| t.squeeze(1))
+            .and_then(|t| t.contiguous())
             .map_err(|e| tensor_err(OAMNET_ID, "delta_fk", e))?;
         let final_read = final_key
             .unsqueeze(2)
