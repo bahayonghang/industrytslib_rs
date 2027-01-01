@@ -118,7 +118,7 @@ CPU7_TICKETS = {
         'time_series:forecasting:MTWaveMambaMOE',
         'time_series:forecasting:QCMTWaveSME',
         'time_series:forecasting:WaveMamba',
-    ), 'its-train', 'multiscale_mamba_reference', 'train_predict', ('multiscale-mamba',)),
+    ), 'its-train', 'multiscale_mamba_reference', 'train_predict', ('mamba', 'multiscale-mamba')),
 }
 TICKETS = {**P1_TICKETS, **CPU2_TICKETS, **CPU3_TICKETS, **CPU4_TICKETS, **CPU5_TICKETS, **CPU6_TICKETS, **CPU7_TICKETS}
 SDK_VERSION = '0.1.0'
