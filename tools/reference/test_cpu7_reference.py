@@ -90,6 +90,31 @@ class Cpu7CasebookTest(unittest.TestCase):
         self.assertTrue(qc_r['pretrain_aux_empty'])
         self.assertTrue(qc_r['pretrain_srsme_unchanged'])
 
+    def test_cpu7_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU7_TICKETS, evaluate, expected_records
+
+        self.assertIn(24, CPU7_TICKETS)
+        rows = expected_records(ROOT / 'evidence', 24)
+        self.assertEqual(len(rows), 80)
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-7.json')
+        ref = load(ROOT / 'evidence/references/24.json')
+        sample_case = ref['items']['time_series:forecasting:MTMambaBase']['contract']
+        status, err = evaluate(
+            book,
+            'time_series:forecasting:MTMambaBase',
+            'contract',
+            'synthetic',
+            sample_case,
+            sample_case['outputs'],
+            datetime.now(UTC).isoformat(),
+            issue=24,
+            task='long_term_forecast',
+        )
+        self.assertEqual(status, 'passed', err)
+
 
 if __name__ == '__main__':
     unittest.main()

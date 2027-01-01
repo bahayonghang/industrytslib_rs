@@ -617,7 +617,7 @@ pub(crate) fn make_norm_series(
     Ok((mean, scale, norm))
 }
 
-fn multichannel(series: &[f64], channels: usize, seed_offset: f64) -> Vec<Vec<f32>> {
+pub(crate) fn multichannel(series: &[f64], channels: usize, seed_offset: f64) -> Vec<Vec<f32>> {
     let mut rows = Vec::with_capacity(series.len());
     for (t, &v) in series.iter().enumerate() {
         let mut row = Vec::with_capacity(channels);

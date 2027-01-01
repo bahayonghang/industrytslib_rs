@@ -14,5 +14,7 @@ pub mod fusion;
 pub mod future_cv;
 #[cfg(feature = "mamba")]
 pub mod mamba;
+#[cfg(feature = "multiscale-mamba")]
+pub mod multiscale_mamba;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
