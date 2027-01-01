@@ -193,11 +193,12 @@ pub(crate) fn tensor_err(
     field: &str,
     err: candle_core::Error,
 ) -> MultiscaleMambaError {
+    let _ = err;
     MultiscaleMambaError::new(
         MultiscaleMambaErrorKind::Tensor,
         field,
         origin,
-        err.to_string(),
+        "张量计算失败",
     )
 }
 
@@ -473,6 +474,26 @@ pub(crate) fn init_wave_mamba_block_params(
     let di = mamba_cfg
         .d_inner()
         .map_err(|e| tensor_err(origin, prefix, e))?;
+    let di_2 = di.checked_mul(2).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::InvalidConfig,
+            prefix,
+            origin,
+            "Mamba in_proj 维度溢出",
+        )
+    })?;
+    let x_proj_out = mamba_cfg
+        .d_state
+        .checked_mul(2)
+        .and_then(|v| mamba_cfg.dt_rank.checked_add(v))
+        .ok_or_else(|| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                prefix,
+                origin,
+                "Mamba x_proj 维度溢出",
+            )
+        })?;
     let mut put = |suffix: &str, shape: &[usize]| -> Result<(), MultiscaleMambaError> {
         let k = format!("{prefix}.{suffix}");
         out.insert(k.clone(), spec.gen_tensor(seed, &k, shape, origin)?);
@@ -482,13 +503,10 @@ pub(crate) fn init_wave_mamba_block_params(
     put("norm.bias", &[in_channels])?;
     put("in_proj.weight", &[d_model, in_channels])?;
     put("in_proj.bias", &[d_model])?;
-    put("mamba.in_proj.weight", &[di * 2, d_model])?;
+    put("mamba.in_proj.weight", &[di_2, d_model])?;
     put("mamba.conv1d.weight", &[di, 1, mamba_cfg.d_conv])?;
     put("mamba.conv1d.bias", &[di])?;
-    put(
-        "mamba.x_proj.weight",
-        &[mamba_cfg.dt_rank + mamba_cfg.d_state * 2, di],
-    )?;
+    put("mamba.x_proj.weight", &[x_proj_out, di])?;
     put("mamba.dt_proj.weight", &[di, mamba_cfg.dt_rank])?;
     put("mamba.dt_proj.bias", &[di])?;
     put("mamba.A_log", &[di, mamba_cfg.d_state])?;
@@ -996,6 +1014,47 @@ mod tests {
             )
         })?;
         assert!(qc_bad2.validate().is_err());
+
+        let qc_zero_cfg: QcMtWaveSmeConfig = serde_json::from_value(serde_json::json!({
+            "seq_len": 12, "pred_len": 4, "label_len": 4, "enc_in": 3, "d_lf": 3,
+            "d_model": 8, "d_state": 4, "d_conv": 2, "expand": 2,
+            "n_experts": 3, "top_k": 2, "wavelet": "db2", "wavelet_levels": 1,
+            "graph_rank": 2, "dropout": 0.0,
+            "main_output_mode": "residual", "main_residual_scale": 1.0,
+            "residual_head_init": "zero"
+        }))
+        .map_err(|_| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                "config",
+                QC_MTWAVE_SME_ID,
+                "解析失败",
+            )
+        })?;
+        let qc_zero = QcMtWaveSme::init(qc_zero_cfg, &InitSpec::default(), 401)?;
+        let x_in = Tensor::from_vec(
+            (0..36).map(|i| (i as f32) * 0.1 - 1.5).collect(),
+            (1, 12, 3),
+            &Device::Cpu,
+        )
+        .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "x", e))?;
+        let lf_in = Tensor::from_vec(vec![0.1_f32, -0.2, 0.3], (1, 3), &Device::Cpu)
+            .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "lf", e))?;
+        let out = qc_zero.forward(&x_in, &lf_in)?;
+        let baseline = x_in
+            .narrow(1, 11, 1)
+            .and_then(|t| t.repeat((1, 8, 1)))
+            .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "baseline", e))?;
+        let diff = out
+            .main_output
+            .sub(&baseline)
+            .and_then(|d| d.abs())
+            .and_then(|d| d.flatten_all())
+            .and_then(|d| d.to_vec1::<f32>())
+            .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "diff", e))?
+            .into_iter()
+            .fold(0.0_f32, f32::max);
+        assert_eq!(diff, 0.0);
         Ok(())
     }
 }

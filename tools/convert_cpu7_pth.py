@@ -34,7 +34,7 @@ _MOE_ALIAS_IDS = frozenset({_MTMAMBA_MOE_ID, _MTWAVEMAMBA_MOE_ID})
 
 def _check_no_symlink_components(path: Path, *, is_input: bool) -> None:
     label = "输入权重" if is_input else "输出路径"
-    cur = path
+    cur = Path(os.path.abspath(path))
     while True:
         is_junc = getattr(cur, "is_junction", None)
         if cur.is_symlink() or (callable(is_junc) and is_junc()):
@@ -135,7 +135,7 @@ def _storage_span(tensor) -> tuple[int, int, int]:
     return ptr, start_byte, end_byte
 
 
-def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
+def _load_and_encode_one(src: Path, spec: dict[str, object]) -> tuple[str, bytes, dict[str, object]]:
     _check_no_symlink_components(src, is_input=True)
     if not os.path.lexists(src) or src.is_symlink() or not src.is_file():
         raise ValueError(f"输入权重必须是普通文件：{src.name}")
@@ -209,14 +209,11 @@ def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, 
         tensors[key] = tensor
         tensor_meta[key] = {"dtype": "float32", "shape": list(tensor.shape)}
 
-    _check_no_symlink_components(dst_dir, is_input=False)
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    out_path = dst_dir / f"{src.stem}.safetensors"
+    out_name = f"{src.stem}.safetensors"
     encoded = safetensors_save(tensors)
-    _write_exclusive(out_path, encoded)
     out_sha = _sha256_bytes(encoded)
-    return {
-        "file": out_path.name,
+    receipt = {
+        "file": out_name,
         "ticket": spec["ticket"],
         "id": spec["id"],
         "branch": spec["branch"],
@@ -229,6 +226,15 @@ def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, 
         "skipped_aliases": skipped_aliases,
         "tensors": tensor_meta,
     }
+    return out_name, encoded, receipt
+
+
+def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
+    out_name, encoded, receipt = _load_and_encode_one(src, spec)
+    _check_no_symlink_components(dst_dir, is_input=False)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    _write_exclusive(dst_dir / out_name, encoded)
+    return receipt
 
 
 def main() -> None:
@@ -248,12 +254,20 @@ def main() -> None:
     extra = sorted(present_pths - set(allowlist))
     if extra:
         raise ValueError(f"输入目录包含未登记的 .pth 文件：{extra}")
-    receipts = []
+    # 先全量读取、校验并编码至内存，确保后续文件失败时不留下部分输出目录。
+    prepared = []
     for filename in sorted(allowlist):
         src = args.input_dir / filename
         if not os.path.lexists(src):
             raise FileNotFoundError(f"缺少登记的合成权重：{filename}")
-        receipts.append(convert_one(src, args.output_dir, allowlist[filename]))
+        prepared.append(_load_and_encode_one(src, allowlist[filename]))
+
+    _check_no_symlink_components(args.output_dir, is_input=False)
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    receipts = []
+    for out_name, encoded, receipt in prepared:
+        _write_exclusive(args.output_dir / out_name, encoded)
+        receipts.append(receipt)
 
     manifest = {
         "schema_version": 1,

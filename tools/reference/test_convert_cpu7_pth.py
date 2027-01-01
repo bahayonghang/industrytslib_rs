@@ -126,6 +126,35 @@ class ConvertCpu7PthTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
                     mod._write_exclusive(dangling, b'new')
 
+            # 若第二个文件校验失败，main() 不得创建部分输出目录。
+            allow = mod.load_allowlist(RULES)
+            names = sorted(allow)
+            in2 = tmp_path / 'in2'
+            out2 = tmp_path / 'out2'
+            in2.mkdir()
+            for nm in names:
+                (in2 / nm).write_bytes(b'tampered')
+            with patch.object(
+                sys,
+                'argv',
+                ['convert_cpu7_pth.py', '--rules', str(RULES), '--input-dir', str(in2), '--output-dir', str(out2)],
+            ):
+                with self.assertRaisesRegex(ValueError, 'SHA-256 不匹配'):
+                    mod.main()
+            self.assertFalse(out2.exists())
+
+            # 相对路径也会先 abspath 锚定后检查上级符号链接组件。
+            seen_names = []
+            orig_is_symlink = Path.is_symlink
+
+            def _track_symlink(self_p):
+                seen_names.append(self_p.name)
+                return orig_is_symlink(self_p)
+
+            with patch.object(Path, 'is_symlink', _track_symlink):
+                mod._check_no_symlink_components(Path('relative_file.pth'), is_input=True)
+            self.assertGreater(len(seen_names), 1)
+
     def test_allowlist_rejects_traversal_and_bad_sha256(self):
         mod = _load_module()
         data = json.loads(RULES.read_text(encoding='utf-8'))

@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 use candle_core::{Device, Tensor};
-use its_core::{Error, Object, RunContext};
+use its_core::{Error, MemoryPermit, Object, RunContext};
 use safetensors::{Dtype, SafeTensors, View};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -57,12 +57,12 @@ pub fn encode_multiscale_mamba_safetensors(
             .contiguous()
             .and_then(|t| t.flatten_all())
             .and_then(|t| t.to_vec1::<f32>())
-            .map_err(|e| {
+            .map_err(|_| {
                 MultiscaleMambaError::new(
                     MultiscaleMambaErrorKind::Tensor,
                     name,
                     "safetensors",
-                    e.to_string(),
+                    "张量序列化读取失败",
                 )
             })?;
         let mut bytes = Vec::with_capacity(flat.len() * 4);
@@ -149,12 +149,12 @@ pub fn decode_multiscale_mamba_safetensors(
             }
             vals.push(v);
         }
-        let t = Tensor::from_vec(vals, view.shape(), &Device::Cpu).map_err(|e| {
+        let t = Tensor::from_vec(vals, view.shape(), &Device::Cpu).map_err(|_| {
             MultiscaleMambaError::new(
                 MultiscaleMambaErrorKind::Tensor,
                 name,
                 "safetensors",
-                e.to_string(),
+                "张量重建失败",
             )
         })?;
         out.insert(name.to_owned(), t);
@@ -324,12 +324,12 @@ impl AnyMultiscaleMambaModel {
         match fs::symlink_metadata(directory) {
             Ok(_) => return Err(invalid("directory", "不能覆盖已存在的包或链接").into()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
+            Err(_) => {
                 return Err(MultiscaleMambaError::new(
                     MultiscaleMambaErrorKind::Io,
                     "directory",
                     m.id(),
-                    e.to_string(),
+                    "检查目标包目录失败",
                 ));
             }
         }
@@ -359,16 +359,21 @@ impl AnyMultiscaleMambaModel {
             transforms: &[],
             partitions: &partitions,
         };
-        let temporary = tempfile::tempdir_in(parent).map_err(|e| {
-            MultiscaleMambaError::new(MultiscaleMambaErrorKind::Io, "directory", m.id(), e.to_string())
+        let temporary = tempfile::tempdir_in(parent).map_err(|_| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::Io,
+                "directory",
+                m.id(),
+                "创建临时推理包目录失败",
+            )
         })?;
         let dir = temporary.path();
 
+        let params = m.named_parameters();
         let bufs = m.f32_buffers()?;
-        let weights_payload = m
-            .named_parameters()
-            .into_iter()
-            .chain(bufs)
+        let weights_payload = params
+            .iter()
+            .chain(bufs.iter())
             .fold(8usize, |acc, (k, t)| {
                 acc.saturating_add(t.elem_count().saturating_mul(4))
                     .saturating_add(k.len().saturating_mul(2))
@@ -413,7 +418,7 @@ impl AnyMultiscaleMambaModel {
             .map_err(|_| MultiscaleMambaError::from(invalid("structure", "结构 JSON 序列化失败")))?;
         let structure =
             write_file(dir, "structure.json", &struct_bytes).map_err(MultiscaleMambaError::from)?;
-        let weights_bytes = self.encode_safetensors()?;
+        let weights_bytes = encode_multiscale_mamba_safetensors(&params, &bufs)?;
         let weights = write_file(dir, "weights.safetensors", &weights_bytes)
             .map_err(MultiscaleMambaError::from)?;
         let manifest = json!({
@@ -436,17 +441,22 @@ impl AnyMultiscaleMambaModel {
         match fs::symlink_metadata(directory) {
             Ok(_) => return Err(invalid("directory", "不能覆盖已存在的包或链接").into()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
+            Err(_) => {
                 return Err(MultiscaleMambaError::new(
                     MultiscaleMambaErrorKind::Io,
                     "directory",
                     m.id(),
-                    e.to_string(),
+                    "检查目标包目录失败",
                 ));
             }
         }
-        fs::rename(dir, directory).map_err(|e| {
-            MultiscaleMambaError::new(MultiscaleMambaErrorKind::Io, "directory", m.id(), e.to_string())
+        fs::rename(dir, directory).map_err(|_| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::Io,
+                "directory",
+                m.id(),
+                "提交推理包目录失败",
+            )
         })?;
         Ok(())
     }
@@ -482,8 +492,11 @@ impl AnyMultiscaleMambaModel {
         if manifest.package_id != package_id(directory).map_err(MultiscaleMambaError::from)? {
             return Err(invalid("package_id", "包目录与发布标识不符").into());
         }
-        let struct_bytes =
+        let (struct_bytes, _struct_permit) =
             read_bytes(directory, &manifest.structure.0, ctx).map_err(MultiscaleMambaError::from)?;
+        let _struct_decode_permit = ctx
+            .reserve(struct_bytes.len())
+            .map_err(MultiscaleMambaError::from)?;
         let Object(pkg_cfg): Object<Value> = serde_json::from_slice(&struct_bytes).map_err(|_| {
             MultiscaleMambaError::new(
                 MultiscaleMambaErrorKind::IncompatibleCheckpoint,
@@ -492,6 +505,8 @@ impl AnyMultiscaleMambaModel {
                 "推理包结构 JSON 无效",
             )
         })?;
+        drop(_struct_decode_permit);
+        drop(_struct_permit);
         if &pkg_cfg != expected_config {
             return Err(MultiscaleMambaError::new(
                 MultiscaleMambaErrorKind::IncompatibleCheckpoint,
@@ -500,7 +515,12 @@ impl AnyMultiscaleMambaModel {
                 "推理包结构与期望配置不一致",
             ));
         }
-        let weight_bytes = read_bytes(directory, &manifest.partitions[0].0.file.0, ctx)
+        let (weight_bytes, _weight_permit) =
+            read_bytes(directory, &manifest.partitions[0].0.file.0, ctx)
+                .map_err(MultiscaleMambaError::from)?;
+        // 预留解码后的 F32 缓冲区与张量副本配额，直至 decode_from_safetensors 完成。
+        let _weight_decode_permit = ctx
+            .reserve(weight_bytes.len().saturating_mul(2))
             .map_err(MultiscaleMambaError::from)?;
         Self::decode_from_safetensors(expected_id, &pkg_cfg, &weight_bytes)
     }
@@ -517,10 +537,10 @@ fn package_id(directory: &Path) -> Result<String, Error> {
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
     let path = dir.join(name);
-    let mut f = File::create_new(&path).map_err(|e| invalid(name, e.to_string()))?;
+    let mut f = File::create_new(&path).map_err(|_| invalid(name, "创建推理包文件失败"))?;
     f.write_all(bytes)
-        .map_err(|e| invalid(name, e.to_string()))?;
-    f.sync_all().map_err(|e| invalid(name, e.to_string()))?;
+        .map_err(|_| invalid(name, "写入推理包文件失败"))?;
+    f.sync_all().map_err(|_| invalid(name, "刷盘推理包文件失败"))?;
     let mut sha = String::with_capacity(64);
     for b in Sha256::digest(bytes) {
         let _ = write!(&mut sha, "{b:02x}");
@@ -528,12 +548,16 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
     Ok(json!({ "path": name, "length": bytes.len(), "sha256": sha }))
 }
 
-fn read_bytes(dir: &Path, spec: &FileSpec, ctx: &RunContext) -> Result<Vec<u8>, Error> {
+fn read_bytes(
+    dir: &Path,
+    spec: &FileSpec,
+    ctx: &RunContext,
+) -> Result<(Vec<u8>, MemoryPermit), Error> {
     let cap =
         usize::try_from(spec.length).map_err(|_| invalid(&spec.path, "文件大小超出 usize"))?;
-    let _permit = ctx.reserve(cap)?;
+    let permit = ctx.reserve(cap)?;
     let mut bytes = Vec::with_capacity(cap);
     let file = open_file(&dir.join(&spec.path), &spec.path)?;
     spec.verify(file, None, Some(ctx), Some(&mut bytes))?;
-    Ok(bytes)
+    Ok((bytes, permit))
 }

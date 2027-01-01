@@ -176,6 +176,36 @@ pub fn validate_quality_gate(
     Ok(())
 }
 
+fn checked_mul2(a: usize, b: usize, field: &str, origin: &str) -> Result<usize, MultiscaleMambaError> {
+    a.checked_mul(b).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::InvalidConfig,
+            field,
+            origin,
+            "张量元素数溢出",
+        )
+    })
+}
+
+fn checked_mul3(
+    a: usize,
+    b: usize,
+    c: usize,
+    field: &str,
+    origin: &str,
+) -> Result<usize, MultiscaleMambaError> {
+    a.checked_mul(b)
+        .and_then(|v| v.checked_mul(c))
+        .ok_or_else(|| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                field,
+                origin,
+                "张量元素数溢出",
+            )
+        })
+}
+
 pub(crate) fn check_st_moe_block(
     moe_block: &SparseMoEBlock,
     feat: &Tensor,
@@ -193,7 +223,8 @@ pub(crate) fn check_st_moe_block(
 
     let mut ov_block = moe_block.clone();
     let dim = ov_block.moe.dim;
-    let mut ov_w = vec![0.0_f32; num_experts * dim];
+    let ov_elems = checked_mul2(num_experts, dim, "ov_w", origin)?;
+    let mut ov_w = vec![0.0_f32; ov_elems];
     ov_w[0] = 8.0;
     ov_block.moe.gate.to_gates_weight = Tensor::from_vec(ov_w, (num_experts, dim), &Device::Cpu)
         .map_err(|e| ms_c_err(origin, "ov_w", e))?;
@@ -671,7 +702,8 @@ pub(crate) fn run_dual_train(
     check_indices(&test_idx, win_count, "test_idx", id)?;
 
     let slice_x = |indices: &[usize]| -> Result<Tensor, MultiscaleMambaError> {
-        let mut flat = Vec::with_capacity(indices.len() * seq_len * n_points);
+        let cap = checked_mul3(indices.len(), seq_len, n_points, "batch_x", id)?;
+        let mut flat = Vec::with_capacity(cap);
         for &i in indices {
             for t in 0..seq_len {
                 flat.extend_from_slice(&mc[i + t][..n_points]);
@@ -681,7 +713,8 @@ pub(crate) fn run_dual_train(
             .map_err(|e| ms_c_err(id, "batch_x", e))
     };
     let slice_ym = |indices: &[usize]| -> Result<Tensor, MultiscaleMambaError> {
-        let mut flat = Vec::with_capacity(indices.len() * pred_len * n_points);
+        let cap = checked_mul3(indices.len(), pred_len, n_points, "batch_ym", id)?;
+        let mut flat = Vec::with_capacity(cap);
         for &i in indices {
             for t in 0..pred_len {
                 flat.extend_from_slice(&mc[i + seq_len + t][..n_points]);
@@ -691,7 +724,8 @@ pub(crate) fn run_dual_train(
             .map_err(|e| ms_c_err(id, "batch_ym", e))
     };
     let slice_ye = |indices: &[usize]| -> Result<Tensor, MultiscaleMambaError> {
-        let mut flat = Vec::with_capacity(indices.len() * pred_len * extra_width);
+        let cap = checked_mul3(indices.len(), pred_len, extra_width, "batch_ye", id)?;
+        let mut flat = Vec::with_capacity(cap);
         for &i in indices {
             for h in 0..pred_len {
                 let row = &mc[i + seq_len + h];
@@ -1062,7 +1096,14 @@ pub(crate) fn run_qc_train(
     let batch_size = require_usize(inputs, "batch_size", id).map_err(MultiscaleMambaError::from)?;
     let lr = require_f64(inputs, "lr", id).map_err(MultiscaleMambaError::from)?;
     let missing_key = require_str(inputs, "missing_key", id).map_err(MultiscaleMambaError::from)?;
-    let out_len = label_len + pred_len;
+    let out_len = label_len.checked_add(pred_len).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::InvalidConfig,
+            "out_len",
+            id,
+            "label_len + pred_len 溢出",
+        )
+    })?;
     validate_quality_gate(cfg.quality_task_enabled, alpha_quality, id)?;
     if epochs == 0 || batch_size == 0 || !lambda_moe_balance.is_finite() {
         return Err(MultiscaleMambaError::new(
@@ -1118,11 +1159,12 @@ pub(crate) fn run_qc_train(
         .collect();
 
     let batch = |indices: &[usize]| -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor), MultiscaleMambaError> {
-        let mut xf = Vec::with_capacity(indices.len() * seq_len * n_vars);
-        let mut xlf = Vec::with_capacity(indices.len() * d_lf);
-        let mut ym = Vec::with_capacity(indices.len() * out_len * n_vars);
-        let mut yq = Vec::with_capacity(indices.len() * pred_len);
-        let mut qm = Vec::with_capacity(indices.len() * pred_len);
+        let mut xf = Vec::with_capacity(checked_mul3(indices.len(), seq_len, n_vars, "xf", id)?);
+        let mut xlf = Vec::with_capacity(checked_mul2(indices.len(), d_lf, "xlf", id)?);
+        let mut ym = Vec::with_capacity(checked_mul3(indices.len(), out_len, n_vars, "ym", id)?);
+        let q_cap = checked_mul2(indices.len(), pred_len, "yq", id)?;
+        let mut yq = Vec::with_capacity(q_cap);
+        let mut qm = Vec::with_capacity(q_cap);
         for &i in indices {
             for t in 0..seq_len {
                 xf.extend_from_slice(&mc[i + t][..n_vars]);

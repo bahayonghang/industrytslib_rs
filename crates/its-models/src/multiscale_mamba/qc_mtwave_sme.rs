@@ -266,8 +266,70 @@ impl QcMtWaveSmeConfig {
                 "process_pretrain 模式要求 quality_task_enabled=true",
             ));
         }
+        let _out_len = self.label_len.checked_add(self.pred_len).ok_or_else(|| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                "out_len",
+                QC_MTWAVE_SME_ID,
+                "label_len + pred_len 溢出",
+            )
+        })?;
+        let _graph_out = self
+            .n_vars()
+            .checked_mul(self.graph_rank)
+            .ok_or_else(|| {
+                MultiscaleMambaError::new(
+                    MultiscaleMambaErrorKind::InvalidConfig,
+                    "graph_rank",
+                    QC_MTWAVE_SME_ID,
+                    "n_vars * graph_rank 溢出",
+                )
+            })?;
+        let m_cfg = self.mamba_cfg();
+        let _ = mamba_proj_dims(&m_cfg, QC_MTWAVE_SME_ID)?;
         Ok(())
     }
+}
+
+fn mamba_proj_dims(
+    m_cfg: &MambaBlockConfig,
+    prefix: &str,
+) -> Result<(usize, usize, usize), MultiscaleMambaError> {
+    let di = m_cfg
+        .d_inner()
+        .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, prefix, e))?;
+    let di_2 = di.checked_mul(2).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::InvalidConfig,
+            prefix,
+            QC_MTWAVE_SME_ID,
+            "Mamba in_proj 维度溢出",
+        )
+    })?;
+    let x_proj_out = m_cfg
+        .d_state
+        .checked_mul(2)
+        .and_then(|v| m_cfg.dt_rank.checked_add(v))
+        .ok_or_else(|| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                prefix,
+                QC_MTWAVE_SME_ID,
+                "Mamba x_proj 维度溢出",
+            )
+        })?;
+    Ok((di, di_2, x_proj_out))
+}
+
+fn checked_graph_out(n_vars: usize, graph_rank: usize) -> Result<usize, MultiscaleMambaError> {
+    n_vars.checked_mul(graph_rank).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::InvalidConfig,
+            "graph_rank",
+            QC_MTWAVE_SME_ID,
+            "n_vars * graph_rank 溢出",
+        )
+    })
 }
 
 pub struct QcMtWaveSmeOutput {
@@ -302,18 +364,16 @@ fn init_expert_core(
     is_torch: bool,
     out: &mut NamedTensors,
 ) -> Result<(), MultiscaleMambaError> {
-    let di = m_cfg
-        .d_inner()
-        .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, prefix, e))?;
+    let (di, di_2, x_proj_out) = mamba_proj_dims(m_cfg, prefix)?;
     let mut put = |suffix: &str, shape: &[usize]| -> Result<(), MultiscaleMambaError> {
         let k = format!("{prefix}.{suffix}");
         out.insert(k.clone(), spec.gen_tensor(seed, &k, shape, QC_MTWAVE_SME_ID)?);
         Ok(())
     };
-    put("in_proj.weight", &[di * 2, m_cfg.d_model])?;
+    put("in_proj.weight", &[di_2, m_cfg.d_model])?;
     put("conv1d.weight", &[di, 1, m_cfg.d_conv])?;
     put("conv1d.bias", &[di])?;
-    put("x_proj.weight", &[m_cfg.dt_rank + m_cfg.d_state * 2, di])?;
+    put("x_proj.weight", &[x_proj_out, di])?;
     put("dt_proj.weight", &[di, m_cfg.dt_rank])?;
     put("dt_proj.bias", &[di])?;
     if is_torch {
@@ -333,9 +393,7 @@ fn load_expert_core(
     is_torch: bool,
     params: &NamedTensors,
 ) -> Result<MambaBlock, MultiscaleMambaError> {
-    let di = m_cfg
-        .d_inner()
-        .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, prefix, e))?;
+    let (di, di_2, x_proj_out) = mamba_proj_dims(m_cfg, prefix)?;
     let (a_key, d_key) = if is_torch {
         (format!("{prefix}.a_log"), format!("{prefix}.d_skip"))
     } else {
@@ -346,7 +404,7 @@ fn load_expert_core(
         in_proj_weight: require_f32(
             params,
             &format!("{prefix}.in_proj.weight"),
-            &[di * 2, m_cfg.d_model],
+            &[di_2, m_cfg.d_model],
             QC_MTWAVE_SME_ID,
         )?,
         in_proj_bias: None,
@@ -365,7 +423,7 @@ fn load_expert_core(
         x_proj_weight: require_f32(
             params,
             &format!("{prefix}.x_proj.weight"),
-            &[m_cfg.dt_rank + m_cfg.d_state * 2, di],
+            &[x_proj_out, di],
             QC_MTWAVE_SME_ID,
         )?,
         dt_proj_weight: require_f32(
@@ -491,12 +549,13 @@ impl QcMtWaveSme {
                     "graph_modulator.mlp_mod.0.bias".into(),
                     spec.gen_tensor(seed, "graph_modulator.mlp_mod.0.bias", &[hidden], QC_MTWAVE_SME_ID)?,
                 );
+                let graph_out = checked_graph_out(n_vars, cfg.graph_rank)?;
                 params.insert(
                     "graph_modulator.proj_p.weight".into(),
                     spec.gen_tensor(
                         seed,
                         "graph_modulator.proj_p.weight",
-                        &[n_vars * cfg.graph_rank, hidden],
+                        &[graph_out, hidden],
                         QC_MTWAVE_SME_ID,
                     )?,
                 );
@@ -505,7 +564,7 @@ impl QcMtWaveSme {
                     spec.gen_tensor(
                         seed,
                         "graph_modulator.proj_p.bias",
-                        &[n_vars * cfg.graph_rank],
+                        &[graph_out],
                         QC_MTWAVE_SME_ID,
                     )?,
                 );
@@ -514,7 +573,7 @@ impl QcMtWaveSme {
                     spec.gen_tensor(
                         seed,
                         "graph_modulator.proj_q.weight",
-                        &[n_vars * cfg.graph_rank, hidden],
+                        &[graph_out, hidden],
                         QC_MTWAVE_SME_ID,
                     )?,
                 );
@@ -523,7 +582,7 @@ impl QcMtWaveSme {
                     spec.gen_tensor(
                         seed,
                         "graph_modulator.proj_q.bias",
-                        &[n_vars * cfg.graph_rank],
+                        &[graph_out],
                         QC_MTWAVE_SME_ID,
                     )?,
                 );
@@ -614,7 +673,12 @@ impl QcMtWaveSme {
                 );
             }
         }
-        Self::from_state(cfg, &params, None)
+        let mut model = Self::from_state(cfg, &params, None)?;
+        if model.config.main_output_mode == "residual" && model.config.residual_head_init == "zero"
+        {
+            model.zero_init_residual()?;
+        }
+        Ok(model)
     }
 
     pub fn from_state(
@@ -731,25 +795,25 @@ impl QcMtWaveSme {
                     proj_p_w: require_f32(
                         params,
                         "graph_modulator.proj_p.weight",
-                        &[n_vars * cfg.graph_rank, hidden],
+                        &[checked_graph_out(n_vars, cfg.graph_rank)?, hidden],
                         QC_MTWAVE_SME_ID,
                     )?,
                     proj_p_b: require_f32(
                         params,
                         "graph_modulator.proj_p.bias",
-                        &[n_vars * cfg.graph_rank],
+                        &[checked_graph_out(n_vars, cfg.graph_rank)?],
                         QC_MTWAVE_SME_ID,
                     )?,
                     proj_q_w: require_f32(
                         params,
                         "graph_modulator.proj_q.weight",
-                        &[n_vars * cfg.graph_rank, hidden],
+                        &[checked_graph_out(n_vars, cfg.graph_rank)?, hidden],
                         QC_MTWAVE_SME_ID,
                     )?,
                     proj_q_b: require_f32(
                         params,
                         "graph_modulator.proj_q.bias",
-                        &[n_vars * cfg.graph_rank],
+                        &[checked_graph_out(n_vars, cfg.graph_rank)?],
                         QC_MTWAVE_SME_ID,
                     )?,
                 })

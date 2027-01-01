@@ -37,6 +37,30 @@ fn cfg_err(id: &str) -> MultiscaleMambaError {
     )
 }
 
+fn require_grad_f64(
+    map: &Map<String, Value>,
+    key: &str,
+    origin: &str,
+) -> Result<f64, MultiscaleMambaError> {
+    let val = map.get(key).and_then(Value::as_f64).ok_or_else(|| {
+        MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::Tensor,
+            key,
+            origin,
+            "缺少梯度范数字段或类型非法",
+        )
+    })?;
+    if !val.is_finite() {
+        return Err(MultiscaleMambaError::new(
+            MultiscaleMambaErrorKind::Tensor,
+            key,
+            origin,
+            "梯度范数含非有限值",
+        ));
+    }
+    Ok(val)
+}
+
 fn permute_pair(x: &Tensor, id: &str) -> Result<Tensor, MultiscaleMambaError> {
     Tensor::cat(
         &[
@@ -996,12 +1020,10 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         .moe_balance_loss
         .backward()
         .map_err(|e| ms_c_err(id, "bal_bwd", e))?;
-    let bal_gate_grad_l2 = opt_bal
+    let bal_grad_map = opt_bal
         .grad_l2_map(&bal_grads, id)
-        .map_err(MultiscaleMambaError::from)?
-        .get("srsme.gate.weight")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+        .map_err(MultiscaleMambaError::from)?;
+    let bal_gate_grad_l2 = require_grad_f64(&bal_grad_map, "srsme.gate.weight", id)?;
 
     let mut srsme_unr = srsme.clone();
     srsme_unr.gate_w = Tensor::zeros(srsme.gate_w.dims(), DType::F32, &Device::Cpu)
@@ -1174,11 +1196,11 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
     out.insert("masked_total_loss".into(), json!(tot1));
     out.insert(
         "masked_main_grad_l2".into(),
-        json!(g1.get("time_proj.weight").and_then(Value::as_f64).unwrap_or(0.0)),
+        json!(require_grad_f64(&g1, "time_proj.weight", id)?),
     );
     out.insert(
         "masked_quality_grad_l2".into(),
-        json!(g1.get("srsme.quality_head.weight").and_then(Value::as_f64).unwrap_or(0.0)),
+        json!(require_grad_f64(&g1, "srsme.quality_head.weight", id)?),
     );
     out.insert("masked_out_target_invariant".into(), json!(masked_inv));
     out.insert(
