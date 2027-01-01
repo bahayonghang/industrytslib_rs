@@ -13,18 +13,18 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu5CasebookTest(unittest.TestCase):
-    def test_version_and_pending_approval(self):
+    def test_version_and_approval_manifest(self):
         from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu5.VERSION, '4.0.1-cpu-5')
-        self.assertIsNone(casebook_cpu5.APPROVAL)
+        self.assertIsNotNone(casebook_cpu5.APPROVAL)
         self.assertEqual(set(casebook_cpu5.GENERATORS), {27})
         self.assertEqual(len(casebook_cpu5.IDS[27]), 4)
         book = load(ROOT / 'evidence/rules/4.0.1-cpu-5.json')
         self.assertEqual(book['version'], '4.0.1-cpu-5')
         self.assertEqual(set(book['tickets']), {'27'})
-        self.assertIsNone(book['approval'])
-        self.assertIsNone(_approved_at(book))
+        self.assertEqual(book['approval'], casebook_cpu5.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
 
     def test_rejects_unregistered_output_and_reused_yangquan_input(self):
         sample = {'m': {'b': {'inputs': {'x': [1.0]}, 'outputs': {'y': [2.0]}}}}
