@@ -212,12 +212,16 @@ impl MambaSoftSensor {
         check_exact_keys(params, &expected, MAMBA_SOFT_ID)?;
 
         let pe = match buffers {
-            Some(buf) => require_f32(
-                buf,
-                "pos_encoder.pe",
-                &[config.max_len, 1, config.d_model],
-                MAMBA_SOFT_ID,
-            )?,
+            Some(buf) => {
+                let expected_bufs = BTreeSet::from(["pos_encoder.pe".to_owned()]);
+                check_exact_keys(buf, &expected_bufs, MAMBA_SOFT_ID)?;
+                require_f32(
+                    buf,
+                    "pos_encoder.pe",
+                    &[config.max_len, 1, config.d_model],
+                    MAMBA_SOFT_ID,
+                )?
+            }
             None => sinusoidal_pe_l1d(config.max_len, config.d_model, &Device::Cpu)
                 .map_err(|e| tensor_err(MAMBA_SOFT_ID, "pos_encoder.pe", e))?,
         };

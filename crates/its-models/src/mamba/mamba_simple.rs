@@ -181,12 +181,16 @@ impl MambaSimple {
         check_exact_keys(params, &expected, MAMBA_SIMPLE_ID)?;
 
         let pe = match buffers {
-            Some(buf) => require_f32(
-                buf,
-                "embedding.position_embedding.pe",
-                &[1, 5000, config.d_model],
-                MAMBA_SIMPLE_ID,
-            )?,
+            Some(buf) => {
+                let expected_bufs = BTreeSet::from(["embedding.position_embedding.pe".to_owned()]);
+                check_exact_keys(buf, &expected_bufs, MAMBA_SIMPLE_ID)?;
+                require_f32(
+                    buf,
+                    "embedding.position_embedding.pe",
+                    &[1, 5000, config.d_model],
+                    MAMBA_SIMPLE_ID,
+                )?
+            }
             None => sinusoidal_pe_1ld(5000, config.d_model, &Device::Cpu)
                 .map_err(|e| tensor_err(MAMBA_SIMPLE_ID, "embedding.position_embedding.pe", e))?,
         };

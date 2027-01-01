@@ -281,6 +281,8 @@ pub struct ITransformerMambaMoe {
     pub embed_out_proj_bias: Tensor,
     pub encoder: FullAttentionEncoder,
     pub moe_block: SparseMoEBlock,
+    pub threshold_train_buf: Tensor,
+    pub threshold_eval_buf: Tensor,
     pub projector_weight: Tensor,
     pub projector_bias: Tensor,
     pub output_proj_weight: Option<Tensor>,
@@ -617,28 +619,49 @@ impl ITransformerMambaMoe {
                 activation,
             });
         }
-        let (thr_train, thr_eval) = match buffers {
-            Some(buf) => (
-                require_f32(
-                    buf,
+        let (thr_train_t, thr_eval_t, thr_train, thr_eval) = match buffers {
+            Some(buf) => {
+                let canon_buf = canonicalize_moe_aliases(buf)?;
+                let expected_bufs = BTreeSet::from([
+                    "moe.gate.threshold_train".to_owned(),
+                    "moe.gate.threshold_eval".to_owned(),
+                ]);
+                check_exact_keys(&canon_buf, &expected_bufs, ITRANSFORMER_MAMBA_MOE_ID)?;
+                let train_t = require_f32(
+                    &canon_buf,
                     "moe.gate.threshold_train",
                     &[GATING_TOP_N],
                     ITRANSFORMER_MAMBA_MOE_ID,
-                )?
-                .to_vec1::<f32>()
-                .map_err(|e| {
-                    tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_train", e)
-                })?,
-                require_f32(
-                    buf,
+                )?;
+                let eval_t = require_f32(
+                    &canon_buf,
                     "moe.gate.threshold_eval",
                     &[GATING_TOP_N],
                     ITRANSFORMER_MAMBA_MOE_ID,
-                )?
-                .to_vec1::<f32>()
-                .map_err(|e| tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_eval", e))?,
-            ),
-            None => (vec![1e-9_f32, 0.2_f32], vec![1e-9_f32, 0.2_f32]),
+                )?;
+                let train_v = train_t.to_vec1::<f32>().map_err(|e| {
+                    tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_train", e)
+                })?;
+                let eval_v = eval_t.to_vec1::<f32>().map_err(|e| {
+                    tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_eval", e)
+                })?;
+                (train_t, eval_t, train_v, eval_v)
+            }
+            None => {
+                let train_v = vec![1e-9_f32, 0.2_f32];
+                let eval_v = vec![1e-9_f32, 0.2_f32];
+                let train_t =
+                    Tensor::from_vec(train_v.clone(), &[GATING_TOP_N], &candle_core::Device::Cpu)
+                        .map_err(|e| {
+                        tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_train", e)
+                    })?;
+                let eval_t =
+                    Tensor::from_vec(eval_v.clone(), &[GATING_TOP_N], &candle_core::Device::Cpu)
+                        .map_err(|e| {
+                            tensor_err(ITRANSFORMER_MAMBA_MOE_ID, "moe.gate.threshold_eval", e)
+                        })?;
+                (train_t, eval_t, train_v, eval_v)
+            }
         };
         if thr_train.iter().chain(&thr_eval).any(|v| !v.is_finite()) {
             return Err(MambaError::new(
@@ -750,6 +773,8 @@ impl ITransformerMambaMoe {
                 )?,
             },
             moe_block,
+            threshold_train_buf: thr_train_t,
+            threshold_eval_buf: thr_eval_t,
             projector_weight: require_f32(
                 &params,
                 "projector.weight",
@@ -989,7 +1014,16 @@ impl MambaModel for ITransformerMambaMoe {
     }
 
     fn f32_buffers(&self) -> NamedTensors {
-        NamedTensors::new()
+        let mut out = NamedTensors::new();
+        out.insert(
+            "moe.gate.threshold_train".into(),
+            self.threshold_train_buf.clone(),
+        );
+        out.insert(
+            "moe.gate.threshold_eval".into(),
+            self.threshold_eval_buf.clone(),
+        );
+        out
     }
 
     fn config_json(&self) -> Result<Value, MambaError> {

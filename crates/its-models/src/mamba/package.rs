@@ -179,17 +179,16 @@ impl AnyMambaModel {
         let mut params = NamedTensors::new();
         let mut buffers = NamedTensors::new();
         for (k, v) in all {
-            if k.ends_with(".pe") || k == "pe" {
+            if k.ends_with(".pe")
+                || k == "pe"
+                || k.ends_with(".threshold_train")
+                || k.ends_with(".threshold_eval")
+            {
                 buffers.insert(k, v);
             } else {
                 params.insert(k, v);
             }
         }
-        let buf_opt = if buffers.is_empty() {
-            None
-        } else {
-            Some(&buffers)
-        };
         match id {
             MAMBA_ID => {
                 let cfg: MambaConfig = serde_json::from_value(config.clone()).map_err(|_| {
@@ -200,7 +199,11 @@ impl AnyMambaModel {
                         "Mamba 配置解码失败",
                     )
                 })?;
-                Ok(Self::Mamba(Mamba::from_state(cfg, &params, buf_opt)?))
+                Ok(Self::Mamba(Mamba::from_state(
+                    cfg,
+                    &params,
+                    Some(&buffers),
+                )?))
             }
             MAMBA_SIMPLE_ID => {
                 let cfg: MambaSimpleConfig =
@@ -213,7 +216,9 @@ impl AnyMambaModel {
                         )
                     })?;
                 Ok(Self::MambaSimple(MambaSimple::from_state(
-                    cfg, &params, buf_opt,
+                    cfg,
+                    &params,
+                    Some(&buffers),
                 )?))
             }
             MAMBA_SOFT_ID => {
@@ -227,7 +232,9 @@ impl AnyMambaModel {
                         )
                     })?;
                 Ok(Self::MambaSoftSensor(MambaSoftSensor::from_state(
-                    cfg, &params, buf_opt,
+                    cfg,
+                    &params,
+                    Some(&buffers),
                 )?))
             }
             POWER_MAMBA_ID => {
@@ -240,12 +247,12 @@ impl AnyMambaModel {
                             "PowerMamba 配置解码失败",
                         )
                     })?;
-                if buf_opt.is_some() {
+                if !buffers.is_empty() {
                     return Err(MambaError::new(
                         MambaErrorKind::IncompatibleCheckpoint,
                         "buffers",
                         id,
-                        "PowerMamba 不含位置编码缓冲区",
+                        "PowerMamba 不含缓冲区",
                     ));
                 }
                 Ok(Self::PowerMamba(PowerMamba::from_state(cfg, &params)?))
@@ -261,7 +268,7 @@ impl AnyMambaModel {
                         )
                     })?;
                 Ok(Self::ITransformerMambaMoe(
-                    ITransformerMambaMoe::from_state(cfg, &params, buf_opt)?,
+                    ITransformerMambaMoe::from_state(cfg, &params, Some(&buffers))?,
                 ))
             }
             other => Err(MambaError::new(

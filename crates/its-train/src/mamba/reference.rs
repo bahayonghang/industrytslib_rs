@@ -1150,7 +1150,11 @@ fn immoe_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError>
     )?;
 
     let opt = AdamOptimizer::new(&model.named_parameters(), 1e-3, id)?;
-    let mv = ITransformerMambaMoe::from_state(model.config.clone(), &opt.params_map(), None)?;
+    let mv = ITransformerMambaMoe::from_state(
+        model.config.clone(),
+        &opt.params_map(),
+        Some(&model.f32_buffers()),
+    )?;
     let det_wm = mv.forward_detailed(&x, Some(&mark), false, Some(&rp7))?;
     let grads = det_wm
         .output
