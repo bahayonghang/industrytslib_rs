@@ -19,6 +19,8 @@ pub mod frequency;
 pub mod fusion;
 #[cfg(feature = "mamba")]
 pub mod mamba;
+#[cfg(feature = "multiscale-mamba")]
+pub mod multiscale_mamba;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
 #[cfg(any(feature = "frequency", feature = "mamba"))]

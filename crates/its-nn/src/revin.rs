@@ -68,4 +68,25 @@ impl RevIN {
         }
         y.broadcast_mul(&stats.stdev)?.broadcast_add(&stats.anchor)
     }
+
+    /// 残差模式反归一化（精确匹配 `qc_mtwave_sme.py::_decode_main_output`）：
+    /// 先逆仿射再乘 `stats.stdev`，不加回 `stats.anchor`。
+    pub fn denorm_delta(&self, x: &Tensor, stats: &RevinStats) -> Result<Tensor> {
+        let (_, _, features) = x.dims3()?;
+        if features != self.num_features {
+            candle_core::bail!(
+                "RevIN denorm_delta 特征数不符：期望 {}，实际 {features}",
+                self.num_features
+            );
+        }
+        let mut y = x.clone();
+        if let (Some(w), Some(b)) = (&self.affine_weight, &self.affine_bias) {
+            let ws = w
+                .affine(1.0, self.eps * self.eps)?
+                .reshape((1, 1, features))?;
+            let bs = b.reshape((1, 1, features))?;
+            y = y.broadcast_sub(&bs)?.broadcast_div(&ws)?;
+        }
+        y.broadcast_mul(&stats.stdev)
+    }
 }
