@@ -536,6 +536,7 @@ impl WaveMoe {
             Some(RevIN {
                 num_features: cfg.in_channels,
                 eps: 1e-5,
+                subtract_last: false,
                 affine_weight: Some(require_f32(
                     params,
                     "revin_layer.affine_weight",

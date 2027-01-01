@@ -47,6 +47,45 @@ class Cpu6CasebookTest(unittest.TestCase):
         finally:
             casebook_cpu6.IDS = old_ids
 
+    def test_cpu6_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU6_TICKETS, evaluate, expected_records
+
+        root = ROOT / 'evidence'
+        book = load(root / 'rules/4.0.1-cpu-6.json')
+        self.assertEqual(set(CPU6_TICKETS), {22})
+        self.assertEqual(len(expected_records(root, 22)), 50)
+        stamp = datetime.now(UTC).isoformat()
+
+        name = 'time_series:forecasting:Mamba'
+        ref = load(root / 'references/22.json')['items'][name]['contract']
+        ok_st, ok_err = evaluate(
+            book, name, 'contract', 'synthetic', ref,
+            deepcopy(ref['outputs']), stamp, issue=22, task='long_term_forecast',
+        )
+        self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
+        bad_exact = deepcopy(ref['outputs'])
+        bad_exact['cuda_fast_path_used'] = True
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_exact, stamp, issue=22, task='long_term_forecast')[0],
+            'failed',
+        )
+        bad_num = deepcopy(ref['outputs'])
+        bad_num['output_no_mark'][0][0][0] += 1e-2
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_num, stamp, issue=22, task='long_term_forecast')[0],
+            'failed',
+        )
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     deepcopy(ref['outputs']), book['approval']['date'], issue=22, task='long_term_forecast')[0],
+            'difference_only',
+        )
+
     @unittest.skipUnless(HAS_TORCH, 'requires torch in fixed reference env')
     def test_mamba_ref_keys_chunk_parity_and_step(self):
         import torch

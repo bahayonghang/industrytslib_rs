@@ -12,5 +12,7 @@ pub mod frequency;
 pub mod fusion;
 #[cfg(feature = "future-cv")]
 pub mod future_cv;
+#[cfg(feature = "mamba")]
+pub mod mamba;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
