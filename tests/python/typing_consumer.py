@@ -20,6 +20,7 @@ from industrytslib_rs import (
     run_frequency,
     run_fusion,
     run_future_cv,
+    run_mamba,
     run_monitoring,
     run_pg_moead,
     run_recurrent,
@@ -86,3 +87,5 @@ def consume(
     assert_type(run_frequency("{}", token=token), dict[str, Any])
     assert_type(run_fusion({}, token=token), dict[str, Any])
     assert_type(run_fusion("{}", token=token), dict[str, Any])
+    assert_type(run_mamba({}, token=token), dict[str, Any])
+    assert_type(run_mamba("{}", token=token), dict[str, Any])

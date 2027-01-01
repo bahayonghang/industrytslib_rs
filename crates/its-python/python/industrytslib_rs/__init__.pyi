@@ -22,6 +22,9 @@ from .cpu4 import (
 from .cpu5 import (
     run_fusion as run_fusion,
 )
+from .cpu6 import (
+    run_mamba as run_mamba,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess
