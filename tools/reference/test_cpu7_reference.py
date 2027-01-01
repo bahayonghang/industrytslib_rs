@@ -11,25 +11,24 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu7CasebookTest(unittest.TestCase):
-    def test_version_and_unapproved_manifest(self):
-        from evidence import ROOT, load
+    def test_version_and_approved_manifest(self):
+        from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu7.VERSION, '4.0.1-cpu-7')
-        self.assertIsNone(casebook_cpu7.APPROVAL)
+        self.assertIsNotNone(casebook_cpu7.APPROVAL)
         self.assertEqual(set(casebook_cpu7.GENERATORS), {24})
         self.assertEqual(len(casebook_cpu7.IDS[24]), 8)
-        book_path = ROOT / 'evidence/rules/4.0.1-cpu-7.json'
-        if book_path.is_file():
-            book = load(book_path)
-            self.assertEqual(book['version'], '4.0.1-cpu-7')
-            self.assertEqual(set(book['tickets']), {'24'})
-            self.assertIsNone(book['approval'])
-            synth_cases = book['tickets']['24']['references']['synthetic']['cases']
-            self.assertEqual(set(synth_cases), set(casebook_cpu7.IDS[24]))
-            for name in casebook_cpu7.IDS[24]:
-                obj = synth_cases[name]['train_401']['object']
-                self.assertEqual(len(obj['sha256']), 64)
-                self.assertTrue(obj['reference'].startswith('controlled:4.0.1-cpu-7-24-'))
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-7.json')
+        self.assertEqual(book['version'], '4.0.1-cpu-7')
+        self.assertEqual(set(book['tickets']), {'24'})
+        self.assertEqual(book['approval'], casebook_cpu7.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
+        synth_cases = book['tickets']['24']['references']['synthetic']['cases']
+        self.assertEqual(set(synth_cases), set(casebook_cpu7.IDS[24]))
+        for name in casebook_cpu7.IDS[24]:
+            obj = synth_cases[name]['train_401']['object']
+            self.assertEqual(len(obj['sha256']), 64)
+            self.assertTrue(obj['reference'].startswith('controlled:4.0.1-cpu-7-24-'))
 
     def test_rejects_unregistered_output_and_reused_yangquan_input(self):
         sample = {'m': {'b': {'inputs': {'x': [1.0]}, 'outputs': {'y': [2.0]}}}}
