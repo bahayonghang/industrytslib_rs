@@ -207,7 +207,10 @@ impl MtMambaBase {
         })
     }
 
-    pub fn forward(&self, x_enc: &Tensor) -> Result<(Tensor, Tensor, Tensor), MultiscaleMambaError> {
+    pub fn forward(
+        &self,
+        x_enc: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), MultiscaleMambaError> {
         let (_b, seq_len, width) = x_enc
             .dims3()
             .map_err(|e| tensor_err(MTMAMBA_BASE_ID, "x_enc", e))?;
@@ -409,17 +412,15 @@ impl MtMambaRevin {
                 &[cfg.c_out, cfg.n_points],
                 MTMAMBA_REVIN_ID,
             )?,
-            projection_b: require_f32(
-                params,
-                "projection.bias",
-                &[cfg.c_out],
-                MTMAMBA_REVIN_ID,
-            )?,
+            projection_b: require_f32(params, "projection.bias", &[cfg.c_out], MTMAMBA_REVIN_ID)?,
             config: cfg,
         })
     }
 
-    pub fn forward(&self, x_enc: &Tensor) -> Result<(Tensor, Tensor, Tensor), MultiscaleMambaError> {
+    pub fn forward(
+        &self,
+        x_enc: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor), MultiscaleMambaError> {
         let (_b, seq_len, width) = x_enc
             .dims3()
             .map_err(|e| tensor_err(MTMAMBA_REVIN_ID, "x_enc", e))?;
@@ -605,7 +606,14 @@ impl MtMambaDwt {
             MTMAMBA_DWT_ID,
         )?;
         let mut params = NamedTensors::new();
-        init_graph_params_ms(spec, seed, cfg.n_points, cfg.node_dim, &mut params, MTMAMBA_DWT_ID)?;
+        init_graph_params_ms(
+            spec,
+            seed,
+            cfg.n_points,
+            cfg.node_dim,
+            &mut params,
+            MTMAMBA_DWT_ID,
+        )?;
         init_gp_params_ms(spec, seed, &gp_cfgs, &mut params, MTMAMBA_DWT_ID)?;
         init_wave_mamba_block_params(
             spec,
@@ -696,7 +704,10 @@ impl MtMambaDwt {
         })
     }
 
-    pub fn forward(&self, x_enc: &Tensor) -> Result<(Tensor, Tensor, Vec<Vec<usize>>), MultiscaleMambaError> {
+    pub fn forward(
+        &self,
+        x_enc: &Tensor,
+    ) -> Result<(Tensor, Tensor, Vec<Vec<usize>>), MultiscaleMambaError> {
         let (_b, seq_len, width) = x_enc
             .dims3()
             .map_err(|e| tensor_err(MTMAMBA_DWT_ID, "x_enc", e))?;
@@ -986,8 +997,12 @@ impl MtMambaMoe {
             .moe_block
             .forward(&main_part, training, routing_probs)
             .map_err(|e| tensor_err(MTMAMBA_MOE_ID, "moe_block", e))?;
-        let extra_out = linear_nd_f32(&moe_out.outputs, &self.projection_w, Some(&self.projection_b))
-            .map_err(|e| tensor_err(MTMAMBA_MOE_ID, "projection", e))?;
+        let extra_out = linear_nd_f32(
+            &moe_out.outputs,
+            &self.projection_w,
+            Some(&self.projection_b),
+        )
+        .map_err(|e| tensor_err(MTMAMBA_MOE_ID, "projection", e))?;
         Ok((main_part, extra_out, moe_out))
     }
 }

@@ -392,8 +392,9 @@ impl AnyMultiscaleMambaModel {
             }
         }
         let mut counter = ByteCounter(0);
-        serde_json::to_writer(&mut counter, &cfg_val)
-            .map_err(|_| MultiscaleMambaError::from(invalid("structure", "结构 JSON 序列化失败")))?;
+        serde_json::to_writer(&mut counter, &cfg_val).map_err(|_| {
+            MultiscaleMambaError::from(invalid("structure", "结构 JSON 序列化失败"))
+        })?;
         let cfg_est = counter.0.saturating_mul(2).saturating_add(256);
         let manifest_est = cols
             .iter()
@@ -414,8 +415,9 @@ impl AnyMultiscaleMambaModel {
             ),
             None => None,
         };
-        let struct_bytes = serde_json::to_vec(&cfg_val)
-            .map_err(|_| MultiscaleMambaError::from(invalid("structure", "结构 JSON 序列化失败")))?;
+        let struct_bytes = serde_json::to_vec(&cfg_val).map_err(|_| {
+            MultiscaleMambaError::from(invalid("structure", "结构 JSON 序列化失败"))
+        })?;
         let structure =
             write_file(dir, "structure.json", &struct_bytes).map_err(MultiscaleMambaError::from)?;
         let weights_bytes = encode_multiscale_mamba_safetensors(&params, &bufs)?;
@@ -487,24 +489,25 @@ impl AnyMultiscaleMambaModel {
             transforms: &[],
             partitions: &partitions,
         };
-        let (manifest, _permit) =
-            checked_manifest(directory, &expected, Some(ctx), None).map_err(MultiscaleMambaError::from)?;
+        let (manifest, _permit) = checked_manifest(directory, &expected, Some(ctx), None)
+            .map_err(MultiscaleMambaError::from)?;
         if manifest.package_id != package_id(directory).map_err(MultiscaleMambaError::from)? {
             return Err(invalid("package_id", "包目录与发布标识不符").into());
         }
-        let (struct_bytes, _struct_permit) =
-            read_bytes(directory, &manifest.structure.0, ctx).map_err(MultiscaleMambaError::from)?;
+        let (struct_bytes, _struct_permit) = read_bytes(directory, &manifest.structure.0, ctx)
+            .map_err(MultiscaleMambaError::from)?;
         let _struct_decode_permit = ctx
             .reserve(struct_bytes.len())
             .map_err(MultiscaleMambaError::from)?;
-        let Object(pkg_cfg): Object<Value> = serde_json::from_slice(&struct_bytes).map_err(|_| {
-            MultiscaleMambaError::new(
-                MultiscaleMambaErrorKind::IncompatibleCheckpoint,
-                "structure",
-                expected_id,
-                "推理包结构 JSON 无效",
-            )
-        })?;
+        let Object(pkg_cfg): Object<Value> =
+            serde_json::from_slice(&struct_bytes).map_err(|_| {
+                MultiscaleMambaError::new(
+                    MultiscaleMambaErrorKind::IncompatibleCheckpoint,
+                    "structure",
+                    expected_id,
+                    "推理包结构 JSON 无效",
+                )
+            })?;
         drop(_struct_decode_permit);
         drop(_struct_permit);
         if &pkg_cfg != expected_config {
@@ -540,7 +543,8 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<Value, Error> {
     let mut f = File::create_new(&path).map_err(|_| invalid(name, "创建推理包文件失败"))?;
     f.write_all(bytes)
         .map_err(|_| invalid(name, "写入推理包文件失败"))?;
-    f.sync_all().map_err(|_| invalid(name, "刷盘推理包文件失败"))?;
+    f.sync_all()
+        .map_err(|_| invalid(name, "刷盘推理包文件失败"))?;
     let mut sha = String::with_capacity(64);
     for b in Sha256::digest(bytes) {
         let _ = write!(&mut sha, "{b:02x}");

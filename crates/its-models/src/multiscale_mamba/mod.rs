@@ -540,7 +540,8 @@ pub(crate) fn load_wave_mamba_block(
         )?,
         eps: 1e-5,
     };
-    let mamba = crate::mamba::load_mamba_block(&format!("{prefix}.mamba"), mamba_cfg, params, origin)?;
+    let mamba =
+        crate::mamba::load_mamba_block(&format!("{prefix}.mamba"), mamba_cfg, params, origin)?;
     Ok(WaveMambaBlock {
         in_channels,
         d_model,
@@ -583,7 +584,10 @@ pub(crate) fn insert_wave_mamba_block_params(
     out.insert(format!("{prefix}.in_proj.weight"), block.in_proj_w.clone());
     out.insert(format!("{prefix}.in_proj.bias"), block.in_proj_b.clone());
     crate::mamba::insert_mamba_block_params(&format!("{prefix}.mamba"), &block.mamba, out);
-    out.insert(format!("{prefix}.out_proj.weight"), block.out_proj_w.clone());
+    out.insert(
+        format!("{prefix}.out_proj.weight"),
+        block.out_proj_w.clone(),
+    );
     out.insert(format!("{prefix}.out_proj.bias"), block.out_proj_b.clone());
 }
 
@@ -653,9 +657,11 @@ pub(crate) fn init_moe_block_params_ms(
         )?,
     );
     for e in 0..num_experts {
-        for (k, shape) in
-            crate::frequency::wavemoe::expert_param_specs(&format!("moe.experts.experts.{e}"), dim, false)
-        {
+        for (k, shape) in crate::frequency::wavemoe::expert_param_specs(
+            &format!("moe.experts.experts.{e}"),
+            dim,
+            false,
+        ) {
             params.insert(k.clone(), spec.gen_tensor(seed, &k, &shape, origin)?);
         }
     }
@@ -671,16 +677,14 @@ pub(crate) fn init_moe_block_params_ms(
     Ok(())
 }
 
-pub(crate) fn add_moe_block_keys(
-    dim: usize,
-    num_experts: usize,
-    expected: &mut BTreeSet<String>,
-) {
+pub(crate) fn add_moe_block_keys(dim: usize, num_experts: usize, expected: &mut BTreeSet<String>) {
     expected.insert("moe.gate.to_gates.weight".into());
     for e in 0..num_experts {
-        for (k, _) in
-            crate::frequency::wavemoe::expert_param_specs(&format!("moe.experts.experts.{e}"), dim, false)
-        {
+        for (k, _) in crate::frequency::wavemoe::expert_param_specs(
+            &format!("moe.experts.experts.{e}"),
+            dim,
+            false,
+        ) {
             expected.insert(k);
         }
     }
@@ -701,7 +705,11 @@ pub(crate) fn insert_moe_block_params(
         moe_block.moe.gate.to_gates_weight.clone(),
     );
     for (e, exp) in moe_block.moe.experts.iter().enumerate() {
-        crate::frequency::wavemoe::insert_expert_params(&format!("moe.experts.experts.{e}"), exp, out);
+        crate::frequency::wavemoe::insert_expert_params(
+            &format!("moe.experts.experts.{e}"),
+            exp,
+            out,
+        );
     }
     out.insert(
         "moe_block.moe_prenorm.gamma".into(),
@@ -984,7 +992,8 @@ mod tests {
             )
         })?;
         assert!(
-            AnyMultiscaleMambaModel::decode_from_safetensors(MTMAMBA_BASE_ID, &val, &bytes).is_err()
+            AnyMultiscaleMambaModel::decode_from_safetensors(MTMAMBA_BASE_ID, &val, &bytes)
+                .is_err()
         );
 
         let qc_bad: QcMtWaveSmeConfig = serde_json::from_value(serde_json::json!({

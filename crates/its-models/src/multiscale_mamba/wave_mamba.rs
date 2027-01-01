@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use candle_core::Tensor;
 use its_nn::frequency::graph::{GpModule, GraphConstructor};
 use its_nn::frequency::wavelet::{Dwt1dForward, Dwt1dInverse};
-use its_nn::multiscale_mamba::WaveMambaBlock;
 use its_nn::mamba::MambaBlockConfig;
+use its_nn::multiscale_mamba::WaveMambaBlock;
 use its_nn::revin::RevIN;
 use its_nn::st_moe::{MoeOutput, SparseMoEBlock};
 use its_nn::tensor_ops::linear_nd_f32;
@@ -21,12 +21,12 @@ use crate::frequency::wavemoe::build_moe_block_from_state;
 
 use super::{
     InitSpec, MTWAVEMAMBA_ID, MTWAVEMAMBA_MOE_ID, MultiscaleMambaError, MultiscaleMambaErrorKind,
-    MultiscaleMambaModel, NamedTensors, WAVEMAMBA_ID, add_moe_block_keys, add_wave_mamba_block_keys,
-    check_dropout_zero, check_exact_keys, dwt_buffer_keys, gp_wavelet_forward, init_gp_params_ms,
-    init_graph_params_ms, init_moe_block_params_ms, init_wave_mamba_block_params,
-    insert_dwt_buffers, insert_moe_block_params, insert_moe_threshold_buffers,
-    insert_wave_mamba_block_params, load_dwt_idwt_pair, load_wave_mamba_block,
-    moe_threshold_buffer_keys, require_f32, tensor_err,
+    MultiscaleMambaModel, NamedTensors, WAVEMAMBA_ID, add_moe_block_keys,
+    add_wave_mamba_block_keys, check_dropout_zero, check_exact_keys, dwt_buffer_keys,
+    gp_wavelet_forward, init_gp_params_ms, init_graph_params_ms, init_moe_block_params_ms,
+    init_wave_mamba_block_params, insert_dwt_buffers, insert_moe_block_params,
+    insert_moe_threshold_buffers, insert_wave_mamba_block_params, load_dwt_idwt_pair,
+    load_wave_mamba_block, moe_threshold_buffer_keys, require_f32, tensor_err,
 };
 
 fn default_true() -> bool {
@@ -211,7 +211,14 @@ impl WaveMamba {
                 spec.gen_tensor(seed, "revin_layer.affine_bias", &[ch], WAVEMAMBA_ID)?,
             );
         }
-        init_graph_params_ms(spec, seed, cfg.n_points, cfg.node_dim, &mut params, WAVEMAMBA_ID)?;
+        init_graph_params_ms(
+            spec,
+            seed,
+            cfg.n_points,
+            cfg.node_dim,
+            &mut params,
+            WAVEMAMBA_ID,
+        )?;
         init_gp_params_ms(spec, seed, &gp_cfgs, &mut params, WAVEMAMBA_ID)?;
         init_wave_mamba_block_params(
             spec,
@@ -239,7 +246,12 @@ impl WaveMamba {
         if dv > 0 {
             params.insert(
                 "output_proj.weight".into(),
-                spec.gen_tensor(seed, "output_proj.weight", &[dv, cfg.n_points], WAVEMAMBA_ID)?,
+                spec.gen_tensor(
+                    seed,
+                    "output_proj.weight",
+                    &[dv, cfg.n_points],
+                    WAVEMAMBA_ID,
+                )?,
             );
             params.insert(
                 "output_proj.bias".into(),
@@ -336,7 +348,12 @@ impl WaveMamba {
                     &[dv, cfg.n_points],
                     WAVEMAMBA_ID,
                 )?),
-                Some(require_f32(params, "output_proj.bias", &[dv], WAVEMAMBA_ID)?),
+                Some(require_f32(
+                    params,
+                    "output_proj.bias",
+                    &[dv],
+                    WAVEMAMBA_ID,
+                )?),
             )
         } else {
             (None, None)
@@ -354,20 +371,20 @@ impl WaveMamba {
                 &[cfg.eff_c_out(), cfg.n_points],
                 WAVEMAMBA_ID,
             )?,
-            projection_b: require_f32(
-                params,
-                "projection.bias",
-                &[cfg.eff_c_out()],
-                WAVEMAMBA_ID,
-            )?,
+            projection_b: require_f32(params, "projection.bias", &[cfg.eff_c_out()], WAVEMAMBA_ID)?,
             output_proj_w,
             output_proj_b,
             config: cfg,
         })
     }
 
-    pub fn forward(&self, x_enc: &Tensor) -> Result<(WaveMambaOutput, Vec<Vec<usize>>), MultiscaleMambaError> {
-        let (_b, seq_len, width) = x_enc.dims3().map_err(|e| tensor_err(WAVEMAMBA_ID, "x_enc", e))?;
+    pub fn forward(
+        &self,
+        x_enc: &Tensor,
+    ) -> Result<(WaveMambaOutput, Vec<Vec<usize>>), MultiscaleMambaError> {
+        let (_b, seq_len, width) = x_enc
+            .dims3()
+            .map_err(|e| tensor_err(WAVEMAMBA_ID, "x_enc", e))?;
         if seq_len != self.config.seq_len || width != self.config.n_points {
             return Err(MultiscaleMambaError::new(
                 MultiscaleMambaErrorKind::InvalidInput,
@@ -378,7 +395,9 @@ impl WaveMamba {
         }
         let (x_in, stats) = match &self.revin {
             Some(rv) => {
-                let (xn, st) = rv.norm(x_enc).map_err(|e| tensor_err(WAVEMAMBA_ID, "revin", e))?;
+                let (xn, st) = rv
+                    .norm(x_enc)
+                    .map_err(|e| tensor_err(WAVEMAMBA_ID, "revin", e))?;
                 (xn, Some(st))
             }
             None => (x_enc.clone(), None),
@@ -405,7 +424,13 @@ impl WaveMamba {
         if let (Some(w), Some(b)) = (&self.output_proj_w, &self.output_proj_b) {
             let extra_out = linear_nd_f32(&pred_out, w, Some(b))
                 .map_err(|e| tensor_err(WAVEMAMBA_ID, "output_proj", e))?;
-            Ok((WaveMambaOutput::Dual { main_part, extra_out }, shapes))
+            Ok((
+                WaveMambaOutput::Dual {
+                    main_part,
+                    extra_out,
+                },
+                shapes,
+            ))
         } else {
             Ok((WaveMambaOutput::Single(main_part), shapes))
         }
@@ -585,7 +610,14 @@ impl MTWaveMamba {
                 spec.gen_tensor(seed, "revin_layer.affine_bias", &[ch], MTWAVEMAMBA_ID)?,
             );
         }
-        init_graph_params_ms(spec, seed, cfg.n_points, cfg.node_dim, &mut params, MTWAVEMAMBA_ID)?;
+        init_graph_params_ms(
+            spec,
+            seed,
+            cfg.n_points,
+            cfg.node_dim,
+            &mut params,
+            MTWAVEMAMBA_ID,
+        )?;
         init_gp_params_ms(spec, seed, &gp_cfgs, &mut params, MTWAVEMAMBA_ID)?;
         init_wave_mamba_block_params(
             spec,
@@ -598,7 +630,12 @@ impl MTWaveMamba {
         )?;
         params.insert(
             "output_proj.weight".into(),
-            spec.gen_tensor(seed, "output_proj.weight", &[cfg.c_out, cfg.n_points], MTWAVEMAMBA_ID)?,
+            spec.gen_tensor(
+                seed,
+                "output_proj.weight",
+                &[cfg.c_out, cfg.n_points],
+                MTWAVEMAMBA_ID,
+            )?,
         );
         params.insert(
             "output_proj.bias".into(),
@@ -698,9 +735,13 @@ impl MTWaveMamba {
         })
     }
 
-    pub fn forward(&self, x_enc: &Tensor) -> Result<(Tensor, Tensor, Vec<Vec<usize>>), MultiscaleMambaError> {
-        let (_b, seq_len, width) =
-            x_enc.dims3().map_err(|e| tensor_err(MTWAVEMAMBA_ID, "x_enc", e))?;
+    pub fn forward(
+        &self,
+        x_enc: &Tensor,
+    ) -> Result<(Tensor, Tensor, Vec<Vec<usize>>), MultiscaleMambaError> {
+        let (_b, seq_len, width) = x_enc
+            .dims3()
+            .map_err(|e| tensor_err(MTWAVEMAMBA_ID, "x_enc", e))?;
         if seq_len != self.config.seq_len || width != self.config.n_points {
             return Err(MultiscaleMambaError::new(
                 MultiscaleMambaErrorKind::InvalidInput,
@@ -711,7 +752,9 @@ impl MTWaveMamba {
         }
         let (x_in, stats) = match &self.revin {
             Some(rv) => {
-                let (xn, st) = rv.norm(x_enc).map_err(|e| tensor_err(MTWAVEMAMBA_ID, "revin", e))?;
+                let (xn, st) = rv
+                    .norm(x_enc)
+                    .map_err(|e| tensor_err(MTWAVEMAMBA_ID, "revin", e))?;
                 (xn, Some(st))
             }
             None => (x_enc.clone(), None),
@@ -1040,8 +1083,13 @@ impl MTWaveMambaMoe {
         for (i, gc) in gp_cfgs.into_iter().enumerate() {
             nets.push(load_gp_module(i, gc, params, MTWAVEMAMBA_MOE_ID)?);
         }
-        let mamba_block =
-            load_wave_mamba_block("mamba_block", cfg.n_points, &m_cfg, params, MTWAVEMAMBA_MOE_ID)?;
+        let mamba_block = load_wave_mamba_block(
+            "mamba_block",
+            cfg.n_points,
+            &m_cfg,
+            params,
+            MTWAVEMAMBA_MOE_ID,
+        )?;
         let moe_block = build_moe_block_from_state(
             cfg.n_points,
             cfg.num_experts,
@@ -1064,12 +1112,7 @@ impl MTWaveMambaMoe {
                 &[cfg.c_out, cfg.n_points],
                 MTWAVEMAMBA_MOE_ID,
             )?,
-            projection_b: require_f32(
-                params,
-                "projection.bias",
-                &[cfg.c_out],
-                MTWAVEMAMBA_MOE_ID,
-            )?,
+            projection_b: require_f32(params, "projection.bias", &[cfg.c_out], MTWAVEMAMBA_MOE_ID)?,
             config: cfg,
         })
     }
@@ -1124,8 +1167,12 @@ impl MTWaveMambaMoe {
             .moe_block
             .forward(&moe_feat, training, routing_probs)
             .map_err(|e| tensor_err(MTWAVEMAMBA_MOE_ID, "moe_block", e))?;
-        let extra_out = linear_nd_f32(&moe_out.outputs, &self.projection_w, Some(&self.projection_b))
-            .map_err(|e| tensor_err(MTWAVEMAMBA_MOE_ID, "projection", e))?;
+        let extra_out = linear_nd_f32(
+            &moe_out.outputs,
+            &self.projection_w,
+            Some(&self.projection_b),
+        )
+        .map_err(|e| tensor_err(MTWAVEMAMBA_MOE_ID, "projection", e))?;
         Ok((main_part, extra_out, moe_out, moe_feat, shapes))
     }
 }

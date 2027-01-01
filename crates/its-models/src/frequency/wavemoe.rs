@@ -98,7 +98,11 @@ pub enum WaveMoeOutput {
     },
 }
 
-pub(crate) fn expert_param_specs(prefix: &str, dim: usize, prenorm: bool) -> Vec<(String, Vec<usize>)> {
+pub(crate) fn expert_param_specs(
+    prefix: &str,
+    dim: usize,
+    prenorm: bool,
+) -> Vec<(String, Vec<usize>)> {
     let hidden = (dim * 4 * 2) / 3;
     let mut specs = Vec::new();
     let (l1, g, l2) = if prenorm {

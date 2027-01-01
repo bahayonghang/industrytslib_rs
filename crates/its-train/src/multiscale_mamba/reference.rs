@@ -3,6 +3,7 @@
 use candle_core::{DType, Device, Tensor, Var};
 use its_core::{Error, RunContext};
 use its_models::mamba::PINNED_MAMBA_SSM_REV;
+use its_models::mamba::its_nn;
 use its_models::multiscale_mamba::{
     MTMAMBA_BASE_ID, MTMAMBA_DWT_ID, MTMAMBA_MOE_ID, MTMAMBA_REVIN_ID, MTWAVEMAMBA_ID,
     MTWAVEMAMBA_MOE_ID, MTWaveMamba, MTWaveMambaConfig, MTWaveMambaMoe, MTWaveMambaMoeConfig,
@@ -11,7 +12,6 @@ use its_models::multiscale_mamba::{
     MultiscaleMambaModel, NamedTensors, QC_MTWAVE_SME_ID, QcMtWaveSme, QcMtWaveSmeConfig,
     WAVEMAMBA_ID, WaveMamba, WaveMambaConfig, WaveMambaOutput,
 };
-use its_models::mamba::its_nn;
 use its_nn::multiscale_mamba::{MambaExpert, SrSme};
 use its_nn::revin::RevIN;
 use its_nn::tensor_ops::linear_nd_f32;
@@ -20,7 +20,8 @@ use serde_json::{Map, Value, json};
 use crate::mamba::reference::check_module_scan_chunk;
 use crate::mamba::{
     AdamOptimizer, mse_loss, parse_f32_tensor, require_f64, require_obj_field, require_str,
-    require_u64, require_usize, tensor_all_finite, tensor_l2_f64, tensor_to_json, tensors_bit_equal,
+    require_u64, require_usize, tensor_all_finite, tensor_l2_f64, tensor_to_json,
+    tensors_bit_equal,
 };
 
 use super::{
@@ -88,7 +89,12 @@ fn copy_matching(dst: &NamedTensors, src: &NamedTensors, key_map: &[(&str, &str)
     out
 }
 
-fn max_abs_diff(a: &Tensor, b: &Tensor, id: &str, field: &str) -> Result<f64, MultiscaleMambaError> {
+fn max_abs_diff(
+    a: &Tensor,
+    b: &Tensor,
+    id: &str,
+    field: &str,
+) -> Result<f64, MultiscaleMambaError> {
     let va = a
         .detach()
         .sub(&b.detach())
@@ -181,19 +187,32 @@ fn srsme_from_params(
 fn wavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = WAVEMAMBA_ID;
-    let cfg_d: WaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_s: WaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "single_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_nr: WaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "no_revin_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg_d: WaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_s: WaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "single_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_nr: WaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "no_revin_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -205,11 +224,15 @@ fn wavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multisc
     let m_s = WaveMamba::init(cfg_s, &spec, seed)?;
     let m_nr = WaveMamba::init(cfg_nr, &spec, seed)?;
     let dwt_bufs = m_d.f32_buffers()?;
-    let opt = AdamOptimizer::new(&m_d.named_parameters(), 1e-3, id).map_err(MultiscaleMambaError::from)?;
+    let opt = AdamOptimizer::new(&m_d.named_parameters(), 1e-3, id)
+        .map_err(MultiscaleMambaError::from)?;
     let m_w = WaveMamba::from_state(cfg_d.clone(), &opt.params_map(), Some(&dwt_bufs))?;
     let xv = Var::from_tensor(&x).map_err(|e| ms_c_err(id, "xv", e))?;
     let (main_p, extra_p) = match m_w.forward(xv.as_tensor())?.0 {
-        WaveMambaOutput::Dual { main_part, extra_out } => (main_part, extra_out),
+        WaveMambaOutput::Dual {
+            main_part,
+            extra_out,
+        } => (main_part, extra_out),
         WaveMambaOutput::Single(_) => {
             return Err(cfg_err(id));
         }
@@ -228,9 +251,19 @@ fn wavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multisc
         .transpose()
         .map_err(MultiscaleMambaError::from)?
         .unwrap_or(false);
-    let gl2 = opt.grad_l2_map(&grads, id).map_err(MultiscaleMambaError::from)?;
-    let proj_zero = gl2.get("projection.weight").and_then(Value::as_f64).unwrap_or(1.0) == 0.0
-        && gl2.get("projection.bias").and_then(Value::as_f64).unwrap_or(1.0) == 0.0;
+    let gl2 = opt
+        .grad_l2_map(&grads, id)
+        .map_err(MultiscaleMambaError::from)?;
+    let proj_zero = gl2
+        .get("projection.weight")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        == 0.0
+        && gl2
+            .get("projection.bias")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            == 0.0;
 
     let out_s = match m_s.forward(&x)?.0 {
         WaveMambaOutput::Single(t) => t,
@@ -241,11 +274,17 @@ fn wavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multisc
         WaveMambaOutput::Dual { .. } => return Err(cfg_err(id)),
     };
     let (perm_m, perm_e) = match m_d.forward(&permute_pair(&x, id)?)?.0 {
-        WaveMambaOutput::Dual { main_part, extra_out } => (main_part, extra_out),
+        WaveMambaOutput::Dual {
+            main_part,
+            extra_out,
+        } => (main_part, extra_out),
         WaveMambaOutput::Single(_) => return Err(cfg_err(id)),
     };
     let (cst_m, cst_e) = match m_d.forward(&const_x)?.0 {
-        WaveMambaOutput::Dual { main_part, extra_out } => (main_part, extra_out),
+        WaveMambaOutput::Dual {
+            main_part,
+            extra_out,
+        } => (main_part, extra_out),
         WaveMambaOutput::Single(_) => return Err(cfg_err(id)),
     };
     let (dwt_shapes, out_dims) = dwt_shapes_and_out_dims(&m_d.dwt, &m_d.nets, &x, id)?;
@@ -278,16 +317,26 @@ fn wavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multisc
 fn mtwavemamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTWAVEMAMBA_ID;
-    let cfg: MTWaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_nr: MTWaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "no_revin_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MTWaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_nr: MTWaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "no_revin_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -347,19 +396,32 @@ fn mtwavemamba_moe_contract(
 ) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTWAVEMAMBA_MOE_ID;
-    let cfg: MTWaveMambaMoeConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_nr: MTWaveMambaMoeConfig =
-        serde_json::from_value(require_obj_field(inputs, "no_revin_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_pair: MTWaveMambaConfig =
-        serde_json::from_value(require_obj_field(inputs, "paired_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MTWaveMambaMoeConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_nr: MTWaveMambaMoeConfig = serde_json::from_value(
+        require_obj_field(inputs, "no_revin_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_pair: MTWaveMambaConfig = serde_json::from_value(
+        require_obj_field(inputs, "paired_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -440,13 +502,20 @@ fn mtwavemamba_moe_contract(
 fn mtmamba_base_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTMAMBA_BASE_ID;
-    let cfg: MtMambaBaseConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MtMambaBaseConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -495,13 +564,20 @@ fn mtmamba_base_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
 fn mtmamba_revin_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTMAMBA_REVIN_ID;
-    let cfg: MtMambaRevinConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MtMambaRevinConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -536,14 +612,18 @@ fn mtmamba_revin_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Mul
         eps: m.revin.eps,
         subtract_last: m.revin.subtract_last,
         affine_weight: Some(
-            Tensor::ones(cfg.n_points, DType::F32, &Device::Cpu).map_err(|e| ms_c_err(id, "rw", e))?,
+            Tensor::ones(cfg.n_points, DType::F32, &Device::Cpu)
+                .map_err(|e| ms_c_err(id, "rw", e))?,
         ),
         affine_bias: Some(
-            Tensor::zeros(cfg.n_points, DType::F32, &Device::Cpu).map_err(|e| ms_c_err(id, "rb", e))?,
+            Tensor::zeros(cfg.n_points, DType::F32, &Device::Cpu)
+                .map_err(|e| ms_c_err(id, "rb", e))?,
         ),
     };
     let (rn, st) = rv_unit.norm(&x).map_err(|e| ms_c_err(id, "rn", e))?;
-    let rt = rv_unit.denorm(&rn, &st).map_err(|e| ms_c_err(id, "rt", e))?;
+    let rt = rv_unit
+        .denorm(&rn, &st)
+        .map_err(|e| ms_c_err(id, "rt", e))?;
     let rt_max = max_abs_diff(&rt, &x, id, "rt_max")?;
 
     let (base_m, base_e, _) = m_base.forward(&x)?;
@@ -576,16 +656,26 @@ fn mtmamba_revin_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Mul
 fn mtmamba_dwt_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTMAMBA_DWT_ID;
-    let cfg: MtMambaDwtConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_base: MtMambaBaseConfig =
-        serde_json::from_value(require_obj_field(inputs, "paired_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MtMambaDwtConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_base: MtMambaBaseConfig = serde_json::from_value(
+        require_obj_field(inputs, "paired_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -646,16 +736,26 @@ fn mtmamba_dwt_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multi
 fn mtmamba_moe_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = MTMAMBA_MOE_ID;
-    let cfg: MtMambaMoeConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
-    let cfg_base: MtMambaBaseConfig =
-        serde_json::from_value(require_obj_field(inputs, "paired_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: MtMambaMoeConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
+    let cfg_base: MtMambaBaseConfig = serde_json::from_value(
+        require_obj_field(inputs, "paired_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let const_x = parse_f32_tensor(
         require_obj_field(inputs, "const_x", id).map_err(MultiscaleMambaError::from)?,
         "const_x",
@@ -691,7 +791,8 @@ fn mtmamba_moe_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Multi
         .map_err(MultiscaleMambaError::from)?
         .unwrap_or(false);
     let (base_m, base_e, _) = m_base.forward(&x)?;
-    let main_eq = tensors_bit_equal(&main_p, &base_m, id, "main_eq").map_err(MultiscaleMambaError::from)?;
+    let main_eq =
+        tensors_bit_equal(&main_p, &base_m, id, "main_eq").map_err(MultiscaleMambaError::from)?;
     let (perm_m, perm_e, _) = m.forward(&permute_pair(&x, id)?, false, Some(&rp))?;
     let (cst_m, cst_e, _) = m.forward(&const_x, false, Some(&rp))?;
     let cst_ok = tensor_all_finite(&cst_m, id, "cm").map_err(MultiscaleMambaError::from)?
@@ -736,16 +837,28 @@ fn qc_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMamb
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = QC_MTWAVE_SME_ID;
     let cfg_val = require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?;
-    let cfg_ssm: QcMtWaveSmeConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-    let cfg_torch: QcMtWaveSmeConfig =
-        serde_json::from_value(require_obj_field(inputs, "torch_config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg_ssm: QcMtWaveSmeConfig =
+        serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+    let cfg_torch: QcMtWaveSmeConfig = serde_json::from_value(
+        require_obj_field(inputs, "torch_config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
-    let x_lf = parse_f32_tensor(require_obj_field(inputs, "x_lf", id).map_err(MultiscaleMambaError::from)?, "x_lf", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
+    let x_lf = parse_f32_tensor(
+        require_obj_field(inputs, "x_lf", id).map_err(MultiscaleMambaError::from)?,
+        "x_lf",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let x_lf_alt = parse_f32_tensor(
         require_obj_field(inputs, "x_lf_alt", id).map_err(MultiscaleMambaError::from)?,
         "x_lf_alt",
@@ -816,10 +929,12 @@ fn qc_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMamb
         .get(xv.as_tensor())
         .zip(grads.get(lfv.as_tensor()))
         .map(|(gx, gl)| -> Result<bool, MultiscaleMambaError> {
-            Ok(tensor_all_finite(gx, id, "gx").map_err(MultiscaleMambaError::from)?
-                && tensor_all_finite(gl, id, "gl").map_err(MultiscaleMambaError::from)?
-                && tensor_l2_f64(gx, id, "gx").map_err(MultiscaleMambaError::from)? > 0.0
-                && tensor_l2_f64(gl, id, "gl").map_err(MultiscaleMambaError::from)? > 0.0)
+            Ok(
+                tensor_all_finite(gx, id, "gx").map_err(MultiscaleMambaError::from)?
+                    && tensor_all_finite(gl, id, "gl").map_err(MultiscaleMambaError::from)?
+                    && tensor_l2_f64(gx, id, "gx").map_err(MultiscaleMambaError::from)? > 0.0
+                    && tensor_l2_f64(gl, id, "gl").map_err(MultiscaleMambaError::from)? > 0.0,
+            )
         })
         .transpose()?
         .unwrap_or(false);
@@ -833,7 +948,9 @@ fn qc_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMamb
 
     let gm = m_ssm.graph_modulator.as_ref().ok_or_else(|| cfg_err(id))?;
     let adj = gm.forward(&x_lf).map_err(|e| ms_c_err(id, "adj", e))?;
-    let adj_alt = gm.forward(&x_lf_alt).map_err(|e| ms_c_err(id, "adj_alt", e))?;
+    let adj_alt = gm
+        .forward(&x_lf_alt)
+        .map_err(|e| ms_c_err(id, "adj_alt", e))?;
     let adj_row_sums = adj.sum(2).map_err(|e| ms_c_err(id, "row_sums", e))?;
     let lf_adj_diff = tensor_l2_f64(
         &adj_alt.sub(&adj).map_err(|e| ms_c_err(id, "adj_d", e))?,
@@ -863,7 +980,8 @@ fn qc_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMamb
     let cst_out = m_ssm.forward(&const_x, &x_lf)?;
     let cst_q = cst_out.quality_pred.as_ref().ok_or_else(|| cfg_err(id))?;
     let perm_out = m_ssm.forward(&permute_pair(&x, id)?, &permute_pair(&x_lf, id)?)?;
-    let cst_ok = tensor_all_finite(&cst_out.main_output, id, "cm").map_err(MultiscaleMambaError::from)?
+    let cst_ok = tensor_all_finite(&cst_out.main_output, id, "cm")
+        .map_err(MultiscaleMambaError::from)?
         && tensor_all_finite(cst_q, id, "cq").map_err(MultiscaleMambaError::from)?;
 
     let mut meaningless_cfg = cfg_val.clone();
@@ -935,17 +1053,28 @@ fn qc_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMamb
 fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, MultiscaleMambaError> {
     ctx.check().map_err(MultiscaleMambaError::from)?;
     let id = QC_MTWAVE_SME_ID;
-    let cfg: QcMtWaveSmeConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id).map_err(MultiscaleMambaError::from)?.clone())
-            .map_err(|_| cfg_err(id))?;
+    let cfg: QcMtWaveSmeConfig = serde_json::from_value(
+        require_obj_field(inputs, "config", id)
+            .map_err(MultiscaleMambaError::from)?
+            .clone(),
+    )
+    .map_err(|_| cfg_err(id))?;
     let spec = parse_init_spec(inputs, id)?;
     let seed = require_u64(inputs, "init_seed", id).map_err(MultiscaleMambaError::from)?;
     let split_at = require_usize(inputs, "split_at", id).map_err(MultiscaleMambaError::from)?;
     let lr = require_f64(inputs, "lr", id).map_err(MultiscaleMambaError::from)?;
-    let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-        .map_err(MultiscaleMambaError::from)?;
-    let x_lf = parse_f32_tensor(require_obj_field(inputs, "x_lf", id).map_err(MultiscaleMambaError::from)?, "x_lf", id)
-        .map_err(MultiscaleMambaError::from)?;
+    let x = parse_f32_tensor(
+        require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+        "x",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
+    let x_lf = parse_f32_tensor(
+        require_obj_field(inputs, "x_lf", id).map_err(MultiscaleMambaError::from)?,
+        "x_lf",
+        id,
+    )
+    .map_err(MultiscaleMambaError::from)?;
     let feat = parse_f32_tensor(
         require_obj_field(inputs, "srsme_feat", id).map_err(MultiscaleMambaError::from)?,
         "srsme_feat",
@@ -1000,7 +1129,9 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         .and_then(|t| t.sum(1))
         .map_err(|e| ms_c_err(id, "h_dense", e))?;
     let q_dense = linear_nd_f32(
-        &h_dense.reshape((batch * horizon, nodes)).map_err(|e| ms_c_err(id, "hr", e))?,
+        &h_dense
+            .reshape((batch * horizon, nodes))
+            .map_err(|e| ms_c_err(id, "hr", e))?,
         &srsme.quality_head_w,
         Some(&srsme.quality_head_b),
     )
@@ -1015,7 +1146,9 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         .collect();
     let opt_bal = AdamOptimizer::new(&srsme_params, lr, id).map_err(MultiscaleMambaError::from)?;
     let srsme_bal = srsme_from_params(srsme, &opt_bal.params_map(), id)?;
-    let (_, aux_bal) = srsme_bal.forward(&feat).map_err(|e| ms_c_err(id, "bal", e))?;
+    let (_, aux_bal) = srsme_bal
+        .forward(&feat)
+        .map_err(|e| ms_c_err(id, "bal", e))?;
     let bal_grads = aux_bal
         .moe_balance_loss
         .backward()
@@ -1036,20 +1169,29 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         .map_err(|e| ms_c_err(id, "ugb", e))?;
     srsme_unr.top_k = 1;
     let feat3 = feat.narrow(0, 0, 3).map_err(|e| ms_c_err(id, "feat3", e))?;
-    let (_, aux_unr) = srsme_unr.forward(&feat3).map_err(|e| ms_c_err(id, "unr", e))?;
+    let (_, aux_unr) = srsme_unr
+        .forward(&feat3)
+        .map_err(|e| ms_c_err(id, "unr", e))?;
 
     let mut c_dis = cfg.clone();
     c_dis.quality_task_enabled = false;
     let m_dis = QcMtWaveSme::init(c_dis.clone(), &spec, seed)?;
     let dis_bufs = m_dis.f32_buffers()?;
-    let mut opt_dis = AdamOptimizer::new(&m_dis.named_parameters(), lr, id).map_err(MultiscaleMambaError::from)?;
+    let mut opt_dis = AdamOptimizer::new(&m_dis.named_parameters(), lr, id)
+        .map_err(MultiscaleMambaError::from)?;
     let m_dis_w = QcMtWaveSme::from_state(c_dis, &opt_dis.params_map(), Some(&dis_bufs))?;
     let dis_out = m_dis_w.forward(&x, &x_lf)?;
     let dis_loss = mse_loss(&dis_out.main_output, &ym, id).map_err(MultiscaleMambaError::from)?;
-    let dis_loss_val = dis_loss.to_scalar::<f32>().map_err(|e| ms_c_err(id, "dl", e))? as f64;
+    let dis_loss_val = dis_loss
+        .to_scalar::<f32>()
+        .map_err(|e| ms_c_err(id, "dl", e))? as f64;
     let dis_grads = dis_loss.backward().map_err(|e| ms_c_err(id, "dbwd", e))?;
-    opt_dis.step(&dis_grads, id).map_err(MultiscaleMambaError::from)?;
-    let dis_updated_l2 = opt_dis.param_l2_map(id).map_err(MultiscaleMambaError::from)?;
+    opt_dis
+        .step(&dis_grads, id)
+        .map_err(MultiscaleMambaError::from)?;
+    let dis_updated_l2 = opt_dis
+        .param_l2_map(id)
+        .map_err(MultiscaleMambaError::from)?;
 
     let bufs = m_ssm.f32_buffers()?;
     let yq_pert = q_mask
@@ -1057,12 +1199,21 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         .and_then(|inv| inv.affine(100.0, 0.0))
         .and_then(|off| yq.add(&off))
         .map_err(|e| ms_c_err(id, "yq_pert", e))?;
-    let masked_step = |yq_in: &Tensor| -> Result<(f64, f64, f64, f64, Map<String, Value>), MultiscaleMambaError> {
-        let opt_m = AdamOptimizer::new(&m_ssm.named_parameters(), lr, id).map_err(MultiscaleMambaError::from)?;
+    let masked_step = |yq_in: &Tensor| -> Result<
+        (f64, f64, f64, f64, Map<String, Value>),
+        MultiscaleMambaError,
+    > {
+        let opt_m = AdamOptimizer::new(&m_ssm.named_parameters(), lr, id)
+            .map_err(MultiscaleMambaError::from)?;
         let mm = QcMtWaveSme::from_state(cfg.clone(), &opt_m.params_map(), Some(&bufs))?;
         let mo = mm.forward(&x, &x_lf)?;
         let qp = mo.quality_pred.as_ref().ok_or_else(|| cfg_err(id))?;
-        let bl = mo.srsme_aux.as_ref().ok_or_else(|| cfg_err(id))?.moe_balance_loss.clone();
+        let bl = mo
+            .srsme_aux
+            .as_ref()
+            .ok_or_else(|| cfg_err(id))?
+            .moe_balance_loss
+            .clone();
         let lm = mse_loss(&mo.main_output, &ym, id).map_err(MultiscaleMambaError::from)?;
         let lq = masked_mse(qp, yq_in, &q_mask, id)?;
         let tot = lm
@@ -1075,7 +1226,9 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
             lq.to_scalar::<f32>().map_err(|e| ms_c_err(id, "lq", e))? as f64,
             bl.to_scalar::<f32>().map_err(|e| ms_c_err(id, "bl", e))? as f64,
             tot.to_scalar::<f32>().map_err(|e| ms_c_err(id, "tot", e))? as f64,
-            opt_m.grad_l2_map(&gs, id).map_err(MultiscaleMambaError::from)?,
+            opt_m
+                .grad_l2_map(&gs, id)
+                .map_err(MultiscaleMambaError::from)?,
         ))
     };
     let (lm1, lq1, bl1, tot1, g1) = masked_step(&yq)?;
@@ -1085,7 +1238,8 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
         && g1.iter().all(|(k, v)| g2.get(k) == Some(v));
 
     let z_mask = q_mask.zeros_like().map_err(|e| ms_c_err(id, "zm", e))?;
-    let mut opt_z = AdamOptimizer::new(&m_ssm.named_parameters(), lr, id).map_err(MultiscaleMambaError::from)?;
+    let mut opt_z = AdamOptimizer::new(&m_ssm.named_parameters(), lr, id)
+        .map_err(MultiscaleMambaError::from)?;
     let before_z = opt_z.snapshot_map(id).map_err(MultiscaleMambaError::from)?;
     let mm_z = QcMtWaveSme::from_state(cfg.clone(), &opt_z.params_map(), Some(&bufs))?;
     let zm_o = mm_z.forward(&x, &x_lf)?;
@@ -1137,8 +1291,12 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
             .params_map()
             .values()
             .all(|t| pq_gs.get(t).is_none());
-    opt_pre.step(&pre_gs, id).map_err(MultiscaleMambaError::from)?;
-    let pre_after = opt_pre.snapshot_map(id).map_err(MultiscaleMambaError::from)?;
+    opt_pre
+        .step(&pre_gs, id)
+        .map_err(MultiscaleMambaError::from)?;
+    let pre_after = opt_pre
+        .snapshot_map(id)
+        .map_err(MultiscaleMambaError::from)?;
     let mut pre_after_full = pre_all.clone();
     for (k, v) in pre_after {
         pre_after_full.insert(k, v);
@@ -1156,40 +1314,63 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
     out.insert("top_idx".into(), json!(top_idx_json));
     out.insert(
         "routing_weights".into(),
-        tensor_to_json(&aux_s.routing_weights, id, "routing_weights").map_err(MultiscaleMambaError::from)?,
+        tensor_to_json(&aux_s.routing_weights, id, "routing_weights")
+            .map_err(MultiscaleMambaError::from)?,
     );
     out.insert("sparse_vs_dense_max_diff".into(), json!(sparse_dense_diff));
     out.insert("unrouted_expert_calls".into(), json!(aux_unr.expert_calls));
     out.insert(
         "moe_balance_loss".into(),
-        json!(aux_s.moe_balance_loss.to_scalar::<f32>().map_err(|e| ms_c_err(id, "mbl", e))? as f64),
+        json!(
+            aux_s
+                .moe_balance_loss
+                .to_scalar::<f32>()
+                .map_err(|e| ms_c_err(id, "mbl", e))? as f64
+        ),
     );
     out.insert(
         "router_entropy".into(),
-        json!(aux_s.router_entropy.to_scalar::<f32>().map_err(|e| ms_c_err(id, "re", e))? as f64),
+        json!(
+            aux_s
+                .router_entropy
+                .to_scalar::<f32>()
+                .map_err(|e| ms_c_err(id, "re", e))? as f64
+        ),
     );
     out.insert(
         "expert_load".into(),
-        tensor_to_json(&aux_s.expert_load, id, "expert_load").map_err(MultiscaleMambaError::from)?,
+        tensor_to_json(&aux_s.expert_load, id, "expert_load")
+            .map_err(MultiscaleMambaError::from)?,
     );
     out.insert(
         "expert_importance".into(),
-        tensor_to_json(&aux_s.expert_importance, id, "expert_importance").map_err(MultiscaleMambaError::from)?,
+        tensor_to_json(&aux_s.expert_importance, id, "expert_importance")
+            .map_err(MultiscaleMambaError::from)?,
     );
     out.insert("balance_gate_grad_l2".into(), json!(bal_gate_grad_l2));
     out.insert(
         "disabled_has_quality_modules".into(),
         json!(m_dis.srsme.is_some() || m_dis.quality_head.is_some()),
     );
-    out.insert("disabled_quality_is_none".into(), json!(dis_out.quality_pred.is_none()));
-    out.insert("disabled_aux_empty".into(), json!(dis_out.srsme_aux.is_none()));
+    out.insert(
+        "disabled_quality_is_none".into(),
+        json!(dis_out.quality_pred.is_none()),
+    );
+    out.insert(
+        "disabled_aux_empty".into(),
+        json!(dis_out.srsme_aux.is_none()),
+    );
     out.insert(
         "disabled_main_out".into(),
-        tensor_to_json(&dis_out.main_output, id, "disabled_main_out").map_err(MultiscaleMambaError::from)?,
+        tensor_to_json(&dis_out.main_output, id, "disabled_main_out")
+            .map_err(MultiscaleMambaError::from)?,
     );
     out.insert("disabled_step_loss".into(), json!(dis_loss_val));
     out.insert("disabled_quality_loss_zero".into(), json!(true));
-    out.insert("disabled_step_updated_l2".into(), Value::Object(dis_updated_l2));
+    out.insert(
+        "disabled_step_updated_l2".into(),
+        Value::Object(dis_updated_l2),
+    );
     out.insert("masked_main_loss".into(), json!(lm1));
     out.insert("masked_quality_loss".into(), json!(lq1));
     out.insert("masked_balance_loss".into(), json!(bl1));
@@ -1205,11 +1386,18 @@ fn qc_routing_and_gating(inputs: &Value, ctx: &RunContext) -> Result<Value, Mult
     out.insert("masked_out_target_invariant".into(), json!(masked_inv));
     out.insert(
         "zero_mask_quality_loss_zero".into(),
-        json!(z_lq.to_scalar::<f32>().map_err(|e| ms_c_err(id, "zlq", e))? == 0.0),
+        json!(
+            z_lq.to_scalar::<f32>()
+                .map_err(|e| ms_c_err(id, "zlq", e))?
+                == 0.0
+        ),
     );
     out.insert("zero_mask_srsme_unchanged".into(), json!(zero_unchanged));
     out.insert("pretrain_quality_detached".into(), json!(pre_det));
-    out.insert("pretrain_aux_empty".into(), json!(pre_o.srsme_aux.is_none()));
+    out.insert(
+        "pretrain_aux_empty".into(),
+        json!(pre_o.srsme_aux.is_none()),
+    );
     out.insert("pretrain_srsme_unchanged".into(), json!(pre_unchanged));
     Ok(Value::Object(out))
 }
@@ -1223,71 +1411,133 @@ fn scan_branch(inputs: &Value, id: &str, ctx: &RunContext) -> Result<Value, Mult
 
     let out = match id {
         WAVEMAMBA_ID => {
-            let cfg: WaveMambaConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-                .map_err(MultiscaleMambaError::from)?;
+            let cfg: WaveMambaConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
             let m = WaveMamba::init(cfg, &spec, seed)?;
-            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id).map_err(MultiscaleMambaError::from)?
+            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id)
+                .map_err(MultiscaleMambaError::from)?
         }
         MTWAVEMAMBA_ID => {
-            let cfg: MTWaveMambaConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-                .map_err(MultiscaleMambaError::from)?;
+            let cfg: MTWaveMambaConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
             let m = MTWaveMamba::init(cfg, &spec, seed)?;
-            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id).map_err(MultiscaleMambaError::from)?
+            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id)
+                .map_err(MultiscaleMambaError::from)?
         }
         MTWAVEMAMBA_MOE_ID => {
-            let cfg: MTWaveMambaMoeConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
+            let cfg: MTWaveMambaMoeConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let scan_x = parse_f32_tensor(
+                require_obj_field(inputs, "scan_x", id).map_err(MultiscaleMambaError::from)?,
+                "scan_x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let rp = parse_f32_tensor(
+                require_obj_field(inputs, "routing_probs", id)
+                    .map_err(MultiscaleMambaError::from)?,
+                "routing_probs",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let ov_len = require_usize(inputs, "overflow_seq_len", id)
                 .map_err(MultiscaleMambaError::from)?;
-            let scan_x = parse_f32_tensor(require_obj_field(inputs, "scan_x", id).map_err(MultiscaleMambaError::from)?, "scan_x", id)
-                .map_err(MultiscaleMambaError::from)?;
-            let rp = parse_f32_tensor(require_obj_field(inputs, "routing_probs", id).map_err(MultiscaleMambaError::from)?, "routing_probs", id)
-                .map_err(MultiscaleMambaError::from)?;
-            let ov_len = require_usize(inputs, "overflow_seq_len", id).map_err(MultiscaleMambaError::from)?;
             let m = MTWaveMambaMoe::init(cfg.clone(), &spec, seed)?;
             let mut map = check_module_scan_chunk(&m.mamba_block.mamba, &scan_x, split_at, id)
                 .map_err(MultiscaleMambaError::from)?;
             let (_, _, _, moe_feat, _) = m.forward(&x, false, Some(&rp))?;
-            let moe_map = check_st_moe_block(&m.moe_block, &moe_feat, &rp, cfg.num_experts, ov_len, id)?;
+            let moe_map =
+                check_st_moe_block(&m.moe_block, &moe_feat, &rp, cfg.num_experts, ov_len, id)?;
             map.extend(moe_map);
             map
         }
         MTMAMBA_BASE_ID => {
-            let cfg: MtMambaBaseConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-                .map_err(MultiscaleMambaError::from)?;
+            let cfg: MtMambaBaseConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
             let m = MtMambaBase::init(cfg, &spec, seed)?;
-            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id).map_err(MultiscaleMambaError::from)?
+            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id)
+                .map_err(MultiscaleMambaError::from)?
         }
         MTMAMBA_REVIN_ID => {
-            let cfg: MtMambaRevinConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-                .map_err(MultiscaleMambaError::from)?;
+            let cfg: MtMambaRevinConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
             let m = MtMambaRevin::init(cfg, &spec, seed)?;
-            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id).map_err(MultiscaleMambaError::from)?
+            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id)
+                .map_err(MultiscaleMambaError::from)?
         }
         MTMAMBA_DWT_ID => {
-            let cfg: MtMambaDwtConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
-                .map_err(MultiscaleMambaError::from)?;
+            let cfg: MtMambaDwtConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
             let m = MtMambaDwt::init(cfg, &spec, seed)?;
-            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id).map_err(MultiscaleMambaError::from)?
+            check_module_scan_chunk(&m.mamba_block.mamba, &x, split_at, id)
+                .map_err(MultiscaleMambaError::from)?
         }
         MTMAMBA_MOE_ID => {
-            let cfg: MtMambaMoeConfig = serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
-            let x = parse_f32_tensor(require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?, "x", id)
+            let cfg: MtMambaMoeConfig =
+                serde_json::from_value(cfg_val.clone()).map_err(|_| cfg_err(id))?;
+            let x = parse_f32_tensor(
+                require_obj_field(inputs, "x", id).map_err(MultiscaleMambaError::from)?,
+                "x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let scan_x = parse_f32_tensor(
+                require_obj_field(inputs, "scan_x", id).map_err(MultiscaleMambaError::from)?,
+                "scan_x",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let rp = parse_f32_tensor(
+                require_obj_field(inputs, "routing_probs", id)
+                    .map_err(MultiscaleMambaError::from)?,
+                "routing_probs",
+                id,
+            )
+            .map_err(MultiscaleMambaError::from)?;
+            let ov_len = require_usize(inputs, "overflow_seq_len", id)
                 .map_err(MultiscaleMambaError::from)?;
-            let scan_x = parse_f32_tensor(require_obj_field(inputs, "scan_x", id).map_err(MultiscaleMambaError::from)?, "scan_x", id)
-                .map_err(MultiscaleMambaError::from)?;
-            let rp = parse_f32_tensor(require_obj_field(inputs, "routing_probs", id).map_err(MultiscaleMambaError::from)?, "routing_probs", id)
-                .map_err(MultiscaleMambaError::from)?;
-            let ov_len = require_usize(inputs, "overflow_seq_len", id).map_err(MultiscaleMambaError::from)?;
             let m = MtMambaMoe::init(cfg.clone(), &spec, seed)?;
             let mut map = check_module_scan_chunk(&m.mamba_block.mamba, &scan_x, split_at, id)
                 .map_err(MultiscaleMambaError::from)?;
             let (main_part, _, _) = m.forward(&x, false, Some(&rp))?;
-            let moe_map = check_st_moe_block(&m.moe_block, &main_part, &rp, cfg.num_experts, ov_len, id)?;
+            let moe_map =
+                check_st_moe_block(&m.moe_block, &main_part, &rp, cfg.num_experts, ov_len, id)?;
             map.extend(moe_map);
             map
         }

@@ -175,7 +175,8 @@ fn loads_all_eight_converted_cpu7_safetensors_without_python() {
         }
 
         let rt_bytes = model.encode_safetensors().unwrap();
-        let rt_model = AnyMultiscaleMambaModel::decode_from_safetensors(id, cfg, &rt_bytes).unwrap();
+        let rt_model =
+            AnyMultiscaleMambaModel::decode_from_safetensors(id, cfg, &rt_bytes).unwrap();
         let orig_params = model.as_model().named_parameters();
         let rt_params = rt_model.as_model().named_parameters();
         assert_eq!(
@@ -273,50 +274,34 @@ fn decode_cpu7_safetensors_rejects_corrupt_missing_extra_and_disabled_quality_ke
     ] {
         let cfg = &r24["items"][id]["train_401"]["inputs"]["config"];
         let model = match id {
-            WAVEMAMBA_ID => {
-                AnyMultiscaleMambaModel::WaveMamba(WaveMamba::init(
+            WAVEMAMBA_ID => AnyMultiscaleMambaModel::WaveMamba(
+                WaveMamba::init(serde_json::from_value(cfg.clone()).unwrap(), &spec, 1).unwrap(),
+            ),
+            MTWAVEMAMBA_ID => AnyMultiscaleMambaModel::MTWaveMamba(
+                its_models::multiscale_mamba::MTWaveMamba::init(
                     serde_json::from_value(cfg.clone()).unwrap(),
                     &spec,
                     1,
-                ).unwrap())
-            }
-            MTWAVEMAMBA_ID => {
-                AnyMultiscaleMambaModel::MTWaveMamba(
-                    its_models::multiscale_mamba::MTWaveMamba::init(
-                        serde_json::from_value(cfg.clone()).unwrap(),
-                        &spec,
-                        1,
-                    ).unwrap(),
                 )
-            }
-            MTWAVEMAMBA_MOE_ID => {
-                AnyMultiscaleMambaModel::MTWaveMambaMoe(
-                    its_models::multiscale_mamba::MTWaveMambaMoe::init(
-                        serde_json::from_value(cfg.clone()).unwrap(),
-                        &spec,
-                        1,
-                    ).unwrap(),
+                .unwrap(),
+            ),
+            MTWAVEMAMBA_MOE_ID => AnyMultiscaleMambaModel::MTWaveMambaMoe(
+                its_models::multiscale_mamba::MTWaveMambaMoe::init(
+                    serde_json::from_value(cfg.clone()).unwrap(),
+                    &spec,
+                    1,
                 )
-            }
-            MTMAMBA_DWT_ID => {
-                AnyMultiscaleMambaModel::MtMambaDwt(MtMambaDwt::init(
-                    serde_json::from_value(cfg.clone()).unwrap(),
-                    &spec,
-                    1,
-                ).unwrap())
-            }
-            MTMAMBA_MOE_ID => {
-                AnyMultiscaleMambaModel::MtMambaMoe(MtMambaMoe::init(
-                    serde_json::from_value(cfg.clone()).unwrap(),
-                    &spec,
-                    1,
-                ).unwrap())
-            }
-            _ => AnyMultiscaleMambaModel::QcMtWaveSme(QcMtWaveSme::init(
-                serde_json::from_value(cfg.clone()).unwrap(),
-                &spec,
-                1,
-            ).unwrap()),
+                .unwrap(),
+            ),
+            MTMAMBA_DWT_ID => AnyMultiscaleMambaModel::MtMambaDwt(
+                MtMambaDwt::init(serde_json::from_value(cfg.clone()).unwrap(), &spec, 1).unwrap(),
+            ),
+            MTMAMBA_MOE_ID => AnyMultiscaleMambaModel::MtMambaMoe(
+                MtMambaMoe::init(serde_json::from_value(cfg.clone()).unwrap(), &spec, 1).unwrap(),
+            ),
+            _ => AnyMultiscaleMambaModel::QcMtWaveSme(
+                QcMtWaveSme::init(serde_json::from_value(cfg.clone()).unwrap(), &spec, 1).unwrap(),
+            ),
         };
         let params = model.as_model().named_parameters();
         let bufs = model.as_model().f32_buffers().unwrap();
@@ -370,9 +355,10 @@ fn decode_cpu7_safetensors_rejects_corrupt_missing_extra_and_disabled_quality_ke
     }
 
     // QCMTWaveSME quality_task_enabled=false 严格拒绝 srsme.* 与 quality_head.*。
-    let mut dis_cfg: QcMtWaveSmeConfig =
-        serde_json::from_value(r24["items"][QC_MTWAVE_SME_ID]["train_401"]["inputs"]["config"].clone())
-            .unwrap();
+    let mut dis_cfg: QcMtWaveSmeConfig = serde_json::from_value(
+        r24["items"][QC_MTWAVE_SME_ID]["train_401"]["inputs"]["config"].clone(),
+    )
+    .unwrap();
     dis_cfg.quality_task_enabled = false;
     let dis_json = serde_json::to_value(&dis_cfg).unwrap();
     let dis_model = QcMtWaveSme::init(dis_cfg, &spec, 1).unwrap();
@@ -385,8 +371,12 @@ fn decode_cpu7_safetensors_rejects_corrupt_missing_extra_and_disabled_quality_ke
         );
         let bad_bytes = encode_multiscale_mamba_safetensors(&bad_params, &dis_bufs).unwrap();
         assert!(
-            AnyMultiscaleMambaModel::decode_from_safetensors(QC_MTWAVE_SME_ID, &dis_json, &bad_bytes)
-                .is_err(),
+            AnyMultiscaleMambaModel::decode_from_safetensors(
+                QC_MTWAVE_SME_ID,
+                &dis_json,
+                &bad_bytes
+            )
+            .is_err(),
             "disabled quality must reject {bad_key}"
         );
     }

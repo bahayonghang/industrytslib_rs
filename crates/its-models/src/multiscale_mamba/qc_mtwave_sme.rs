@@ -155,7 +155,9 @@ impl QcMtWaveSmeConfig {
     }
 
     pub fn is_process_pretrain(&self) -> bool {
-        self.world_model_stage.trim().eq_ignore_ascii_case("process_pretrain")
+        self.world_model_stage
+            .trim()
+            .eq_ignore_ascii_case("process_pretrain")
     }
 
     pub fn is_torch_backend(&self) -> bool {
@@ -274,17 +276,14 @@ impl QcMtWaveSmeConfig {
                 "label_len + pred_len 溢出",
             )
         })?;
-        let _graph_out = self
-            .n_vars()
-            .checked_mul(self.graph_rank)
-            .ok_or_else(|| {
-                MultiscaleMambaError::new(
-                    MultiscaleMambaErrorKind::InvalidConfig,
-                    "graph_rank",
-                    QC_MTWAVE_SME_ID,
-                    "n_vars * graph_rank 溢出",
-                )
-            })?;
+        let _graph_out = self.n_vars().checked_mul(self.graph_rank).ok_or_else(|| {
+            MultiscaleMambaError::new(
+                MultiscaleMambaErrorKind::InvalidConfig,
+                "graph_rank",
+                QC_MTWAVE_SME_ID,
+                "n_vars * graph_rank 溢出",
+            )
+        })?;
         let m_cfg = self.mamba_cfg();
         let _ = mamba_proj_dims(&m_cfg, QC_MTWAVE_SME_ID)?;
         Ok(())
@@ -367,7 +366,10 @@ fn init_expert_core(
     let (di, di_2, x_proj_out) = mamba_proj_dims(m_cfg, prefix)?;
     let mut put = |suffix: &str, shape: &[usize]| -> Result<(), MultiscaleMambaError> {
         let k = format!("{prefix}.{suffix}");
-        out.insert(k.clone(), spec.gen_tensor(seed, &k, shape, QC_MTWAVE_SME_ID)?);
+        out.insert(
+            k.clone(),
+            spec.gen_tensor(seed, &k, shape, QC_MTWAVE_SME_ID)?,
+        );
         Ok(())
     };
     put("in_proj.weight", &[di_2, m_cfg.d_model])?;
@@ -450,12 +452,7 @@ fn load_expert_core(
     })
 }
 
-fn insert_expert_core(
-    prefix: &str,
-    core: &MambaBlock,
-    is_torch: bool,
-    out: &mut NamedTensors,
-) {
+fn insert_expert_core(prefix: &str, core: &MambaBlock, is_torch: bool, out: &mut NamedTensors) {
     out.insert(
         format!("{prefix}.in_proj.weight"),
         core.in_proj_weight.clone(),
@@ -518,7 +515,12 @@ impl QcMtWaveSme {
         if cfg.use_revin {
             params.insert(
                 "revin_layer.affine_weight".into(),
-                spec.gen_tensor(seed, "revin_layer.affine_weight", &[n_vars], QC_MTWAVE_SME_ID)?,
+                spec.gen_tensor(
+                    seed,
+                    "revin_layer.affine_weight",
+                    &[n_vars],
+                    QC_MTWAVE_SME_ID,
+                )?,
             );
             params.insert(
                 "revin_layer.affine_bias".into(),
@@ -527,7 +529,12 @@ impl QcMtWaveSme {
         }
         params.insert(
             "time_proj.weight".into(),
-            spec.gen_tensor(seed, "time_proj.weight", &[out_len, cfg.seq_len], QC_MTWAVE_SME_ID)?,
+            spec.gen_tensor(
+                seed,
+                "time_proj.weight",
+                &[out_len, cfg.seq_len],
+                QC_MTWAVE_SME_ID,
+            )?,
         );
         params.insert(
             "time_proj.bias".into(),
@@ -547,7 +554,12 @@ impl QcMtWaveSme {
                 );
                 params.insert(
                     "graph_modulator.mlp_mod.0.bias".into(),
-                    spec.gen_tensor(seed, "graph_modulator.mlp_mod.0.bias", &[hidden], QC_MTWAVE_SME_ID)?,
+                    spec.gen_tensor(
+                        seed,
+                        "graph_modulator.mlp_mod.0.bias",
+                        &[hidden],
+                        QC_MTWAVE_SME_ID,
+                    )?,
                 );
                 let graph_out = checked_graph_out(n_vars, cfg.graph_rank)?;
                 params.insert(
@@ -598,7 +610,12 @@ impl QcMtWaveSme {
             );
             params.insert(
                 "subband_prop.node_mix.bias".into(),
-                spec.gen_tensor(seed, "subband_prop.node_mix.bias", &[n_vars], QC_MTWAVE_SME_ID)?,
+                spec.gen_tensor(
+                    seed,
+                    "subband_prop.node_mix.bias",
+                    &[n_vars],
+                    QC_MTWAVE_SME_ID,
+                )?,
             );
         }
         if cfg.quality_task_enabled {
@@ -620,11 +637,21 @@ impl QcMtWaveSme {
                     let ep = format!("srsme.experts.{ei}");
                     params.insert(
                         format!("{ep}.norm.weight"),
-                        spec.gen_tensor(seed, &format!("{ep}.norm.weight"), &[n_vars], QC_MTWAVE_SME_ID)?,
+                        spec.gen_tensor(
+                            seed,
+                            &format!("{ep}.norm.weight"),
+                            &[n_vars],
+                            QC_MTWAVE_SME_ID,
+                        )?,
                     );
                     params.insert(
                         format!("{ep}.norm.bias"),
-                        spec.gen_tensor(seed, &format!("{ep}.norm.bias"), &[n_vars], QC_MTWAVE_SME_ID)?,
+                        spec.gen_tensor(
+                            seed,
+                            &format!("{ep}.norm.bias"),
+                            &[n_vars],
+                            QC_MTWAVE_SME_ID,
+                        )?,
                     );
                     params.insert(
                         format!("{ep}.in_proj.weight"),
@@ -637,9 +664,21 @@ impl QcMtWaveSme {
                     );
                     params.insert(
                         format!("{ep}.in_proj.bias"),
-                        spec.gen_tensor(seed, &format!("{ep}.in_proj.bias"), &[cfg.d_model], QC_MTWAVE_SME_ID)?,
+                        spec.gen_tensor(
+                            seed,
+                            &format!("{ep}.in_proj.bias"),
+                            &[cfg.d_model],
+                            QC_MTWAVE_SME_ID,
+                        )?,
                     );
-                    init_expert_core(spec, seed, &format!("{ep}.core"), &m_cfg, is_torch, &mut params)?;
+                    init_expert_core(
+                        spec,
+                        seed,
+                        &format!("{ep}.core"),
+                        &m_cfg,
+                        is_torch,
+                        &mut params,
+                    )?;
                     params.insert(
                         format!("{ep}.out_proj.weight"),
                         spec.gen_tensor(
@@ -651,12 +690,22 @@ impl QcMtWaveSme {
                     );
                     params.insert(
                         format!("{ep}.out_proj.bias"),
-                        spec.gen_tensor(seed, &format!("{ep}.out_proj.bias"), &[n_vars], QC_MTWAVE_SME_ID)?,
+                        spec.gen_tensor(
+                            seed,
+                            &format!("{ep}.out_proj.bias"),
+                            &[n_vars],
+                            QC_MTWAVE_SME_ID,
+                        )?,
                     );
                 }
                 params.insert(
                     "srsme.quality_head.weight".into(),
-                    spec.gen_tensor(seed, "srsme.quality_head.weight", &[1, n_vars], QC_MTWAVE_SME_ID)?,
+                    spec.gen_tensor(
+                        seed,
+                        "srsme.quality_head.weight",
+                        &[1, n_vars],
+                        QC_MTWAVE_SME_ID,
+                    )?,
                 );
                 params.insert(
                     "srsme.quality_head.bias".into(),
@@ -926,7 +975,12 @@ impl QcMtWaveSme {
                 (
                     None,
                     Some((
-                        require_f32(params, "quality_head.weight", &[1, n_vars], QC_MTWAVE_SME_ID)?,
+                        require_f32(
+                            params,
+                            "quality_head.weight",
+                            &[1, n_vars],
+                            QC_MTWAVE_SME_ID,
+                        )?,
                         require_f32(params, "quality_head.bias", &[1], QC_MTWAVE_SME_ID)?,
                     )),
                 )
@@ -1095,7 +1149,9 @@ impl QcMtWaveSme {
             let rec = inv
                 .forward(&coefs[0], &coefs[1..])
                 .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "idwt", e))?;
-            let rl = rec.dim(2).map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "idwt", e))?;
+            let rl = rec
+                .dim(2)
+                .map_err(|e| tensor_err(QC_MTWAVE_SME_ID, "idwt", e))?;
             if rl < out_len {
                 return Err(MultiscaleMambaError::new(
                     MultiscaleMambaErrorKind::InvalidInput,

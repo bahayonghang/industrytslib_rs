@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use candle_core::{DType, Device, Tensor, Var};
 use its_core::RunContext;
+use its_models::mamba::its_nn;
 use its_models::multiscale_mamba::package::AnyMultiscaleMambaModel;
 use its_models::multiscale_mamba::{
     InitSpec, MTMAMBA_BASE_ID, MTMAMBA_DWT_ID, MTMAMBA_MOE_ID, MTMAMBA_REVIN_ID, MTWAVEMAMBA_ID,
@@ -13,7 +14,6 @@ use its_models::multiscale_mamba::{
     MultiscaleMambaModel, NamedTensors, QC_MTWAVE_SME_ID, QcMtWaveSme, QcMtWaveSmeConfig,
     WAVEMAMBA_ID, WaveMamba, WaveMambaConfig, WaveMambaOutput, weights_sha256,
 };
-use its_models::mamba::its_nn;
 use its_nn::frequency::graph::{GpModule, GraphConstructor};
 use its_nn::frequency::wavelet::Dwt1dForward;
 use its_nn::st_moe::SparseMoEBlock;
@@ -129,9 +129,7 @@ pub(crate) fn dwt_shapes_and_out_dims(
         .permute((0, 2, 1))
         .and_then(|t| t.contiguous())
         .map_err(|e| ms_c_err(origin, "dwt_in", e))?;
-    let (yl, yhs) = dwt
-        .forward(&x_p)
-        .map_err(|e| ms_c_err(origin, "dwt", e))?;
+    let (yl, yhs) = dwt.forward(&x_p).map_err(|e| ms_c_err(origin, "dwt", e))?;
     let mut shapes = Vec::with_capacity(yhs.len() + 1);
     shapes.push(yl.dims().to_vec());
     for h in yhs {
@@ -147,7 +145,8 @@ pub(crate) fn adj_matrix_for(
     origin: &str,
 ) -> Result<Tensor, MultiscaleMambaError> {
     let idx: Vec<usize> = (0..n_points).collect();
-    gc.forward(&idx).map_err(|e| ms_c_err(origin, "adj_matrix", e))
+    gc.forward(&idx)
+        .map_err(|e| ms_c_err(origin, "adj_matrix", e))
 }
 
 pub fn validate_quality_gate(
@@ -176,7 +175,12 @@ pub fn validate_quality_gate(
     Ok(())
 }
 
-fn checked_mul2(a: usize, b: usize, field: &str, origin: &str) -> Result<usize, MultiscaleMambaError> {
+fn checked_mul2(
+    a: usize,
+    b: usize,
+    field: &str,
+    origin: &str,
+) -> Result<usize, MultiscaleMambaError> {
     a.checked_mul(b).ok_or_else(|| {
         MultiscaleMambaError::new(
             MultiscaleMambaErrorKind::InvalidConfig,
@@ -267,8 +271,9 @@ pub(crate) fn check_st_moe_block(
     let ov_dropped = (ov_len as u64).saturating_sub(ov_counts[0]);
 
     let mut tie_block = moe_block.clone();
-    tie_block.moe.gate.to_gates_weight = Tensor::zeros((num_experts, dim), DType::F32, &Device::Cpu)
-        .map_err(|e| ms_c_err(origin, "tie_w", e))?;
+    tie_block.moe.gate.to_gates_weight =
+        Tensor::zeros((num_experts, dim), DType::F32, &Device::Cpu)
+            .map_err(|e| ms_c_err(origin, "tie_w", e))?;
     let tie_out = tie_block
         .forward(feat, false, Some(rp))
         .map_err(|e| ms_c_err(origin, "tie", e))?
@@ -625,10 +630,12 @@ fn test_missing_key(
     } else {
         Some(&bad_bufs)
     };
-    Ok(match rebuild_any_model(id, cfg_json, &bad_params, buf_opt) {
-        Ok(_) => "accepted",
-        Err(ref e) => err_name(e),
-    })
+    Ok(
+        match rebuild_any_model(id, cfg_json, &bad_params, buf_opt) {
+            Ok(_) => "accepted",
+            Err(ref e) => err_name(e),
+        },
+    )
 }
 
 pub(crate) fn run_dual_train(
@@ -840,9 +847,14 @@ pub(crate) fn run_dual_train(
             let lm = mse_loss(&mp, &ym, id).map_err(MultiscaleMambaError::from)?;
             let le = mse_loss(&eo, &ye, id).map_err(MultiscaleMambaError::from)?;
             let loss = lm
-                .add(&le.affine(extra_weight, 0.0).map_err(|e| ms_c_err(id, "le_s", e))?)
+                .add(
+                    &le.affine(extra_weight, 0.0)
+                        .map_err(|e| ms_c_err(id, "le_s", e))?,
+                )
                 .map_err(|e| ms_c_err(id, "loss", e))?;
-            let loss_val = loss.to_scalar::<f32>().map_err(|e| ms_c_err(id, "loss", e))? as f64;
+            let loss_val = loss
+                .to_scalar::<f32>()
+                .map_err(|e| ms_c_err(id, "loss", e))? as f64;
             let lm_val = lm.to_scalar::<f32>().map_err(|e| ms_c_err(id, "lm", e))? as f64;
             let le_val = le.to_scalar::<f32>().map_err(|e| ms_c_err(id, "le", e))? as f64;
             if !loss_val.is_finite() {
@@ -855,8 +867,8 @@ pub(crate) fn run_dual_train(
             }
             let grads = loss.backward().map_err(|e| ms_c_err(id, "backward", e))?;
             if step == 0 {
-                first_main_pred =
-                    tensor_to_json(&mp, id, "first_main_pred").map_err(MultiscaleMambaError::from)?;
+                first_main_pred = tensor_to_json(&mp, id, "first_main_pred")
+                    .map_err(MultiscaleMambaError::from)?;
                 first_extra_pred = tensor_to_json(&eo, id, "first_extra_pred")
                     .map_err(MultiscaleMambaError::from)?;
                 if let Some(xv) = &x_var {
@@ -878,9 +890,8 @@ pub(crate) fn run_dual_train(
             }
             opt.step(&grads, id).map_err(MultiscaleMambaError::from)?;
             if step == 0 {
-                first_updated_l2 = Value::Object(
-                    opt.param_l2_map(id).map_err(MultiscaleMambaError::from)?,
-                );
+                first_updated_l2 =
+                    Value::Object(opt.param_l2_map(id).map_err(MultiscaleMambaError::from)?);
                 key_updated = Value::Object(key_weights_for(
                     id,
                     &opt.snapshot_map(id).map_err(MultiscaleMambaError::from)?,
@@ -904,13 +915,15 @@ pub(crate) fn run_dual_train(
         let (vm, ve) = forward_dual(&v_model, &vx, &vkey, false)?;
         let (mm, mr) = mae_rmse_f64(
             &vm.affine(scale, mean).map_err(|e| ms_c_err(id, "vm", e))?,
-            &vym.affine(scale, mean).map_err(|e| ms_c_err(id, "vym", e))?,
+            &vym.affine(scale, mean)
+                .map_err(|e| ms_c_err(id, "vym", e))?,
             id,
         )
         .map_err(MultiscaleMambaError::from)?;
         let (em, er) = mae_rmse_f64(
             &ve.affine(scale, mean).map_err(|e| ms_c_err(id, "ve", e))?,
-            &vye.affine(scale, mean).map_err(|e| ms_c_err(id, "vye", e))?,
+            &vye.affine(scale, mean)
+                .map_err(|e| ms_c_err(id, "vye", e))?,
             id,
         )
         .map_err(MultiscaleMambaError::from)?;
@@ -933,17 +946,23 @@ pub(crate) fn run_dual_train(
     let tym = slice_ym(&test_idx)?;
     let tye = slice_ye(&test_idx)?;
     let (tm, te) = forward_dual(&best_model, &tx, &tkey, false)?;
-    let tm_s = tm.affine(scale, mean).map_err(|e| ms_c_err(id, "tm_s", e))?;
-    let te_s = te.affine(scale, mean).map_err(|e| ms_c_err(id, "te_s", e))?;
+    let tm_s = tm
+        .affine(scale, mean)
+        .map_err(|e| ms_c_err(id, "tm_s", e))?;
+    let te_s = te
+        .affine(scale, mean)
+        .map_err(|e| ms_c_err(id, "te_s", e))?;
     let (t_mm, t_mr) = mae_rmse_f64(
         &tm_s,
-        &tym.affine(scale, mean).map_err(|e| ms_c_err(id, "tym", e))?,
+        &tym.affine(scale, mean)
+            .map_err(|e| ms_c_err(id, "tym", e))?,
         id,
     )
     .map_err(MultiscaleMambaError::from)?;
     let (t_em, t_er) = mae_rmse_f64(
         &te_s,
-        &tye.affine(scale, mean).map_err(|e| ms_c_err(id, "tye", e))?,
+        &tye.affine(scale, mean)
+            .map_err(|e| ms_c_err(id, "tye", e))?,
         id,
     )
     .map_err(MultiscaleMambaError::from)?;
@@ -951,8 +970,12 @@ pub(crate) fn run_dual_train(
     let blob = best_model.encode_safetensors()?;
     let reloaded = AnyMultiscaleMambaModel::decode_from_safetensors(id, cfg_json, &blob)?;
     let (rm, re_) = forward_dual(&reloaded, &tx, &tkey, false)?;
-    let rm_s = rm.affine(scale, mean).map_err(|e| ms_c_err(id, "rm_s", e))?;
-    let re_s = re_.affine(scale, mean).map_err(|e| ms_c_err(id, "re_s", e))?;
+    let rm_s = rm
+        .affine(scale, mean)
+        .map_err(|e| ms_c_err(id, "rm_s", e))?;
+    let re_s = re_
+        .affine(scale, mean)
+        .map_err(|e| ms_c_err(id, "re_s", e))?;
     let missing_err = test_missing_key(id, cfg_json, &best_params, &bufs, missing_key)?;
 
     Ok(json!({
@@ -1257,10 +1280,15 @@ pub(crate) fn run_qc_train(
             let lm = mse_loss(&out.main_output, &ym, id).map_err(MultiscaleMambaError::from)?;
             let lq = masked_mse(&qp, &yq, &qm, id)?;
             let loss = lm
-                .add(&lq.affine(alpha_quality, 0.0).map_err(|e| ms_c_err(id, "lq_s", e))?)
+                .add(
+                    &lq.affine(alpha_quality, 0.0)
+                        .map_err(|e| ms_c_err(id, "lq_s", e))?,
+                )
                 .and_then(|s| s.add(&bal.affine(lambda_moe_balance, 0.0)?))
                 .map_err(|e| ms_c_err(id, "loss", e))?;
-            let loss_val = loss.to_scalar::<f32>().map_err(|e| ms_c_err(id, "loss", e))? as f64;
+            let loss_val = loss
+                .to_scalar::<f32>()
+                .map_err(|e| ms_c_err(id, "loss", e))? as f64;
             let lm_val = lm.to_scalar::<f32>().map_err(|e| ms_c_err(id, "lm", e))? as f64;
             let lq_val = lq.to_scalar::<f32>().map_err(|e| ms_c_err(id, "lq", e))? as f64;
             let bal_val = bal.to_scalar::<f32>().map_err(|e| ms_c_err(id, "bal", e))? as f64;
@@ -1307,9 +1335,8 @@ pub(crate) fn run_qc_train(
             }
             opt.step(&grads, id).map_err(MultiscaleMambaError::from)?;
             if step == 0 {
-                first_updated_l2 = Value::Object(
-                    opt.param_l2_map(id).map_err(MultiscaleMambaError::from)?,
-                );
+                first_updated_l2 =
+                    Value::Object(opt.param_l2_map(id).map_err(MultiscaleMambaError::from)?);
                 key_updated = Value::Object(key_weights_for(
                     id,
                     &opt.snapshot_map(id).map_err(MultiscaleMambaError::from)?,
@@ -1340,13 +1367,15 @@ pub(crate) fn run_qc_train(
             &vo.main_output
                 .affine(scale, mean)
                 .map_err(|e| ms_c_err(id, "vm", e))?,
-            &vym.affine(scale, mean).map_err(|e| ms_c_err(id, "vym", e))?,
+            &vym.affine(scale, mean)
+                .map_err(|e| ms_c_err(id, "vym", e))?,
             id,
         )
         .map_err(MultiscaleMambaError::from)?;
         let (qm_mae, qm_rmse) = masked_mae_rmse(
             &vq.affine(scale, mean).map_err(|e| ms_c_err(id, "vq", e))?,
-            &vyq.affine(scale, mean).map_err(|e| ms_c_err(id, "vyq", e))?,
+            &vyq.affine(scale, mean)
+                .map_err(|e| ms_c_err(id, "vyq", e))?,
             &vqm,
             id,
         )?;
@@ -1378,16 +1407,20 @@ pub(crate) fn run_qc_train(
         .main_output
         .affine(scale, mean)
         .map_err(|e| ms_c_err(id, "tm_s", e))?;
-    let tq_s = tq.affine(scale, mean).map_err(|e| ms_c_err(id, "tq_s", e))?;
+    let tq_s = tq
+        .affine(scale, mean)
+        .map_err(|e| ms_c_err(id, "tq_s", e))?;
     let (t_mm, t_mr) = mae_rmse_f64(
         &tm_s,
-        &tym.affine(scale, mean).map_err(|e| ms_c_err(id, "tym", e))?,
+        &tym.affine(scale, mean)
+            .map_err(|e| ms_c_err(id, "tym", e))?,
         id,
     )
     .map_err(MultiscaleMambaError::from)?;
     let (t_qm, t_qr) = masked_mae_rmse(
         &tq_s,
-        &tyq.affine(scale, mean).map_err(|e| ms_c_err(id, "tyq", e))?,
+        &tyq.affine(scale, mean)
+            .map_err(|e| ms_c_err(id, "tyq", e))?,
         &tqm,
         id,
     )?;
@@ -1410,7 +1443,8 @@ pub(crate) fn run_qc_train(
                 ro.main_output
                     .affine(scale, mean)
                     .map_err(|e| ms_c_err(id, "rm_s", e))?,
-                rq.affine(scale, mean).map_err(|e| ms_c_err(id, "rq_s", e))?,
+                rq.affine(scale, mean)
+                    .map_err(|e| ms_c_err(id, "rq_s", e))?,
             )
         }
         _ => {
