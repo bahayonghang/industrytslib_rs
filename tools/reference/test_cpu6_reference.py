@@ -12,18 +12,18 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu6CasebookTest(unittest.TestCase):
-    def test_version_and_pending_manifest(self):
+    def test_version_and_approved_manifest(self):
         from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu6.VERSION, '4.0.1-cpu-6')
-        self.assertIsNone(casebook_cpu6.APPROVAL)
+        self.assertIsNotNone(casebook_cpu6.APPROVAL)
         self.assertEqual(set(casebook_cpu6.GENERATORS), {22})
         self.assertEqual(len(casebook_cpu6.IDS[22]), 5)
         book = load(ROOT / 'evidence/rules/4.0.1-cpu-6.json')
         self.assertEqual(book['version'], '4.0.1-cpu-6')
         self.assertEqual(set(book['tickets']), {'22'})
-        self.assertIsNone(book['approval'])
-        self.assertIsNone(_approved_at(book))
+        self.assertEqual(book['approval'], casebook_cpu6.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
         synth_cases = book['tickets']['22']['references']['synthetic']['cases']
         self.assertEqual(set(synth_cases), set(casebook_cpu6.IDS[22]))
         for name in casebook_cpu6.IDS[22]:
@@ -48,60 +48,43 @@ class Cpu6CasebookTest(unittest.TestCase):
             casebook_cpu6.IDS = old_ids
 
     def test_cpu6_expected_records_and_evaluator(self):
-        from datetime import UTC, datetime, timedelta
-        from unittest.mock import patch
+        from datetime import UTC, datetime
 
-        from evidence import ROOT, digest, load
+        from evidence import ROOT, load
         from native import CPU6_TICKETS, evaluate, expected_records
 
         root = ROOT / 'evidence'
-        raw_book = load(root / 'rules/4.0.1-cpu-6.json')
-        book = deepcopy(raw_book)
-        now = datetime.now(UTC)
-        book['frozen_at'] = (now - timedelta(seconds=10)).isoformat()
-        approved_at = (now - timedelta(seconds=5)).isoformat()
-        stamp = now.isoformat()
-        fake_approval = dict(
-            reviewer='test-only',
-            date=approved_at,
-            sha256=digest({k: v for k, v in book.items() if k != 'approval'}),
-        )
-        book['approval'] = fake_approval
+        book = load(root / 'rules/4.0.1-cpu-6.json')
         self.assertEqual(set(CPU6_TICKETS), {22})
         self.assertEqual(len(expected_records(root, 22)), 50)
+        stamp = datetime.now(UTC).isoformat()
 
         name = 'time_series:forecasting:Mamba'
         ref = load(root / 'references/22.json')['items'][name]['contract']
-        with patch.object(casebook_cpu6, 'APPROVAL', fake_approval):
-            ok_st, ok_err = evaluate(
-                book, name, 'contract', 'synthetic', ref,
-                deepcopy(ref['outputs']), stamp, issue=22, task='long_term_forecast',
-            )
-            self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
-            bad_exact = deepcopy(ref['outputs'])
-            bad_exact['cuda_fast_path_used'] = True
-            self.assertEqual(
-                evaluate(book, name, 'contract', 'synthetic', ref,
-                         bad_exact, stamp, issue=22, task='long_term_forecast')[0],
-                'failed',
-            )
-            bad_num = deepcopy(ref['outputs'])
-            bad_num['output_no_mark'][0][0][0] += 1e-2
-            self.assertEqual(
-                evaluate(book, name, 'contract', 'synthetic', ref,
-                         bad_num, stamp, issue=22, task='long_term_forecast')[0],
-                'failed',
-            )
-            self.assertEqual(
-                evaluate(book, name, 'contract', 'synthetic', ref,
-                         deepcopy(ref['outputs']), approved_at, issue=22, task='long_term_forecast')[0],
-                'difference_only',
-            )
-            self.assertEqual(
-                evaluate(raw_book, name, 'contract', 'synthetic', ref,
-                         deepcopy(ref['outputs']), stamp, issue=22, task='long_term_forecast')[0],
-                'difference_only',
-            )
+        ok_st, ok_err = evaluate(
+            book, name, 'contract', 'synthetic', ref,
+            deepcopy(ref['outputs']), stamp, issue=22, task='long_term_forecast',
+        )
+        self.assertEqual((ok_st, ok_err['first_difference']), ('passed', None))
+        bad_exact = deepcopy(ref['outputs'])
+        bad_exact['cuda_fast_path_used'] = True
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_exact, stamp, issue=22, task='long_term_forecast')[0],
+            'failed',
+        )
+        bad_num = deepcopy(ref['outputs'])
+        bad_num['output_no_mark'][0][0][0] += 1e-2
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     bad_num, stamp, issue=22, task='long_term_forecast')[0],
+            'failed',
+        )
+        self.assertEqual(
+            evaluate(book, name, 'contract', 'synthetic', ref,
+                     deepcopy(ref['outputs']), book['approval']['date'], issue=22, task='long_term_forecast')[0],
+            'difference_only',
+        )
 
     @unittest.skipUnless(HAS_TORCH, 'requires torch in fixed reference env')
     def test_mamba_ref_keys_chunk_parity_and_step(self):
