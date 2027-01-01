@@ -99,8 +99,8 @@ impl From<Error> for FusionError {
     fn from(err: Error) -> Self {
         let code = match err.code {
             "cancelled" => Some("cancelled"),
-            "timeout" => Some("timeout"),
-            "out_of_memory" | "resource_limit" => Some("out_of_memory"),
+            "deadline_exceeded" => Some("deadline_exceeded"),
+            "resource_exhausted" => Some("resource_exhausted"),
             "invalid_package" => Some("invalid_package"),
             _ => None,
         };

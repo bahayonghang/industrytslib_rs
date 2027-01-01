@@ -19,8 +19,13 @@ fn oamnet_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FusionErro
     ctx.check().map_err(FusionError::from)?;
     let id = OAMNET_ID;
     let cfg_json = require_obj_field(inputs, "config", id)?;
-    let cfg: OAMNetConfig = serde_json::from_value(cfg_json.clone()).map_err(|e| {
-        FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+    let cfg: OAMNetConfig = serde_json::from_value(cfg_json.clone()).map_err(|_| {
+        FusionError::new(
+            FusionErrorKind::InvalidConfig,
+            "config",
+            id,
+            "OAMNet 配置字段类型无效或含未知字段",
+        )
     })?;
     let seed = require_u64(inputs, "init_seed", id)?;
     let spec = parse_init_spec(inputs, id)?;
@@ -187,8 +192,13 @@ fn oamnet_variants(inputs: &Value, ctx: &RunContext) -> Result<Value, FusionErro
         })?;
         obj.insert("fusion_strategy".into(), json!(strat));
         obj.insert("bilinear_rank".into(), json!(8));
-        let vcfg: OAMNetConfig = serde_json::from_value(vc.clone()).map_err(|e| {
-            FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+        let vcfg: OAMNetConfig = serde_json::from_value(vc.clone()).map_err(|_| {
+            FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "config",
+                id,
+                "OAMNet 变体配置无效",
+            )
         })?;
         let vm = OAMNet::from_init_spec(vcfg, seed + 10 + idx as u64, &spec)?;
         let vo = vm.forward(&xc, &qv, &qm, &qa)?;
@@ -206,11 +216,22 @@ fn oamnet_variants(inputs: &Value, ctx: &RunContext) -> Result<Value, FusionErro
         }
         if *strat == "cross_attention" {
             let mut nrc = vc;
-            nrc.as_object_mut()
-                .expect("object")
-                .insert("reliability_weighting".into(), json!(false));
-            let nr_cfg: OAMNetConfig = serde_json::from_value(nrc).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let nr_obj = nrc.as_object_mut().ok_or_else(|| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "config 须为对象",
+                )
+            })?;
+            nr_obj.insert("reliability_weighting".into(), json!(false));
+            let nr_cfg: OAMNetConfig = serde_json::from_value(nrc).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "OAMNet 变体配置无效",
+                )
             })?;
             let vm_nr = OAMNet::from_init_spec(nr_cfg, seed + 10 + idx as u64, &spec)?;
             no_rel_attn = tensor_to_json(
@@ -234,8 +255,13 @@ fn oamnet_variants(inputs: &Value, ctx: &RunContext) -> Result<Value, FusionErro
         for (k, v) in patch {
             obj.insert((*k).into(), v.clone());
         }
-        let cfg: OAMNetConfig = serde_json::from_value(vc).map_err(|e| {
-            FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+        let cfg: OAMNetConfig = serde_json::from_value(vc).map_err(|_| {
+            FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "config",
+                id,
+                "OAMNet 变体配置无效",
+            )
         })?;
         OAMNet::from_init_spec(cfg, seed + offset, &spec)
     };
@@ -374,29 +400,34 @@ fn wafinet_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FusionErr
     ctx.check().map_err(FusionError::from)?;
     let id = WAFINET_ID;
     let cfg: WaFiNetConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id)?.clone()).map_err(|e| {
-            FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+        serde_json::from_value(require_obj_field(inputs, "config", id)?.clone()).map_err(|_| {
+            FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "config",
+                id,
+                "WaFiNet 配置字段类型无效或含未知字段",
+            )
         })?;
     let mut cfg_z: WaFiNetConfig = serde_json::from_value(
         require_obj_field(inputs, "config_db2_zero", id)?.clone(),
     )
-    .map_err(|e| {
+    .map_err(|_| {
         FusionError::new(
             FusionErrorKind::InvalidConfig,
             "config_db2_zero",
             id,
-            e.to_string(),
+            "WaFiNet db2_zero 配置无效",
         )
     })?;
     cfg_z.wavelet_mode = "zero".into();
     let cfg_ms: WaFiNetConfig =
         serde_json::from_value(require_obj_field(inputs, "config_multi_step", id)?.clone())
-            .map_err(|e| {
+            .map_err(|_| {
                 FusionError::new(
                     FusionErrorKind::InvalidConfig,
                     "config_multi_step",
                     id,
-                    e.to_string(),
+                    "WaFiNet multi_step 配置无效",
                 )
             })?;
     let seed = require_u64(inputs, "init_seed", id)?;
@@ -464,8 +495,13 @@ fn wafinet_ctrl_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Fusi
     ctx.check().map_err(FusionError::from)?;
     let id = WAFINET_CTRL_ID;
     let cfg: WaFiNetControlOnlyConfig =
-        serde_json::from_value(require_obj_field(inputs, "config", id)?.clone()).map_err(|e| {
-            FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+        serde_json::from_value(require_obj_field(inputs, "config", id)?.clone()).map_err(|_| {
+            FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "config",
+                id,
+                "WaFiNetControlOnly 配置字段类型无效或含未知字段",
+            )
         })?;
     let seed = require_u64(inputs, "init_seed", id)?;
     let spec = parse_init_spec(inputs, id)?;
@@ -546,8 +582,13 @@ fn wafinet_v2_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Fusion
     ctx.check().map_err(FusionError::from)?;
     let id = WAFINET_V2_ID;
     let base_cfg = require_obj_field(inputs, "config", id)?;
-    let cfg: WaFiNetV2Config = serde_json::from_value(base_cfg.clone()).map_err(|e| {
-        FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+    let cfg: WaFiNetV2Config = serde_json::from_value(base_cfg.clone()).map_err(|_| {
+        FusionError::new(
+            FusionErrorKind::InvalidConfig,
+            "config",
+            id,
+            "WaFiNetV2 配置字段类型无效或含未知字段",
+        )
     })?;
     let seed = require_u64(inputs, "init_seed", id)?;
     let seed_layer = require_u64(inputs, "init_seed_layer", id)?;
@@ -612,8 +653,13 @@ fn wafinet_v2_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Fusion
         for (k, v) in patch {
             obj.insert((*k).into(), v.clone());
         }
-        let cfg_v: WaFiNetV2Config = serde_json::from_value(vc).map_err(|e| {
-            FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+        let cfg_v: WaFiNetV2Config = serde_json::from_value(vc).map_err(|_| {
+            FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "config",
+                id,
+                "WaFiNetV2 变体配置无效",
+            )
         })?;
         WaFiNetV2::from_init_spec(cfg_v, s, &spec)
     };
@@ -642,12 +688,12 @@ fn wafinet_v2_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Fusion
         obj.remove("use_quality_anchor");
         obj.remove("use_window_revin");
     }
-    let cfg_v1: WaFiNetConfig = serde_json::from_value(cfg_v1_json).map_err(|e| {
+    let cfg_v1: WaFiNetConfig = serde_json::from_value(cfg_v1_json).map_err(|_| {
         FusionError::new(
             FusionErrorKind::InvalidConfig,
             "config_v1",
             id,
-            e.to_string(),
+            "WaFiNet 回退配置无效",
         )
     })?;
     let mut m_v1 = WaFiNet::from_state(
@@ -691,8 +737,9 @@ fn wafinet_v2_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Fusion
 
 pub fn run_reference_json(request: &str, ctx: &RunContext) -> Result<Value, Error> {
     ctx.check()?;
+    let _req_permit = ctx.reserve(request.len())?;
     let req: Value = serde_json::from_str(request)
-        .map_err(|e| Error::new("invalid_inputs", "request", "fusion", e.to_string()))?;
+        .map_err(|_| Error::new("invalid_inputs", "request", "fusion", "请求 JSON 格式无效"))?;
     let raw_id = req
         .get("id")
         .and_then(Value::as_str)

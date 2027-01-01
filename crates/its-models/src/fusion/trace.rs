@@ -50,6 +50,48 @@ pub fn resolve_causal_quality(
             "quality_dim 与 max_age_min 须为正有限值",
         ));
     }
+    if timestamps_ms.is_empty() {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "timestamps_ms",
+            "minute_trace",
+            "timestamps_ms 不能为空",
+        ));
+    }
+    if timestamps_ms.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "timestamps_ms",
+            "minute_trace",
+            "timestamps_ms 必须严格递增",
+        ));
+    }
+    for rec in assays {
+        if rec.feature_idx >= quality_dim {
+            return Err(FusionError::new(
+                FusionErrorKind::InvalidInput,
+                "assays",
+                "minute_trace",
+                "化验记录 feature_idx 越界",
+            ));
+        }
+        if rec.available_time_ms < rec.sample_time_ms {
+            return Err(FusionError::new(
+                FusionErrorKind::InvalidInput,
+                "assays",
+                "minute_trace",
+                "化验记录 available_time_ms 不能早于 sample_time_ms",
+            ));
+        }
+        if !rec.value.is_finite() || !(rec.value as f32).is_finite() {
+            return Err(FusionError::new(
+                FusionErrorKind::InvalidInput,
+                "assays",
+                "minute_trace",
+                "化验记录 value 含非有限值或超出 f32 范围",
+            ));
+        }
+    }
     let mut values = Vec::with_capacity(timestamps_ms.len());
     let mut masks = Vec::with_capacity(timestamps_ms.len());
     let mut ages_min = Vec::with_capacity(timestamps_ms.len());
@@ -67,17 +109,17 @@ pub fn resolve_causal_quality(
                 .filter(|rec| rec.feature_idx == j && rec.available_time_ms <= t_ms)
                 .max_by_key(|rec| (rec.available_time_ms, rec.sample_time_ms, rec.assay_id));
             if let Some(rec) = best {
-                if !rec.value.is_finite() {
-                    return Err(FusionError::new(
+                let age_ms = t_ms.checked_sub(rec.available_time_ms).ok_or_else(|| {
+                    FusionError::new(
                         FusionErrorKind::InvalidInput,
                         "assays",
                         "minute_trace",
-                        "化验记录 value 含非有限值",
-                    ));
-                }
+                        "化验记录时间差溢出",
+                    )
+                })?;
                 v_row[j] = rec.value as f32;
                 m_row[j] = 1.0;
-                a_row[j] = ((t_ms - rec.available_time_ms) as f64) / 60000.0;
+                a_row[j] = (age_ms as f64) / 60000.0;
                 av_row[j] = Some(rec.available_time_ms);
             }
         }

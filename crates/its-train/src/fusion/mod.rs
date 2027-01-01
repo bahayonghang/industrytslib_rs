@@ -82,12 +82,12 @@ pub(crate) fn require_f64(inputs: &Value, key: &str, origin: &str) -> Result<f64
 pub(crate) fn parse_init_spec(inputs: &Value, origin: &str) -> Result<InitSpec, FusionError> {
     match inputs.get("init_spec") {
         Some(v) => {
-            let spec: InitSpec = serde_json::from_value(v.clone()).map_err(|e| {
+            let spec: InitSpec = serde_json::from_value(v.clone()).map_err(|_| {
                 FusionError::new(
                     FusionErrorKind::InvalidConfig,
                     "init_spec",
                     origin,
-                    e.to_string(),
+                    "init_spec 字段类型无效或含未知字段",
                 )
             })?;
             spec.validate(origin)?;
@@ -97,11 +97,13 @@ pub(crate) fn parse_init_spec(inputs: &Value, origin: &str) -> Result<InitSpec, 
     }
 }
 
-pub(crate) fn parse_f32_tensor(
+fn parse_tensor_impl(
     v: &Value,
     field: &str,
     origin: &str,
+    allow_special: bool,
 ) -> Result<Tensor, FusionError> {
+    const MAX_DEPTH: usize = 8;
     fn gather(
         v: &Value,
         shape: &mut Vec<usize>,
@@ -111,6 +113,12 @@ pub(crate) fn parse_f32_tensor(
     ) -> Result<(), String> {
         match v {
             Value::Array(arr) => {
+                if depth >= MAX_DEPTH {
+                    return Err("张量嵌套深度超限".into());
+                }
+                if arr.is_empty() {
+                    return Err("张量维度不能为空".into());
+                }
                 if shape.len() == depth {
                     shape.push(arr.len());
                 } else if shape[depth] != arr.len() {
@@ -123,8 +131,8 @@ pub(crate) fn parse_f32_tensor(
             }
             Value::Number(n) => {
                 let x = n.as_f64().ok_or_else(|| "非有限数字".to_owned())?;
-                if !x.is_finite() {
-                    return Err("非有限数字".into());
+                if !allow_special && (!x.is_finite() || !(x as f32).is_finite()) {
+                    return Err("非有限数字或超出 f32 范围".into());
                 }
                 data.push(x as f32);
                 Ok(())
@@ -144,9 +152,25 @@ pub(crate) fn parse_f32_tensor(
     }
     let mut shape = Vec::new();
     let mut data = Vec::new();
-    gather(v, &mut shape, &mut data, 0, false)
+    gather(v, &mut shape, &mut data, 0, allow_special)
         .map_err(|r| FusionError::new(FusionErrorKind::InvalidInput, field, origin, r))?;
+    if shape.is_empty() {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            field,
+            origin,
+            "张量须至少为一维数组",
+        ));
+    }
     Tensor::from_vec(data, shape.as_slice(), &Device::Cpu).map_err(|e| c_err(origin, field, e))
+}
+
+pub(crate) fn parse_f32_tensor(
+    v: &Value,
+    field: &str,
+    origin: &str,
+) -> Result<Tensor, FusionError> {
+    parse_tensor_impl(v, field, origin, false)
 }
 
 pub(crate) fn parse_special_f32_tensor(
@@ -154,47 +178,7 @@ pub(crate) fn parse_special_f32_tensor(
     field: &str,
     origin: &str,
 ) -> Result<Tensor, FusionError> {
-    fn gather(
-        v: &Value,
-        shape: &mut Vec<usize>,
-        data: &mut Vec<f32>,
-        depth: usize,
-    ) -> Result<(), String> {
-        match v {
-            Value::Array(arr) => {
-                if shape.len() == depth {
-                    shape.push(arr.len());
-                } else if shape[depth] != arr.len() {
-                    return Err("锯齿数组".into());
-                }
-                for item in arr {
-                    gather(item, shape, data, depth + 1)?;
-                }
-                Ok(())
-            }
-            Value::Number(n) => {
-                let x = n.as_f64().ok_or_else(|| "非法数字".to_owned())?;
-                data.push(x as f32);
-                Ok(())
-            }
-            Value::String(s) => {
-                let x = match s.as_str() {
-                    "nan" => f32::NAN,
-                    "inf" => f32::INFINITY,
-                    "-inf" => f32::NEG_INFINITY,
-                    _ => return Err("非法特殊浮点标记".into()),
-                };
-                data.push(x);
-                Ok(())
-            }
-            _ => Err("张量元素类型非法".into()),
-        }
-    }
-    let mut shape = Vec::new();
-    let mut data = Vec::new();
-    gather(v, &mut shape, &mut data, 0)
-        .map_err(|r| FusionError::new(FusionErrorKind::InvalidInput, field, origin, r))?;
-    Tensor::from_vec(data, shape.as_slice(), &Device::Cpu).map_err(|e| c_err(origin, field, e))
+    parse_tensor_impl(v, field, origin, true)
 }
 
 pub(crate) fn parse_usize_vec(
@@ -296,16 +280,26 @@ pub(crate) fn init_model(
 ) -> Result<FusionModel, FusionError> {
     match id {
         OAMNET_ID => {
-            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "OAMNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::OAMNet(OAMNet::from_init_spec(
                 cfg, seed, spec,
             )?))
         }
         WAFINET_ID => {
-            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "WaFiNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::WaFiNet(WaFiNet::from_init_spec(
                 cfg, seed, spec,
@@ -313,8 +307,13 @@ pub(crate) fn init_model(
         }
         WAFINET_CTRL_ID => {
             let cfg: WaFiNetControlOnlyConfig = serde_json::from_value(config_json.clone())
-                .map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                .map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetControlOnly 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetControlOnly(
                 WaFiNetControlOnly::from_init_spec(cfg, seed, spec)?,
@@ -322,8 +321,13 @@ pub(crate) fn init_model(
         }
         WAFINET_V2_ID => {
             let cfg: WaFiNetV2Config =
-                serde_json::from_value(config_json.clone()).map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                serde_json::from_value(config_json.clone()).map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetV2 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetV2(WaFiNetV2::from_init_spec(
                 cfg, seed, spec,
@@ -347,14 +351,24 @@ pub(crate) fn rebuild_model(
 ) -> Result<FusionModel, FusionError> {
     match id {
         OAMNET_ID => {
-            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "OAMNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::OAMNet(OAMNet::from_state(cfg, params)?))
         }
         WAFINET_ID => {
-            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "WaFiNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::WaFiNet(WaFiNet::from_state(
                 cfg, params, f32_buf, i64_buf,
@@ -362,8 +376,13 @@ pub(crate) fn rebuild_model(
         }
         WAFINET_CTRL_ID => {
             let cfg: WaFiNetControlOnlyConfig = serde_json::from_value(config_json.clone())
-                .map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                .map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetControlOnly 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetControlOnly(
                 WaFiNetControlOnly::from_state(cfg, params, f32_buf, i64_buf)?,
@@ -371,8 +390,13 @@ pub(crate) fn rebuild_model(
         }
         WAFINET_V2_ID => {
             let cfg: WaFiNetV2Config =
-                serde_json::from_value(config_json.clone()).map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                serde_json::from_value(config_json.clone()).map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetV2 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetV2(WaFiNetV2::from_state(
                 cfg, params, f32_buf, i64_buf,
@@ -771,6 +795,24 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         ));
     }
     let lr = require_f64(inputs, "lr", id)?;
+    if lr <= 0.0 {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidConfig,
+            "lr",
+            id,
+            "lr 须为正有限值",
+        ));
+    }
+    if let Some(opt_name) = inputs.get("optimizer") {
+        if opt_name.as_str() != Some("adam") {
+            return Err(FusionError::new(
+                FusionErrorKind::InvalidConfig,
+                "optimizer",
+                id,
+                "当前仅支持 optimizer == \"adam\"",
+            ));
+        }
+    }
     let adam_eps = match inputs.get("adam_eps") {
         Some(v) => {
             let eps = v.as_f64().ok_or_else(|| {
@@ -804,8 +846,24 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
             )
         })?;
     let train_idx = parse_usize_vec(require_obj_field(inputs, "train_idx", id)?, "train_idx", id)?;
+    if train_idx.is_empty() {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "train_idx",
+            id,
+            "train_idx 不能为空",
+        ));
+    }
     let val_idx = parse_usize_vec(require_obj_field(inputs, "val_idx", id)?, "val_idx", id)?;
     let test_idx = parse_usize_vec(require_obj_field(inputs, "test_idx", id)?, "test_idx", id)?;
+    let est_bytes = values
+        .len()
+        .saturating_mul(std::mem::size_of::<f64>())
+        .saturating_add(
+            (train_idx.len() + val_idx.len() + test_idx.len())
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+    let _train_permit = ctx.reserve(est_bytes).map_err(FusionError::from)?;
 
     let ds = build_train_dataset(
         &values,
@@ -840,6 +898,7 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         ctx.check().map_err(FusionError::from)?;
         let mut start = 0usize;
         while start < train_idx.len() {
+            ctx.check().map_err(FusionError::from)?;
             let end = (start + batch_size).min(train_idx.len());
             let chunk = &train_idx[start..end];
             let (xb, qb, qmb, qab, yb) = slice_batch(
@@ -969,6 +1028,14 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
             .affine(ds.scale, ds.mean)
             .map_err(|e| c_err(id, "vy_raw", e))?;
         let (v_mae, v_rmse) = metrics_mae_rmse(&vp_raw, &vy_raw, id)?;
+        if !v_mae.is_finite() || !v_rmse.is_finite() {
+            return Err(FusionError::new(
+                FusionErrorKind::Tensor,
+                "val_metrics",
+                id,
+                "验证指标含非有限值",
+            ));
+        }
         val_maes.push(v_mae);
         val_rmses.push(v_rmse);
         if epoch == 1 || v_rmse < best_rmse {
@@ -1005,6 +1072,14 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         .affine(ds.scale, ds.mean)
         .map_err(|e| c_err(id, "ty_raw", e))?;
     let (t_mae, t_rmse) = metrics_mae_rmse(&tp_raw, &ty_raw, id)?;
+    if !t_mae.is_finite() || !t_rmse.is_finite() {
+        return Err(FusionError::new(
+            FusionErrorKind::Tensor,
+            "test_metrics",
+            id,
+            "测试指标含非有限值",
+        ));
+    }
 
     let tmp = tempfile::tempdir()
         .map_err(|e| FusionError::new(FusionErrorKind::Io, "tempdir", id, e.to_string()))?;
@@ -1095,8 +1170,14 @@ fn parse_i64_vec(v: &Value, field: &str, origin: &str) -> Result<Vec<i64>, Fusio
 }
 
 fn parse_assays(v: &Value, field: &str, origin: &str) -> Result<Vec<AssayRecord>, FusionError> {
-    serde_json::from_value(v.clone())
-        .map_err(|e| FusionError::new(FusionErrorKind::InvalidInput, field, origin, e.to_string()))
+    serde_json::from_value(v.clone()).map_err(|_| {
+        FusionError::new(
+            FusionErrorKind::InvalidInput,
+            field,
+            origin,
+            "化验记录字段类型无效或含未知字段",
+        )
+    })
 }
 
 fn flatten_2d_f32(rows: &[Vec<f32>], origin: &str, field: &str) -> Result<Tensor, FusionError> {
@@ -1151,6 +1232,14 @@ fn flatten_2d_f64_to_f32(
             ));
         }
         for &v in row {
+            if !v.is_finite() || !(v as f32).is_finite() {
+                return Err(FusionError::new(
+                    FusionErrorKind::InvalidInput,
+                    field,
+                    origin,
+                    "二维数组包含非有限值或超出 f32 范围",
+                ));
+            }
             flat.push(v as f32);
         }
     }
@@ -1163,13 +1252,37 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
     let seed = require_u64(inputs, "init_seed", id)?;
     let spec = parse_init_spec(inputs, id)?;
     let fit_range = parse_usize_vec(require_obj_field(inputs, "fit_range", id)?, "fit_range", id)?;
+    if fit_range.len() != 2 || fit_range[0] >= fit_range[1] {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "fit_range",
+            id,
+            "fit_range 须为严格递增的二元区间 [start, end]",
+        ));
+    }
     let mean = require_f64(inputs, "mean", id)?;
     let scale = require_f64(inputs, "scale", id)?;
+    if scale <= 0.0 {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "scale",
+            id,
+            "scale 须为正有限值",
+        ));
+    }
     let timestamps_ms = parse_i64_vec(
         require_obj_field(inputs, "timestamps_ms", id)?,
         "timestamps_ms",
         id,
     )?;
+    if timestamps_ms.is_empty() || timestamps_ms.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "timestamps_ms",
+            id,
+            "timestamps_ms 须非空且严格递增",
+        ));
+    }
     let cutoff_ms = require_obj_field(inputs, "cutoff_ms", id)?
         .as_i64()
         .ok_or_else(|| {
@@ -1186,6 +1299,26 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
             )
         })?;
     let x_time = parse_f32_tensor(require_obj_field(inputs, "x_time", id)?, "x_time", id)?;
+    if x_time.dims().first().copied() != Some(timestamps_ms.len()) {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "x_time",
+            id,
+            "x_time 首维须与 timestamps_ms 长度一致",
+        ));
+    }
+    let _trace_permit = ctx
+        .reserve(
+            x_time
+                .elem_count()
+                .saturating_mul(std::mem::size_of::<f32>())
+                .saturating_add(
+                    timestamps_ms
+                        .len()
+                        .saturating_mul(std::mem::size_of::<i64>()),
+                ),
+        )
+        .map_err(FusionError::from)?;
     let assays_base = parse_assays(
         require_obj_field(inputs, "assays_base", id)?,
         "assays_base",
@@ -1238,6 +1371,15 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
     let (preds_dl, res_dl) = eval_assays(&assays_dl)?;
 
     let cutoff_count = timestamps_ms.iter().filter(|&&t| t <= cutoff_ms).count();
+    if cutoff_count == 0 {
+        return Err(FusionError::new(
+            FusionErrorKind::InvalidInput,
+            "cutoff_ms",
+            id,
+            "cutoff_ms 早于全部 timestamps_ms，无法执行因果前缀比对",
+        ));
+    }
+    ctx.check().map_err(FusionError::from)?;
     let rw_diff = tensor_max_abs_f64(
         &preds
             .narrow(0, 0, cutoff_count)

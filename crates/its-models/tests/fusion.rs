@@ -240,3 +240,107 @@ fn oamnet_delta_temporal_mixer_forward_and_backward() {
         .unwrap();
     assert!(gx.iter().all(|v| v.is_finite()) && gx.iter().any(|&v| v.abs() > 1e-6));
 }
+
+#[test]
+fn fusion_error_preserves_deadline_and_resource_codes_and_rejects_bad_trace_inputs() {
+    use its_models::fusion::FusionError;
+
+    let dl = FusionError::from(its_core::Error::new(
+        "deadline_exceeded",
+        "deadline",
+        "ctx",
+        "timeout",
+    ));
+    assert_eq!(dl.to_core_error().code, "deadline_exceeded");
+    let res = FusionError::from(its_core::Error::new(
+        "resource_exhausted",
+        "memory",
+        "ctx",
+        "oom",
+    ));
+    assert_eq!(res.to_core_error().code, "resource_exhausted");
+
+    let valid_assay = AssayRecord {
+        assay_id: 1,
+        feature_idx: 0,
+        sample_time_ms: 1000,
+        available_time_ms: 2000,
+        value: 1.0,
+    };
+    assert!(resolve_causal_quality(&[], &[valid_assay.clone()], 2, 180.0).is_err());
+    assert!(resolve_causal_quality(&[2000, 1000], &[valid_assay.clone()], 2, 180.0).is_err());
+    assert!(resolve_causal_quality(&[2000, 2000], &[valid_assay.clone()], 2, 180.0).is_err());
+
+    let oob_assay = AssayRecord {
+        feature_idx: 2,
+        ..valid_assay.clone()
+    };
+    assert!(resolve_causal_quality(&[2000], &[oob_assay], 2, 180.0).is_err());
+
+    let retro_assay = AssayRecord {
+        sample_time_ms: 3000,
+        available_time_ms: 2000,
+        ..valid_assay.clone()
+    };
+    assert!(resolve_causal_quality(&[2000], &[retro_assay], 2, 180.0).is_err());
+
+    let nan_unselected = AssayRecord {
+        assay_id: 0,
+        feature_idx: 0,
+        sample_time_ms: 1000,
+        available_time_ms: 1500,
+        value: f64::NAN,
+    };
+    assert!(resolve_causal_quality(&[2000], &[nan_unselected, valid_assay], 2, 180.0).is_err());
+
+    let spec = InitSpec::default();
+    let cfg_overflow: OAMNetConfig = serde_json::from_value(serde_json::json!({
+        "seq_len": 12,
+        "control_dim": 4,
+        "quality_dim": 3,
+        "d_model": 16,
+        "n_heads": 4,
+        "d_ff": 32,
+        "dropout": 0.0,
+        "max_quality_age_minutes": 1e100
+    }))
+    .unwrap();
+    assert!(OAMNet::from_init_spec(cfg_overflow, 401, &spec).is_err());
+}
+
+#[test]
+fn fusion_package_enforces_quota_and_rejects_existing_dir() {
+    let spec = InitSpec::default();
+    let cfg: OAMNetConfig = serde_json::from_value(serde_json::json!({
+        "seq_len": 12,
+        "control_dim": 4,
+        "quality_dim": 3,
+        "d_model": 16,
+        "n_heads": 4,
+        "d_ff": 32,
+        "dropout": 0.0
+    }))
+    .unwrap();
+    let model = FusionModel::OAMNet(OAMNet::from_init_spec(cfg, 401, &spec).unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("pkg");
+    let tiny = RunContext::new(32, None);
+    assert_eq!(
+        model
+            .save_inference(&pkg, Some(&tiny))
+            .unwrap_err()
+            .to_core_error()
+            .code,
+        "resource_exhausted"
+    );
+    let ok_ctx = RunContext::new(64 << 20, None);
+    model.save_inference(&pkg, Some(&ok_ctx)).unwrap();
+    assert!(model.save_inference(&pkg, Some(&ok_ctx)).is_err());
+    assert_eq!(
+        FusionModel::load_inference(&pkg, OAMNET_ID, &model.config_json().unwrap(), 4, &tiny)
+            .unwrap_err()
+            .to_core_error()
+            .code,
+        "resource_exhausted"
+    );
+}

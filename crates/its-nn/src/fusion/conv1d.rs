@@ -110,7 +110,8 @@ pub fn conv1d_f32(
                 Some(prev) => prev.add(&term)?,
             });
         }
-        acc.expect("kernel >= 1").transpose(1, 2)?
+        acc.ok_or_else(|| candle_core::Error::Msg("conv1d_f32 kernel_size 须大于 0".into()))?
+            .transpose(1, 2)?
     } else if groups == c_in && c_out == c_in {
         let mut acc: Option<Tensor> = None;
         for k in 0..kernel {
@@ -123,7 +124,7 @@ pub fn conv1d_f32(
                 Some(prev) => prev.add(&term)?,
             });
         }
-        acc.expect("kernel >= 1")
+        acc.ok_or_else(|| candle_core::Error::Msg("conv1d_f32 kernel_size 须大于 0".into()))?
     } else {
         let in_per_g = c_in / groups;
         let out_per_g = c_out / groups;

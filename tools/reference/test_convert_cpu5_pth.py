@@ -59,7 +59,7 @@ class ConvertCpu5PthTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'SHA-256 不匹配'):
                     mod.convert_one(missing, tmp_path / 'out', spec)
                 with patch.object(Path, 'is_symlink', return_value=True):
-                    with self.assertRaisesRegex(ValueError, '普通文件'):
+                    with self.assertRaisesRegex(ValueError, '符号链接'):
                         mod.convert_one(missing, tmp_path / 'out', spec)
                 self.assertFalse((tmp_path / 'out').exists())
         finally:
@@ -80,6 +80,36 @@ class ConvertCpu5PthTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '非法权重文件名'):
                     mod.load_allowlist(p)
         self.assertIn('object', case)
+
+    def test_allowlist_rejects_bad_sha256_and_main_rejects_extra_pth(self):
+        mod = _load_module()
+        data = json.loads(RULES.read_text(encoding='utf-8'))
+        bad = json.loads(json.dumps(data))
+        bad['tickets']['27']['references']['synthetic']['cases']['time_series:fusion:OAMNet']['train_401']['object']['sha256'] = 'not-a-sha'
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'rules.json'
+            p.write_text(json.dumps(bad), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '非法权重摘要'):
+                mod.load_allowlist(p)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_dir = Path(tmp) / 'in'
+            out_dir = Path(tmp) / 'out'
+            in_dir.mkdir()
+            (in_dir / 'rogue.pth').write_bytes(b'x')
+            with patch.object(sys, 'argv', ['convert_cpu5_pth.py', '--rules', str(RULES), '--input-dir', str(in_dir), '--output-dir', str(out_dir)]):
+                with self.assertRaisesRegex(ValueError, '未登记的 .pth'):
+                    mod.main()
+            self.assertFalse(out_dir.exists())
+
+    def test_write_exclusive_rejects_overwrite(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'existing.safetensors'
+            target.write_bytes(b'keep-me')
+            with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
+                mod._write_exclusive(target, b'new-bytes')
+            self.assertEqual(target.read_bytes(), b'keep-me')
 
 
 if __name__ == '__main__':

@@ -141,12 +141,16 @@ impl OAMNetConfig {
                 "encoder_layers must be 1 or 2",
             ));
         }
-        if !self.max_quality_age_minutes.is_finite() || self.max_quality_age_minutes <= 0.0 {
+        if !self.max_quality_age_minutes.is_finite()
+            || self.max_quality_age_minutes <= 0.0
+            || !(self.max_quality_age_minutes as f32).is_finite()
+            || (self.max_quality_age_minutes as f32) <= 0.0
+        {
             return Err(FusionError::new(
                 FusionErrorKind::InvalidConfig,
                 "max_quality_age_minutes",
                 origin,
-                "max_quality_age_minutes must be positive",
+                "max_quality_age_minutes must be positive and representable as f32",
             ));
         }
         if !self.dropout.is_finite() || self.dropout != 0.0 {

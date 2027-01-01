@@ -216,14 +216,24 @@ pub fn decode_model_safetensors(
                     "OAMNet 不应包含额外缓冲区",
                 ));
             }
-            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: OAMNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "OAMNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::OAMNet(OAMNet::from_state(cfg, &params)?))
         }
         WAFINET_ID => {
-            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|e| {
-                FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+            let cfg: WaFiNetConfig = serde_json::from_value(config_json.clone()).map_err(|_| {
+                FusionError::new(
+                    FusionErrorKind::InvalidConfig,
+                    "config",
+                    id,
+                    "WaFiNet 配置字段类型无效或含未知字段",
+                )
             })?;
             Ok(FusionModel::WaFiNet(WaFiNet::from_state(
                 cfg, &params, &f32_buf, &i64_buf,
@@ -231,8 +241,13 @@ pub fn decode_model_safetensors(
         }
         WAFINET_CTRL_ID => {
             let cfg: WaFiNetControlOnlyConfig = serde_json::from_value(config_json.clone())
-                .map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                .map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetControlOnly 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetControlOnly(
                 WaFiNetControlOnly::from_state(cfg, &params, &f32_buf, &i64_buf)?,
@@ -240,8 +255,13 @@ pub fn decode_model_safetensors(
         }
         WAFINET_V2_ID => {
             let cfg: WaFiNetV2Config =
-                serde_json::from_value(config_json.clone()).map_err(|e| {
-                    FusionError::new(FusionErrorKind::InvalidConfig, "config", id, e.to_string())
+                serde_json::from_value(config_json.clone()).map_err(|_| {
+                    FusionError::new(
+                        FusionErrorKind::InvalidConfig,
+                        "config",
+                        id,
+                        "WaFiNetV2 配置字段类型无效或含未知字段",
+                    )
                 })?;
             Ok(FusionModel::WaFiNetV2(WaFiNetV2::from_state(
                 cfg, &params, &f32_buf, &i64_buf,
@@ -288,6 +308,7 @@ fn read_bytes(dir: &Path, spec: &FileSpec, ctx: &RunContext) -> Result<Vec<u8>, 
     let file = open_file(&path, &spec.path)?;
     let len =
         usize::try_from(spec.length).map_err(|_| error("length", "文件长度超出可读取范围"))?;
+    let _permit = ctx.reserve(len)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
@@ -321,14 +342,32 @@ impl FusionModel {
         if let Some(ctx) = ctx {
             ctx.check().map_err(FusionError::from)?;
         }
-        if directory.try_exists().map_err(|e| {
-            FusionError::new(FusionErrorKind::Io, "directory", self.id(), e.to_string())
-        })? {
-            return Err(invalid("directory", "不能覆盖已存在的包").into());
+        match fs::symlink_metadata(directory) {
+            Ok(_) => return Err(invalid("directory", "不能覆盖已存在的包或链接").into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(FusionError::new(
+                    FusionErrorKind::Io,
+                    "directory",
+                    self.id(),
+                    e.to_string(),
+                ));
+            }
         }
-        let parent = directory
+        let raw_parent = directory
             .parent()
             .ok_or_else(|| FusionError::from(invalid("directory", "缺少父目录")))?;
+        let parent = if raw_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            raw_parent
+        };
+        if !metadata(parent, "directory")
+            .map_err(FusionError::from)?
+            .is_dir()
+        {
+            return Err(invalid("directory", "父目录不能是链接或非目录项").into());
+        }
         let pkg_id = package_id(directory).map_err(FusionError::from)?;
         let cols: Vec<String> = (0..self.control_channel_count())
             .map(|i| format!("ctrl_{i}"))
@@ -348,10 +387,21 @@ impl FusionModel {
         })?;
         let dir = temporary.path();
         let struct_bytes = serde_json::to_vec(&self.config_json()?)
-            .map_err(|e| FusionError::from(invalid("structure", e.to_string())))?;
+            .map_err(|_| FusionError::from(invalid("structure", "结构 JSON 序列化失败")))?;
+        let _struct_permit = match ctx {
+            Some(ctx) => Some(ctx.reserve(struct_bytes.len()).map_err(FusionError::from)?),
+            None => None,
+        };
         let structure =
             write_file(dir, "structure.json", &struct_bytes).map_err(FusionError::from)?;
         let weights_bytes = self.encode_safetensors()?;
+        let _weights_permit = match ctx {
+            Some(ctx) => Some(
+                ctx.reserve(weights_bytes.len())
+                    .map_err(FusionError::from)?,
+            ),
+            None => None,
+        };
         let weights =
             write_file(dir, "weights.safetensors", &weights_bytes).map_err(FusionError::from)?;
         let manifest = json!({
@@ -368,9 +418,19 @@ impl FusionModel {
             "partitions": [{ "name": "weights", "file": weights }],
         });
         let manifest_bytes = serde_json::to_vec(&manifest)
-            .map_err(|e| FusionError::from(invalid(MANIFEST, e.to_string())))?;
+            .map_err(|_| FusionError::from(invalid(MANIFEST, "清单 JSON 序列化失败")))?;
+        let _manifest_permit = match ctx {
+            Some(ctx) => Some(
+                ctx.reserve(manifest_bytes.len())
+                    .map_err(FusionError::from)?,
+            ),
+            None => None,
+        };
         write_file(dir, MANIFEST, &manifest_bytes).map_err(FusionError::from)?;
         checked_manifest(dir, &expected, ctx, None).map_err(FusionError::from)?;
+        if fs::symlink_metadata(directory).is_ok() {
+            return Err(invalid("directory", "不能覆盖已存在的包或链接").into());
+        }
         fs::rename(dir, directory).map_err(|e| {
             FusionError::new(FusionErrorKind::Io, "directory", self.id(), e.to_string())
         })?;
@@ -385,6 +445,12 @@ impl FusionModel {
         ctx: &RunContext,
     ) -> Result<Self, FusionError> {
         ctx.check().map_err(FusionError::from)?;
+        if !metadata(directory, "directory")
+            .map_err(FusionError::from)?
+            .is_dir()
+        {
+            return Err(invalid("directory", "包目录不能是链接或非目录项").into());
+        }
         let cols: Vec<String> = (0..expected_channels)
             .map(|i| format!("ctrl_{i}"))
             .collect();
@@ -406,12 +472,12 @@ impl FusionModel {
         let struct_bytes =
             read_bytes(directory, &manifest.structure.0, ctx).map_err(FusionError::from)?;
         let Object(pkg_cfg): Object<Value> =
-            serde_json::from_slice(&struct_bytes).map_err(|e| {
+            serde_json::from_slice(&struct_bytes).map_err(|_| {
                 FusionError::new(
                     FusionErrorKind::IncompatibleCheckpoint,
                     "structure",
                     expected_id,
-                    e.to_string(),
+                    "推理包结构 JSON 无效",
                 )
             })?;
         if &pkg_cfg != expected_config {

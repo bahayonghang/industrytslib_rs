@@ -1,22 +1,34 @@
 """离线转换 4.0.1-cpu-5 登记的 4 份合成模型 .pth 权重为 safetensors。
 
-仅在加载前校验 SHA-256 白名单，拒绝任何未登记、符号链接、篡改文件或共享存储别名；产物不含本机路径或用户名。
+仅在加载前校验 SHA-256 白名单，拒绝任何未登记、符号链接、篡改文件、多余 .pth 或共享存储别名；产物不含本机路径或用户名。
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import re
 from pathlib import Path
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+
+def _check_no_symlink_components(path: Path, *, is_input: bool) -> None:
+    label = "输入权重" if is_input else "输出路径"
+    cur = path
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f"{label}路径包含符号链接：{cur.name}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
 
 
 def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
@@ -34,6 +46,9 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
             filename = ref.removeprefix("controlled:")
             if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
                 raise ValueError(f"非法权重文件名：{filename}")
+            expected_sha = obj.get("sha256")
+            if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
+                raise ValueError(f"非法权重摘要：{filename}")
             if filename in allowlist:
                 raise ValueError(f"重复登记的权重文件：{filename}")
             allowlist[filename] = {
@@ -42,7 +57,7 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
                 "branch": branch,
                 "task": entry["task"],
                 "purpose": obj.get("purpose", "weights"),
-                "sha256": obj["sha256"],
+                "sha256": expected_sha,
                 "reference": ref,
             }
     if len(allowlist) != 4:
@@ -50,41 +65,55 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
     return allowlist
 
 
+def _write_exclusive(path: Path, data: bytes) -> None:
+    if path.is_symlink() or path.exists():
+        raise ValueError(f"拒绝覆盖已存在的输出文件或链接：{path.name}")
+    with path.open("xb") as handle:
+        handle.write(data)
+
+
 def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
+    _check_no_symlink_components(src, is_input=True)
     if src.is_symlink() or not src.is_file():
         raise ValueError(f"输入权重必须是普通文件：{src.name}")
-    actual_sha = _sha256_file(src)
+    raw = src.read_bytes()
+    actual_sha = _sha256_bytes(raw)
     expected_sha = str(spec["sha256"])
-    if actual_sha != expected_sha:
+    if not _SHA256_RE.match(expected_sha) or actual_sha != expected_sha:
         raise ValueError(
             f"权重 SHA-256 不匹配：{src.name}（期望 {expected_sha}，实际 {actual_sha}）"
         )
 
     import torch
-    from safetensors.torch import save_file
+    from safetensors.torch import save as safetensors_save
 
-    raw_state = torch.load(src, map_location="cpu", weights_only=True)
+    raw_state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
     if not isinstance(raw_state, dict) or not raw_state:
         raise ValueError(f"权重文件不是非空字典：{src.name}")
 
     tensors: dict[str, torch.Tensor] = {}
     tensor_meta: dict[str, dict[str, object]] = {}
-    seen_storage: dict[tuple[int, int, tuple[int, ...], str], str] = {}
+    storage_ranges: dict[int, list[tuple[int, int, str]]] = {}
     for key in sorted(raw_state):
         value = raw_state[key]
         if not isinstance(value, torch.Tensor):
             raise ValueError(f"非张量条目：{key}")
         if value.device.type != "cpu":
             raise ValueError(f"仅支持 CPU 张量：{key}")
-        storage_sig = (
-            int(value.untyped_storage().data_ptr()),
-            int(value.storage_offset()),
-            tuple(int(dim) for dim in value.shape),
-            str(value.dtype),
-        )
-        if storage_sig in seen_storage:
-            raise ValueError(f"检测到未预期的共享存储别名：{key} vs {seen_storage[storage_sig]}")
-        seen_storage[storage_sig] = key
+        if value.layout != torch.strided or value.is_conj() or value.is_neg():
+            raise ValueError(f"不支持的张量布局或视图标志：{key}")
+
+        elem_size = int(value.element_size())
+        start_byte = int(value.storage_offset()) * elem_size
+        end_byte = start_byte + int(value.numel()) * elem_size
+        ptr = int(value.untyped_storage().data_ptr())
+        prior = storage_ranges.setdefault(ptr, [])
+        for prev_start, prev_end, prev_key in prior:
+            if start_byte < prev_end and prev_start < end_byte:
+                raise ValueError(f"检测到未预期的共享存储别名：{key} vs {prev_key}")
+            if start_byte == prev_start and end_byte == prev_end:
+                raise ValueError(f"检测到未预期的共享存储别名：{key} vs {prev_key}")
+        prior.append((start_byte, end_byte, key))
 
         if value.dtype == torch.float32:
             if not torch.isfinite(value).all():
@@ -99,10 +128,12 @@ def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, 
         tensors[key] = tensor
         tensor_meta[key] = {"dtype": str(tensor.dtype).removeprefix("torch."), "shape": list(tensor.shape)}
 
-    out_path = dst_dir / f"{src.stem}.safetensors"
+    _check_no_symlink_components(dst_dir, is_input=False)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, str(out_path))
-    out_sha = _sha256_file(out_path)
+    out_path = dst_dir / f"{src.stem}.safetensors"
+    encoded = safetensors_save(tensors)
+    _write_exclusive(out_path, encoded)
+    out_sha = _sha256_bytes(encoded)
     return {
         "file": out_path.name,
         "ticket": spec["ticket"],
@@ -125,7 +156,15 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    _check_no_symlink_components(args.input_dir, is_input=True)
+    _check_no_symlink_components(args.output_dir, is_input=False)
+    if args.output_dir.exists():
+        raise FileExistsError(f"输出目录已存在，拒绝覆盖：{args.output_dir.name}")
     allowlist = load_allowlist(args.rules)
+    present_pths = {p.name for p in args.input_dir.glob("*.pth")}
+    extra = sorted(present_pths - set(allowlist))
+    if extra:
+        raise ValueError(f"输入目录包含未登记的 .pth 文件：{extra}")
     receipts = []
     for filename in sorted(allowlist):
         src = args.input_dir / filename
@@ -141,10 +180,10 @@ def main() -> None:
         "files": receipts,
     }
     manifest_path = args.output_dir / "cpu5-conversion.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _write_exclusive(manifest_path, manifest_bytes)
     print(f"已转换 {len(receipts)} 份合成 .pth -> {manifest_path.name}")
 
 

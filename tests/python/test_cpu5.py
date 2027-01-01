@@ -149,3 +149,37 @@ class Cpu5Bindings(unittest.TestCase):
         with self.assertRaises(its.IndustryTSError):
             its.run_fusion({'id': 'unknown:id:Nope', 'branch': 'contract', 'inputs': {}}, token=token)
         self.assertEqual(token.used_bytes, 0)
+
+    def test_resource_exhausted_and_bad_minute_trace_inputs(self) -> None:
+        case = self.refs['time_series:fusion:WaFiNetControlOnly']['minute_trace']
+        request = {
+            'id': 'time_series:fusion:WaFiNetControlOnly',
+            'scenario': 'synthetic',
+            'branch': 'minute_trace',
+            'inputs': case['inputs'],
+        }
+        tiny = its.CancelToken(memory_bytes=32)
+        with self.assertRaises(its.ResourceError):
+            its.run_fusion(request, token=tiny)
+        self.assertEqual(tiny.used_bytes, 0)
+
+        token = its.CancelToken(memory_bytes=64 << 20)
+        bad_inputs = json.loads(json.dumps(case['inputs']))
+        bad_inputs['timestamps_ms'][0], bad_inputs['timestamps_ms'][1] = (
+            bad_inputs['timestamps_ms'][1],
+            bad_inputs['timestamps_ms'][0],
+        )
+        with self.assertRaises(its.IndustryTSError):
+            its.run_fusion(
+                {
+                    'id': 'time_series:fusion:WaFiNetControlOnly',
+                    'scenario': 'synthetic',
+                    'branch': 'minute_trace',
+                    'inputs': bad_inputs,
+                },
+                token=token,
+            )
+        self.assertEqual(token.used_bytes, 0)
+
+        with self.assertRaises(TypeError):
+            its.run_fusion(123, token=token)  # type: ignore[arg-type]
