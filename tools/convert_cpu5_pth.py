@@ -9,18 +9,21 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def _check_no_symlink_components(path: Path, *, is_input: bool) -> None:
     label = "输入权重" if is_input else "输出路径"
     cur = path
     while True:
-        if cur.is_symlink():
-            raise ValueError(f"{label}路径包含符号链接：{cur.name}")
+        is_junc = getattr(cur, "is_junction", None)
+        if cur.is_symlink() or (callable(is_junc) and is_junc()):
+            raise ValueError(f"{label}路径包含符号链接或目录联接：{cur.name}")
         parent = cur.parent
         if parent == cur:
             break
@@ -47,7 +50,7 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
             if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
                 raise ValueError(f"非法权重文件名：{filename}")
             expected_sha = obj.get("sha256")
-            if not isinstance(expected_sha, str) or not _SHA256_RE.match(expected_sha):
+            if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
                 raise ValueError(f"非法权重摘要：{filename}")
             if filename in allowlist:
                 raise ValueError(f"重复登记的权重文件：{filename}")
@@ -68,8 +71,25 @@ def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
 def _write_exclusive(path: Path, data: bytes) -> None:
     if path.is_symlink() or path.exists():
         raise ValueError(f"拒绝覆盖已存在的输出文件或链接：{path.name}")
-    with path.open("xb") as handle:
-        handle.write(data)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp_path, path)
+    except FileExistsError as exc:
+        raise ValueError(f"拒绝覆盖已存在的输出文件或链接：{path.name}") from exc
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
 
 
 def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
@@ -79,7 +99,7 @@ def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, 
     raw = src.read_bytes()
     actual_sha = _sha256_bytes(raw)
     expected_sha = str(spec["sha256"])
-    if not _SHA256_RE.match(expected_sha) or actual_sha != expected_sha:
+    if not _SHA256_RE.fullmatch(expected_sha) or actual_sha != expected_sha:
         raise ValueError(
             f"权重 SHA-256 不匹配：{src.name}（期望 {expected_sha}，实际 {actual_sha}）"
         )
@@ -102,6 +122,8 @@ def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, 
             raise ValueError(f"仅支持 CPU 张量：{key}")
         if value.layout != torch.strided or value.is_conj() or value.is_neg():
             raise ValueError(f"不支持的张量布局或视图标志：{key}")
+        if not value.is_contiguous():
+            raise ValueError(f"不支持非连续张量视图：{key}")
 
         elem_size = int(value.element_size())
         start_byte = int(value.storage_offset()) * elem_size
@@ -156,6 +178,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
 
+    _check_no_symlink_components(args.rules, is_input=True)
     _check_no_symlink_components(args.input_dir, is_input=True)
     _check_no_symlink_components(args.output_dir, is_input=False)
     if args.output_dir.exists():

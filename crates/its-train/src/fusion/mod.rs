@@ -856,12 +856,27 @@ pub fn run_train_branch(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
     }
     let val_idx = parse_usize_vec(require_obj_field(inputs, "val_idx", id)?, "val_idx", id)?;
     let test_idx = parse_usize_vec(require_obj_field(inputs, "test_idx", id)?, "test_idx", id)?;
+    let est_win = values
+        .len()
+        .saturating_sub(seq_len.saturating_add(pred_len));
+    let est_row_elems = seq_len
+        .saturating_mul(control_dim)
+        .saturating_add(quality_dim.saturating_mul(3))
+        .saturating_add(pred_len.saturating_mul(out_dim));
     let est_bytes = values
         .len()
         .saturating_mul(std::mem::size_of::<f64>())
         .saturating_add(
-            (train_idx.len() + val_idx.len() + test_idx.len())
+            train_idx
+                .len()
+                .saturating_add(val_idx.len())
+                .saturating_add(test_idx.len())
                 .saturating_mul(std::mem::size_of::<usize>()),
+        )
+        .saturating_add(
+            est_win
+                .saturating_mul(est_row_elems)
+                .saturating_mul(std::mem::size_of::<f32>()),
         );
     let _train_permit = ctx.reserve(est_bytes).map_err(FusionError::from)?;
 
@@ -1366,10 +1381,6 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
         Ok::<_, FusionError>((out, res))
     };
 
-    let (preds, res_base) = eval_assays(&assays_base)?;
-    let (preds_rw, _res_rw) = eval_assays(&assays_rw)?;
-    let (preds_dl, res_dl) = eval_assays(&assays_dl)?;
-
     let cutoff_count = timestamps_ms.iter().filter(|&&t| t <= cutoff_ms).count();
     if cutoff_count == 0 {
         return Err(FusionError::new(
@@ -1379,6 +1390,19 @@ pub fn run_minute_trace(id: &str, inputs: &Value, ctx: &RunContext) -> Result<Va
             "cutoff_ms 早于全部 timestamps_ms，无法执行因果前缀比对",
         ));
     }
+    let _assays_permit = ctx
+        .reserve(
+            assays_base
+                .len()
+                .saturating_add(assays_rw.len())
+                .saturating_add(assays_dl.len())
+                .saturating_mul(std::mem::size_of::<AssayRecord>()),
+        )
+        .map_err(FusionError::from)?;
+    let (preds, res_base) = eval_assays(&assays_base)?;
+    let (preds_rw, _res_rw) = eval_assays(&assays_rw)?;
+    let (preds_dl, res_dl) = eval_assays(&assays_dl)?;
+
     ctx.check().map_err(FusionError::from)?;
     let rw_diff = tensor_max_abs_f64(
         &preds

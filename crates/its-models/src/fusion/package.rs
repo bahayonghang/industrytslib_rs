@@ -386,22 +386,36 @@ impl FusionModel {
             FusionError::new(FusionErrorKind::Io, "directory", self.id(), e.to_string())
         })?;
         let dir = temporary.path();
-        let struct_bytes = serde_json::to_vec(&self.config_json()?)
-            .map_err(|_| FusionError::from(invalid("structure", "结构 JSON 序列化失败")))?;
-        let _struct_permit = match ctx {
-            Some(ctx) => Some(ctx.reserve(struct_bytes.len()).map_err(FusionError::from)?),
+        let weights_est = self
+            .named_parameters()
+            .into_iter()
+            .chain(self.f32_buffers())
+            .fold(8usize, |acc, (k, t)| {
+                acc.saturating_add(t.elem_count().saturating_mul(4))
+                    .saturating_add(k.len().saturating_mul(2))
+                    .saturating_add(128)
+            })
+            .saturating_add(self.i64_buffers().into_keys().fold(0usize, |acc, k| {
+                acc.saturating_add(8)
+                    .saturating_add(k.len().saturating_mul(2))
+                    .saturating_add(128)
+            }));
+        let _weights_permit = match ctx {
+            Some(ctx) => Some(ctx.reserve(weights_est).map_err(FusionError::from)?),
             None => None,
         };
+        let struct_est = cols
+            .iter()
+            .fold(512usize, |acc, c| acc.saturating_add(c.len()));
+        let _struct_permit = match ctx {
+            Some(ctx) => Some(ctx.reserve(struct_est).map_err(FusionError::from)?),
+            None => None,
+        };
+        let struct_bytes = serde_json::to_vec(&self.config_json()?)
+            .map_err(|_| FusionError::from(invalid("structure", "结构 JSON 序列化失败")))?;
         let structure =
             write_file(dir, "structure.json", &struct_bytes).map_err(FusionError::from)?;
         let weights_bytes = self.encode_safetensors()?;
-        let _weights_permit = match ctx {
-            Some(ctx) => Some(
-                ctx.reserve(weights_bytes.len())
-                    .map_err(FusionError::from)?,
-            ),
-            None => None,
-        };
         let weights =
             write_file(dir, "weights.safetensors", &weights_bytes).map_err(FusionError::from)?;
         let manifest = json!({
@@ -419,13 +433,6 @@ impl FusionModel {
         });
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|_| FusionError::from(invalid(MANIFEST, "清单 JSON 序列化失败")))?;
-        let _manifest_permit = match ctx {
-            Some(ctx) => Some(
-                ctx.reserve(manifest_bytes.len())
-                    .map_err(FusionError::from)?,
-            ),
-            None => None,
-        };
         write_file(dir, MANIFEST, &manifest_bytes).map_err(FusionError::from)?;
         checked_manifest(dir, &expected, ctx, None).map_err(FusionError::from)?;
         if fs::symlink_metadata(directory).is_ok() {

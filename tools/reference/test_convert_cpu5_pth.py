@@ -85,7 +85,7 @@ class ConvertCpu5PthTest(unittest.TestCase):
         mod = _load_module()
         data = json.loads(RULES.read_text(encoding='utf-8'))
         bad = json.loads(json.dumps(data))
-        bad['tickets']['27']['references']['synthetic']['cases']['time_series:fusion:OAMNet']['train_401']['object']['sha256'] = 'not-a-sha'
+        bad['tickets']['27']['references']['synthetic']['cases']['time_series:fusion:OAMNet']['train_401']['object']['sha256'] = '0' * 64 + '\n'
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'rules.json'
             p.write_text(json.dumps(bad), encoding='utf-8')
