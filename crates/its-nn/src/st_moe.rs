@@ -1,8 +1,8 @@
-//! ST-MoE 原语：`RMSNorm`、`GEGLU`、`Expert`、`TopNGating`、`Moe`、`SparseMoEBlock`。
+//! ST-MoE 原语：`RMSNorm`、`GEGLU`、`Expert`、`TopNGating`、`Moe`、`SparseMoEBlock`（#23 与 #22 共享）。
 
 use candle_core::{DType, Device, Result, Tensor};
 
-use super::{linear_nd_f32, softmax_last_dim_f32};
+use crate::tensor_ops::{linear_nd_f32, softmax_last_dim_f32};
 
 pub const MIN_EXPERT_CAPACITY: usize = 4;
 
@@ -13,11 +13,11 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
-    pub fn ones(dim: usize) -> Self {
-        Self {
+    pub fn ones(dim: usize) -> Result<Self> {
+        Ok(Self {
             dim,
-            gamma: Tensor::ones(dim, DType::F32, &Device::Cpu).expect("ones tensor"),
-        }
+            gamma: Tensor::ones(dim, DType::F32, &Device::Cpu)?,
+        })
     }
 
     /// 精确匹配 PyTorch `F.normalize(x, dim=-1) * gamma * sqrt(dim)`（`eps = 1e-12`）。
@@ -67,19 +67,19 @@ pub struct Expert {
 }
 
 impl Expert {
-    pub fn new_identity_like(dim: usize) -> Self {
+    pub fn new_identity_like(dim: usize) -> Result<Self> {
         let dev = &Device::Cpu;
         let hidden = (dim * 4 * 2) / 3;
-        Self {
+        Ok(Self {
             prenorm: None,
-            w1: Tensor::zeros((hidden * 2, dim), DType::F32, dev).expect("zeros"),
-            b1: Tensor::zeros(hidden * 2, DType::F32, dev).expect("zeros"),
+            w1: Tensor::zeros((hidden * 2, dim), DType::F32, dev)?,
+            b1: Tensor::zeros(hidden * 2, DType::F32, dev)?,
             geglu: Geglu {
-                mult_bias: Tensor::ones(hidden, DType::F32, dev).expect("ones"),
+                mult_bias: Tensor::ones(hidden, DType::F32, dev)?,
             },
-            w2: Tensor::zeros((dim, hidden), DType::F32, dev).expect("zeros"),
-            b2: Tensor::zeros(dim, DType::F32, dev).expect("zeros"),
-        }
+            w2: Tensor::zeros((dim, hidden), DType::F32, dev)?,
+            b2: Tensor::zeros(dim, DType::F32, dev)?,
+        })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {

@@ -31,6 +31,10 @@ fusion = [
     "dep:candle-core", "dep:its-models", "its-models/fusion",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
 ]
+mamba = [
+    "dep:candle-core", "dep:its-models", "its-models/mamba",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+]
 future-cv = [
     "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/future-cv",
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
@@ -71,6 +75,10 @@ required-features = ["frequency"]
 [[example]]
 name = "fusion_reference"
 required-features = ["fusion"]
+
+[[example]]
+name = "mamba_reference"
+required-features = ["mamba"]
 
 [[example]]
 name = "future_cv_reference"

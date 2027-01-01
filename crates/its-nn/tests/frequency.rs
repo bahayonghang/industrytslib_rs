@@ -196,6 +196,7 @@ fn batch_norm2d_and_revin_and_var_unbiased_flag() {
     let revin = RevIN {
         num_features: 3,
         eps: 1e-5,
+        subtract_last: false,
         affine_weight: Some(Tensor::from_vec(vec![1.1_f32, 0.9, 1.05], 3, &Device::Cpu).unwrap()),
         affine_bias: Some(Tensor::from_vec(vec![0.1_f32, -0.2, 0.05], 3, &Device::Cpu).unwrap()),
     };
@@ -350,13 +351,15 @@ fn top_n_gating_overflow_and_tie_break() {
             dim: 4,
             num_experts: 4,
             gate,
-            experts: (0..4).map(|_| Expert::new_identity_like(4)).collect(),
+            experts: (0..4)
+                .map(|_| Expert::new_identity_like(4).unwrap())
+                .collect(),
             balance_loss_coef: 1e-2,
             router_z_loss_coef: 1e-3,
         },
-        moe_prenorm: RmsNorm::ones(4),
-        ff_before: Some(Expert::new_identity_like(4)),
-        ff_after: Some(Expert::new_identity_like(4)),
+        moe_prenorm: RmsNorm::ones(4).unwrap(),
+        ff_before: Some(Expert::new_identity_like(4).unwrap()),
+        ff_after: Some(Expert::new_identity_like(4).unwrap()),
     };
     let r = moe.forward(&x, false, Some(&probs)).unwrap();
     assert_eq!(r.outputs.dims(), &[1, 12, 4]);

@@ -10,6 +10,7 @@ from casebook import VERSION as CPU2_VERSION, scope as cpu2_scope
 from casebook_cpu3 import STOCHASTIC as CPU3_STOCHASTIC, VERSION as CPU3_VERSION, scope as cpu3_scope
 from casebook_cpu4 import VERSION as CPU4_VERSION, scope as cpu4_scope
 from casebook_cpu5 import VERSION as CPU5_VERSION, scope as cpu5_scope
+from casebook_cpu6 import VERSION as CPU6_VERSION, scope as cpu6_scope
 from evidence import difference, digest, load, missing_field, numerical_rule, preapproved
 from freeze import DL, NSGA, RIDGE, SCAN
 from measure import PLATFORMS, statistics
@@ -97,7 +98,16 @@ CPU5_TICKETS = {
         'time_series:fusion:WaFiNetV2',
     ), 'its-train', 'fusion_reference', 'train_predict', ('fusion',)),
 }
-TICKETS = {**P1_TICKETS, **CPU2_TICKETS, **CPU3_TICKETS, **CPU4_TICKETS, **CPU5_TICKETS}
+CPU6_TICKETS = {
+    22: Ticket((
+        'time_series:forecasting:Mamba',
+        'time_series:forecasting:MambaSimple',
+        'time_series:soft_sensor:MambaSoftSensor',
+        'time_series:forecasting:PowerMamba',
+        'time_series:forecasting:iTransformer_Mamba_MOE',
+    ), 'its-train', 'mamba_reference', 'train_predict', ('mamba',)),
+}
+TICKETS = {**P1_TICKETS, **CPU2_TICKETS, **CPU3_TICKETS, **CPU4_TICKETS, **CPU5_TICKETS, **CPU6_TICKETS}
 SDK_VERSION = '0.1.0'
 ZDT1 = 'synthetic_zdt1_2d'
 ZDT1_SHA = '753d0957632f865ec1b0dd47dc9996f495db79fb8e4874cb2c6c528a096cebb5'
@@ -116,6 +126,11 @@ def allowed_tasks(book, number):
 
 
 def workload(branch, inputs, *, issue=None):
+    if issue in CPU6_TICKETS:
+        for key, unit in (('values', 'rows'), ('x', 'windows')):
+            if isinstance(inputs.get(key), list) and inputs[key]:
+                return len(inputs[key]), unit
+        return 1, 'rows'
     if issue in CPU5_TICKETS:
         for key, unit in (('values', 'rows'), ('x_control', 'windows'), ('x_time_even', 'windows'), ('x_time', 'windows')):
             if isinstance(inputs.get(key), list) and inputs[key]:
@@ -398,7 +413,41 @@ def _evaluate_cpu5(book, issue, name, scenario, case, outputs, task, stamp):
     return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
 
 
+def _evaluate_cpu6(book, issue, name, scenario, case, outputs, task, stamp):
+    if not preapproved(book, stamp):
+        return 'difference_only', None
+    ticket = book['tickets'][str(issue)]
+    bindings = ticket['bindings'][name]
+    precision = ticket['precision']
+    ref = case['outputs']
+    if not isinstance(outputs, dict):
+        return 'failed', {'max_abs': {}, 'first_difference': 'outputs'}
+    maximum = {}
+    first = missing_field(ref, outputs, '', None)
+    for field, expected in ref.items():
+        if field not in outputs:
+            continue
+        unit = bindings.get(field)
+        if not isinstance(unit, str) or not unit:
+            raise ValueError(f'输出未绑定：{name}/{field}')
+        target = cpu6_scope(name, task, field, unit, scenario, precision)
+        if target is None:
+            issue_path = difference(expected, outputs[field], field, None, maximum, None)
+        else:
+            rule = numerical_rule(book, target)
+            if rule is None:
+                raise ValueError(f'没有唯一的预批档位：{target}')
+            issue_path = difference(expected, outputs[field], field, rule, maximum, None)
+        if issue_path and not first:
+            first = issue_path
+    return ('failed' if first else 'passed'), {'max_abs': maximum, 'first_difference': first}
+
+
 def evaluate(book, name, branch, scenario, case, outputs, stamp, *, issue=None, task=None):
+    if issue in CPU6_TICKETS:
+        if task is None:
+            task = book['tickets'][str(issue)]['references'][scenario]['cases'][name][branch]['task']
+        return _evaluate_cpu6(book, issue, name, scenario, case, outputs, task, stamp)
     if issue in CPU5_TICKETS:
         if task is None:
             task = book['tickets'][str(issue)]['references'][scenario]['cases'][name][branch]['task']
@@ -467,9 +516,10 @@ def evaluate(book, name, branch, scenario, case, outputs, stamp, *, issue=None, 
 
 
 def expected_records(root, number):
-    if number in CPU2_TICKETS or number in CPU3_TICKETS or number in CPU4_TICKETS or number in CPU5_TICKETS:
+    if number in CPU2_TICKETS or number in CPU3_TICKETS or number in CPU4_TICKETS or number in CPU5_TICKETS or number in CPU6_TICKETS:
         version = (
-            CPU5_VERSION if number in CPU5_TICKETS
+            CPU6_VERSION if number in CPU6_TICKETS
+            else CPU5_VERSION if number in CPU5_TICKETS
             else CPU4_VERSION if number in CPU4_TICKETS
             else CPU3_VERSION if number in CPU3_TICKETS
             else CPU2_VERSION
@@ -527,7 +577,8 @@ def validate_index(root, number, records, book, *, partial=False):
         raise ValueError(f'#{number} 分支或场景不完整')
     builds = {}
     expected_version = (
-        CPU5_VERSION if number in CPU5_TICKETS
+        CPU6_VERSION if number in CPU6_TICKETS
+        else CPU5_VERSION if number in CPU5_TICKETS
         else CPU4_VERSION if number in CPU4_TICKETS
         else CPU3_VERSION if number in CPU3_TICKETS
         else CPU2_VERSION if number in CPU2_TICKETS

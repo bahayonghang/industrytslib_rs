@@ -1,0 +1,241 @@
+"""离线转换 4.0.1-cpu-6 登记的 5 份合成模型 .pth 权重为 safetensors。
+
+仅在加载前校验 SHA-256 白名单，拒绝任何未登记、符号链接、篡改文件、多余 .pth 或未声明共享存储别名；
+仅对 iTransformer_Mamba_MOE 允许经逐位与存储范围核验的 moe_block.moe.* -> moe.* 去重；产物不含本机路径或用户名。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_MOE_ID = "time_series:forecasting:iTransformer_Mamba_MOE"
+
+
+def _check_no_symlink_components(path: Path, *, is_input: bool) -> None:
+    label = "输入权重" if is_input else "输出路径"
+    cur = path
+    while True:
+        is_junc = getattr(cur, "is_junction", None)
+        if cur.is_symlink() or (callable(is_junc) and is_junc()):
+            raise ValueError(f"{label}路径包含符号链接或目录联接：{cur.name}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_allowlist(rules_path: Path) -> dict[str, dict[str, object]]:
+    data = json.loads(rules_path.read_text(encoding="utf-8"))
+    allowlist: dict[str, dict[str, object]] = {}
+    cases = data["tickets"]["22"]["references"]["synthetic"]["cases"]
+    for model_id, branches in cases.items():
+        for branch, entry in branches.items():
+            obj = entry.get("object")
+            if obj is None:
+                continue
+            ref = obj["reference"]
+            if not isinstance(ref, str) or not ref.startswith("controlled:") or not ref.endswith(".pth"):
+                raise ValueError(f"非法权重引用：{ref}")
+            filename = ref.removeprefix("controlled:")
+            if not filename or "/" in filename or "\\" in filename or ".." in filename or Path(filename).name != filename:
+                raise ValueError(f"非法权重文件名：{filename}")
+            expected_sha = obj.get("sha256")
+            if not isinstance(expected_sha, str) or not _SHA256_RE.fullmatch(expected_sha):
+                raise ValueError(f"非法权重摘要：{filename}")
+            if filename in allowlist:
+                raise ValueError(f"重复登记的权重文件：{filename}")
+            allowlist[filename] = {
+                "ticket": 22,
+                "id": model_id,
+                "branch": branch,
+                "task": entry["task"],
+                "purpose": obj.get("purpose", "weights"),
+                "sha256": expected_sha,
+                "reference": ref,
+            }
+    if len(allowlist) != 5:
+        raise ValueError(f"期望 5 份登记的合成 .pth，实际 {len(allowlist)}")
+    return allowlist
+
+
+def _write_exclusive(path: Path, data: bytes) -> None:
+    if path.is_symlink() or path.exists():
+        raise ValueError(f"拒绝覆盖已存在的输出文件或链接：{path.name}")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp_path, path)
+    except FileExistsError as exc:
+        raise ValueError(f"拒绝覆盖已存在的输出文件或链接：{path.name}") from exc
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+
+def _storage_span(tensor) -> tuple[int, int, int]:
+    elem_size = int(tensor.element_size())
+    start_byte = int(tensor.storage_offset()) * elem_size
+    end_byte = start_byte + int(tensor.numel()) * elem_size
+    ptr = int(tensor.untyped_storage().data_ptr())
+    return ptr, start_byte, end_byte
+
+
+def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
+    _check_no_symlink_components(src, is_input=True)
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"输入权重必须是普通文件：{src.name}")
+    raw = src.read_bytes()
+    actual_sha = _sha256_bytes(raw)
+    expected_sha = str(spec["sha256"])
+    if not _SHA256_RE.fullmatch(expected_sha) or actual_sha != expected_sha:
+        raise ValueError(
+            f"权重 SHA-256 不匹配：{src.name}（期望 {expected_sha}，实际 {actual_sha}）"
+        )
+
+    import torch
+    from safetensors.torch import save as safetensors_save
+
+    raw_state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+    if not isinstance(raw_state, dict) or not raw_state:
+        raise ValueError(f"权重文件不是非空字典：{src.name}")
+
+    tensors: dict[str, torch.Tensor] = {}
+    tensor_meta: dict[str, dict[str, object]] = {}
+    storage_ranges: dict[int, list[tuple[int, int, str]]] = {}
+    skipped_aliases = 0
+    is_moe = spec["id"] == _MOE_ID
+
+    for key in sorted(raw_state):
+        value = raw_state[key]
+        if not isinstance(value, torch.Tensor):
+            raise ValueError(f"非张量条目：{key}")
+        if value.device.type != "cpu":
+            raise ValueError(f"仅支持 CPU 张量：{key}")
+        if value.layout != torch.strided or value.is_conj() or value.is_neg():
+            raise ValueError(f"不支持的张量布局或视图标志：{key}")
+        if not value.is_contiguous():
+            raise ValueError(f"不支持非连续张量视图：{key}")
+        if value.dtype != torch.float32:
+            raise ValueError(f"不支持的张量类型或形状：{key} ({value.dtype}, {list(value.shape)})")
+        if not torch.isfinite(value).all():
+            raise ValueError(f"浮点张量包含非有限值：{key}")
+
+        ptr, start_byte, end_byte = _storage_span(value)
+
+        if is_moe and key.startswith("moe_block.moe."):
+            canon = "moe." + key.removeprefix("moe_block.moe.")
+            if canon not in raw_state:
+                raise ValueError(f"存在孤立别名键 {key} 而缺少规范键 {canon}")
+            orig = raw_state[canon]
+            if not isinstance(orig, torch.Tensor) or orig.device.type != "cpu":
+                raise ValueError(f"别名规范键 {canon} 非法")
+            if orig.layout != torch.strided or orig.is_conj() or orig.is_neg() or not orig.is_contiguous():
+                raise ValueError(f"别名规范键 {canon} 布局非法")
+            if orig.dtype != value.dtype or orig.shape != value.shape:
+                raise ValueError(f"别名键 {key} 与规范键 {canon} 形状或类型不一致")
+            if _storage_span(orig) != (ptr, start_byte, end_byte):
+                raise ValueError(f"别名键 {key} 与规范键 {canon} 存储范围不一致")
+            if not torch.equal(orig, value):
+                raise ValueError(f"别名键 {key} 与规范键 {canon} 内容不一致")
+            skipped_aliases += 1
+            continue
+
+        prior = storage_ranges.setdefault(ptr, [])
+        for prev_start, prev_end, prev_key in prior:
+            if (start_byte < prev_end and prev_start < end_byte) or (
+                start_byte == prev_start and end_byte == prev_end
+            ):
+                raise ValueError(f"检测到未预期的共享存储别名：{key} vs {prev_key}")
+        prior.append((start_byte, end_byte, key))
+
+        tensor = value.detach().contiguous()
+        if key in tensors:
+            raise ValueError(f"张量键冲突：{key}")
+        tensors[key] = tensor
+        tensor_meta[key] = {"dtype": "float32", "shape": list(tensor.shape)}
+
+    _check_no_symlink_components(dst_dir, is_input=False)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    out_path = dst_dir / f"{src.stem}.safetensors"
+    encoded = safetensors_save(tensors)
+    _write_exclusive(out_path, encoded)
+    out_sha = _sha256_bytes(encoded)
+    return {
+        "file": out_path.name,
+        "ticket": spec["ticket"],
+        "id": spec["id"],
+        "branch": spec["branch"],
+        "task": spec["task"],
+        "purpose": spec["purpose"],
+        "source_reference": spec["reference"],
+        "source_sha256": actual_sha,
+        "safetensors_sha256": out_sha,
+        "tensor_count": len(tensors),
+        "skipped_aliases": skipped_aliases,
+        "tensors": tensor_meta,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rules", type=Path, default=Path("evidence/rules/4.0.1-cpu-6.json"))
+    parser.add_argument("--input-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+
+    _check_no_symlink_components(args.rules, is_input=True)
+    _check_no_symlink_components(args.input_dir, is_input=True)
+    _check_no_symlink_components(args.output_dir, is_input=False)
+    if args.output_dir.exists():
+        raise FileExistsError(f"输出目录已存在，拒绝覆盖：{args.output_dir.name}")
+    allowlist = load_allowlist(args.rules)
+    present_pths = {p.name for p in args.input_dir.glob("*.pth")}
+    extra = sorted(present_pths - set(allowlist))
+    if extra:
+        raise ValueError(f"输入目录包含未登记的 .pth 文件：{extra}")
+    receipts = []
+    for filename in sorted(allowlist):
+        src = args.input_dir / filename
+        if not os.path.lexists(src):
+            raise FileNotFoundError(f"缺少登记的合成权重：{filename}")
+        receipts.append(convert_one(src, args.output_dir, allowlist[filename]))
+
+    manifest = {
+        "schema_version": 1,
+        "rule_version": "4.0.1-cpu-6",
+        "tickets": [22],
+        "converted_count": len(receipts),
+        "files": receipts,
+    }
+    manifest_path = args.output_dir / "cpu6-conversion.json"
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    _write_exclusive(manifest_path, manifest_bytes)
+    print(f"已转换 {len(receipts)} 份合成 .pth -> {manifest_path.name}")
+
+
+if __name__ == "__main__":
+    main()

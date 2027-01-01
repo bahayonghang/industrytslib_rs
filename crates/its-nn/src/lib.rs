@@ -17,8 +17,16 @@ pub mod decomposition;
 pub mod frequency;
 #[cfg(feature = "fusion")]
 pub mod fusion;
+#[cfg(feature = "mamba")]
+pub mod mamba;
 #[cfg(feature = "recurrent")]
 pub mod recurrent;
+#[cfg(any(feature = "frequency", feature = "mamba"))]
+pub mod revin;
+#[cfg(any(feature = "frequency", feature = "mamba"))]
+pub mod st_moe;
+#[cfg(any(feature = "frequency", feature = "mamba"))]
+pub mod tensor_ops;
 #[cfg(any(feature = "frequency", feature = "fusion"))]
 pub mod wavelet_filters;
 
