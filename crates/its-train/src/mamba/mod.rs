@@ -359,14 +359,6 @@ pub(crate) fn tensor_l2_f64(t: &Tensor, origin: &str, field: &str) -> Result<f64
         .sqrt())
 }
 
-pub(crate) fn tensor_abs_norm_f64(
-    t: &Tensor,
-    origin: &str,
-    field: &str,
-) -> Result<f64, MambaError> {
-    tensor_l2_f64(t, origin, field)
-}
-
 pub(crate) fn tensors_bit_equal(
     a: &Tensor,
     b: &Tensor,
@@ -889,7 +881,7 @@ pub(crate) fn run_train_branch(
             MambaErrorKind::InvalidConfig,
             "optimizer",
             id,
-            format!("仅支持 adam 优化器，实际 {optimizer_name}"),
+            "仅支持 adam 优化器",
         ));
     }
     let cfg_json = require_obj_field(inputs, "config", id)?;
@@ -1164,7 +1156,7 @@ pub(crate) fn run_train_branch(
             MambaErrorKind::InvalidInput,
             "missing_key",
             id,
-            format!("missing_key 不存在于模型状态字典：{missing_key}"),
+            "missing_key 不存在于模型状态字典",
         ));
     }
     let bad_buf_opt = if pe_buffers.is_empty() {
@@ -1198,7 +1190,14 @@ pub(crate) fn run_train_branch(
     );
     out.insert("missing_key_error".into(), json!(missing_err));
     if use_moe {
-        out.insert("input_backward".into(), json!("inplace_version"));
+        let status = if let AnyMambaModel::ITransformerMambaMoe(m) = &best_model
+            && m.has_inplace_input_backward_error()
+        {
+            "inplace_version"
+        } else {
+            "ok"
+        };
+        out.insert("input_backward".into(), json!(status));
     } else {
         out.insert("input_gradient".into(), input_grad);
     }

@@ -44,7 +44,7 @@ impl MambaSimpleConfig {
                 MambaErrorKind::UnsupportedTask,
                 "task_name",
                 MAMBA_SIMPLE_ID,
-                format!("MambaSimple 不支持任务：{}", self.task_name),
+                "MambaSimple 不支持该任务类型",
             ));
         }
         if self.seq_len == 0
@@ -70,7 +70,15 @@ impl MambaSimpleConfig {
                 MambaErrorKind::InvalidConfig,
                 "embed",
                 MAMBA_SIMPLE_ID,
-                format!("当前仅支持 timeF 嵌入，实际 {}", self.embed),
+                "当前仅支持 timeF 嵌入",
+            ));
+        }
+        if !self.dropout.is_finite() || self.dropout != 0.0 {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "dropout",
+                MAMBA_SIMPLE_ID,
+                "当前 CPU 参考仅支持 dropout=0.0",
             ));
         }
         let _ = timef_width(&self.freq, MAMBA_SIMPLE_ID)?;

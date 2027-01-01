@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use super::{
     AdamOptimizer, c_err, mse_loss, parse_bool_matrix, parse_f32_tensor, parse_init_spec,
     require_obj_field, require_str, require_u64, require_usize, run_train_branch,
-    tensor_abs_norm_f64, tensor_all_finite, tensor_l2_f64, tensor_to_json, tensors_bit_equal,
+    tensor_all_finite, tensor_l2_f64, tensor_to_json, tensors_bit_equal,
 };
 
 fn block_params_map(prefix: &str, block: &MambaBlock) -> NamedTensors {
@@ -225,7 +225,7 @@ fn check_module_scan_chunk(
             "reset_conv",
         )?
         && tensors_bit_equal(&reset_b.ssm_state, &cold_b.ssm_state, origin, "reset_ssm")?;
-    let unreset_diff = tensor_abs_norm_f64(
+    let unreset_diff = tensor_l2_f64(
         &dirty_b
             .out
             .sub(&cold_b.out)
@@ -274,7 +274,11 @@ fn check_module_scan_chunk(
     Ok(out)
 }
 
-fn check_unsupported_tasks(is_simple: bool, cfg_json: &Value, origin: &str) -> Map<String, Value> {
+fn check_unsupported_tasks(
+    is_simple: bool,
+    cfg_json: &Value,
+    origin: &str,
+) -> Result<Map<String, Value>, MambaError> {
     let mut errs = Map::new();
     for bad in [
         "imputation",
@@ -286,27 +290,35 @@ fn check_unsupported_tasks(is_simple: bool, cfg_json: &Value, origin: &str) -> M
         if let Some(obj) = c.as_object_mut() {
             obj.insert("task_name".into(), Value::String(bad.to_owned()));
         }
-        let status = if is_simple {
-            match serde_json::from_value::<MambaSimpleConfig>(c).and_then(|cfg| {
-                cfg.validate()
-                    .map_err(|_| serde_json::Error::io(std::io::Error::other("unsupported")))
-            }) {
-                Ok(_) => "accepted",
-                Err(_) => "returns_none",
-            }
+        let res = if is_simple {
+            let cfg: MambaSimpleConfig = serde_json::from_value(c).map_err(|_| {
+                MambaError::new(
+                    MambaErrorKind::InvalidConfig,
+                    "config",
+                    origin,
+                    "MambaSimple 配置反序列化失败",
+                )
+            })?;
+            cfg.validate()
         } else {
-            match serde_json::from_value::<MambaConfig>(c).and_then(|cfg| {
-                cfg.validate()
-                    .map_err(|_| serde_json::Error::io(std::io::Error::other("unsupported")))
-            }) {
-                Ok(_) => "accepted",
-                Err(_) => "returns_none",
-            }
+            let cfg: MambaConfig = serde_json::from_value(c).map_err(|_| {
+                MambaError::new(
+                    MambaErrorKind::InvalidConfig,
+                    "config",
+                    origin,
+                    "Mamba 配置反序列化失败",
+                )
+            })?;
+            cfg.validate()
         };
-        let _ = origin;
+        let status = match res {
+            Ok(()) => "accepted",
+            Err(e) if e.kind == MambaErrorKind::UnsupportedTask => "returns_none",
+            Err(e) => return Err(e),
+        };
         errs.insert(bad.to_owned(), json!(status));
     }
-    errs
+    Ok(errs)
 }
 
 fn mamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError> {
@@ -367,7 +379,7 @@ fn mamba_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError>
         seed,
     )?;
     let short_out = short_m.forward_default(&x, Some(&mark))?;
-    let unsup = check_unsupported_tasks(false, cfg_json, id);
+    let unsup = check_unsupported_tasks(false, cfg_json, id)?;
 
     Ok(json!({
         "pinned_mamba_ssm_rev": PINNED_MAMBA_SSM_REV,
@@ -510,7 +522,7 @@ fn mamba_simple_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, Mamb
         seed,
     )?;
     let short_out = short_m.forward_default(&x, Some(&mark))?;
-    let unsup = check_unsupported_tasks(true, cfg_json, id);
+    let unsup = check_unsupported_tasks(true, cfg_json, id)?;
 
     Ok(json!({
         "pinned_mamba_ssm_rev": PINNED_MAMBA_SSM_REV,
@@ -759,9 +771,11 @@ fn mamba_soft_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaE
     let const_out = model.predict_with_mask(&const_x, None)?;
     let alt_out = alt_model.predict_with_mask(&x, None)?;
     let bad_mask = vec![vec![false; 3], vec![false; 3]];
+    // 上游 PyTorch 对非法掩码抛出 RuntimeError；Rust 归类为 InvalidInput，此处仅转换该预期错误。
     let invalid_mask_error = match model.predict_with_mask(&x, Some(&bad_mask)) {
         Ok(_) => "accepted",
-        Err(_) => "RuntimeError",
+        Err(e) if e.kind == MambaErrorKind::InvalidInput => "RuntimeError",
+        Err(e) => return Err(e),
     };
     let mut layer_outputs = Vec::with_capacity(det_nm.layer_outputs.len());
     for (i, lo) in det_nm.layer_outputs.iter().enumerate() {
@@ -915,7 +929,7 @@ fn mamba_soft_scan(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError
     let reset_exact = tensors_bit_equal(&reset_b.out, &cold_b.out, id, "reset_out")?
         && tensors_bit_equal(&reset_b.conv_state, &cold_b.conv_state, id, "reset_conv")?
         && tensors_bit_equal(&reset_b.ssm_state, &cold_b.ssm_state, id, "reset_ssm")?;
-    let unreset_diff = tensor_abs_norm_f64(
+    let unreset_diff = tensor_l2_f64(
         &dirty_b
             .out
             .sub(&cold_b.out)
@@ -1162,10 +1176,16 @@ fn immoe_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError>
         .and_then(|s| s.backward())
         .map_err(|e| c_err(id, "bwd", e))?;
     let p_grads = opt.grad_l2_map(&grads, id)?;
-    let bwd_ok = p_grads.iter().all(|(k, v)| {
-        let g = v.as_f64().unwrap_or(f64::NAN);
-        g.is_finite() && (k.starts_with("moe.experts.experts.") || g > 0.0)
-    });
+    let mut bwd_ok = true;
+    for (k, v) in &p_grads {
+        let g = v
+            .as_f64()
+            .ok_or_else(|| MambaError::new(MambaErrorKind::Tensor, k, id, "梯度范数非有限数值"))?;
+        if !g.is_finite() || (!k.starts_with("moe.experts.experts.") && g <= 0.0) {
+            bwd_ok = false;
+            break;
+        }
+    }
 
     let x_nn = Var::from_tensor(&x).map_err(|e| c_err(id, "x_nn", e))?;
     let out_nn = m_nn
@@ -1208,7 +1228,11 @@ fn immoe_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, MambaError>
         "compute_layer": "mamba_ssm_cpu_ref",
         "cuda_fast_path_used": false,
         "backward_reachable": bwd_ok,
-        "input_backward": "inplace_version",
+        "input_backward": if model.has_inplace_input_backward_error() {
+            "inplace_version"
+        } else {
+            "ok"
+        },
         "no_norm_input_gradient": tensor_to_json(nn_ig, id, "no_norm_input_gradient")?,
         "output_no_mark": tensor_to_json(&out_nm, id, "output_no_mark")?,
         "output_with_mark": tensor_to_json(&det_wm.output, id, "output_with_mark")?,
@@ -1395,12 +1419,15 @@ pub fn resolve_model_name(name: &str) -> Result<&'static str, MambaError> {
         MAMBA_SOFT_ID | "MambaSoftSensor" => Ok(MAMBA_SOFT_ID),
         POWER_MAMBA_ID | "PowerMamba" => Ok(POWER_MAMBA_ID),
         ITRANSFORMER_MAMBA_MOE_ID | "iTransformer_Mamba_MOE" => Ok(ITRANSFORMER_MAMBA_MOE_ID),
-        other => Err(MambaError::new(
-            MambaErrorKind::InvalidConfig,
-            "id",
-            "mamba_reference",
-            format!("未知 Mamba 模型：{other}"),
-        )),
+        other => {
+            let _ = other;
+            Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "id",
+                "mamba_reference",
+                "未知 Mamba 模型 ID",
+            ))
+        }
     }
 }
 
@@ -1437,7 +1464,7 @@ pub fn run_reference_json(request: &str, ctx: &RunContext) -> Result<Value, Erro
             MambaErrorKind::InvalidInput,
             "branch",
             id,
-            format!("不支持的参考分支：{branch}"),
+            "不支持的参考分支",
         )),
     };
     res.map_err(Error::from)

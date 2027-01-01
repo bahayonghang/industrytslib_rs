@@ -2,10 +2,7 @@
 
 use candle_core::{DType, Result, Tensor};
 
-/// 数值稳定可微 sigmoid：`1 / (1 + exp(-x))`。
-pub fn sigmoid_f32(x: &Tensor) -> Result<Tensor> {
-    x.neg()?.exp()?.affine(1.0, 1.0)?.recip()
-}
+pub use crate::tensor_ops::sigmoid_f32;
 
 /// 数值稳定可微 SiLU：`x * sigmoid(x)`。
 pub fn silu_f32(x: &Tensor) -> Result<Tensor> {

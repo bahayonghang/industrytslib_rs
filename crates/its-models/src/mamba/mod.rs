@@ -204,12 +204,15 @@ pub fn timef_width(freq: &str, origin: &str) -> Result<usize, MambaError> {
         "m" | "a" => Ok(1),
         "w" => Ok(2),
         "d" | "b" => Ok(3),
-        other => Err(MambaError::new(
-            MambaErrorKind::InvalidConfig,
-            "freq",
-            origin,
-            format!("不支持的 timeF 频率：{other}"),
-        )),
+        other => {
+            let _ = other;
+            Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "freq",
+                origin,
+                "不支持的 timeF 频率",
+            ))
+        }
     }
 }
 

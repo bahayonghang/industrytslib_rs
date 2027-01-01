@@ -294,8 +294,17 @@ impl AnyMambaModel {
         if let Some(ctx) = ctx {
             ctx.check().map_err(MambaError::from)?;
         }
-        if fs::symlink_metadata(directory).is_ok() {
-            return Err(invalid("directory", "不能覆盖已存在的包或链接").into());
+        match fs::symlink_metadata(directory) {
+            Ok(_) => return Err(invalid("directory", "不能覆盖已存在的包或链接").into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(MambaError::new(
+                    MambaErrorKind::Io,
+                    "directory",
+                    m.id(),
+                    e.to_string(),
+                ));
+            }
         }
         let raw_parent = directory
             .parent()
@@ -395,8 +404,17 @@ impl AnyMambaModel {
             .map_err(|_| MambaError::from(invalid(MANIFEST, "清单 JSON 序列化失败")))?;
         write_file(dir, MANIFEST, &manifest_bytes).map_err(MambaError::from)?;
         checked_manifest(dir, &expected, ctx, None).map_err(MambaError::from)?;
-        if fs::symlink_metadata(directory).is_ok() {
-            return Err(invalid("directory", "不能覆盖已存在的包或链接").into());
+        match fs::symlink_metadata(directory) {
+            Ok(_) => return Err(invalid("directory", "不能覆盖已存在的包或链接").into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(MambaError::new(
+                    MambaErrorKind::Io,
+                    "directory",
+                    m.id(),
+                    e.to_string(),
+                ));
+            }
         }
         fs::rename(dir, directory)
             .map_err(|e| MambaError::new(MambaErrorKind::Io, "directory", m.id(), e.to_string()))?;

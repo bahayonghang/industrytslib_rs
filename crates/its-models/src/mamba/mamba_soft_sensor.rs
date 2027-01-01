@@ -76,6 +76,14 @@ impl MambaSoftSensorConfig {
                 "MambaSoftSensor 维度配置非法",
             ));
         }
+        if !self.dropout.is_finite() || self.dropout != 0.0 {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "dropout",
+                MAMBA_SOFT_ID,
+                "当前 CPU 参考仅支持 dropout=0.0",
+            ));
+        }
         let _ = self.resolved_dt_rank()?;
         Ok(())
     }
@@ -381,6 +389,24 @@ impl MambaSoftSensor {
         let (_b, seq_len, _c) = src
             .dims3()
             .map_err(|e| tensor_err(MAMBA_SOFT_ID, "src", e))?;
+        if seq_len == 0 {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidInput,
+                "src",
+                MAMBA_SOFT_ID,
+                "输入序列长度必须大于 0",
+            ));
+        }
+        if let Some(st) = states
+            && st.len() != self.mamba_layers.len()
+        {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidInput,
+                "states",
+                MAMBA_SOFT_ID,
+                "层状态数量与模型层数不符",
+            ));
+        }
         if pos_offset.saturating_add(seq_len) > self.config.max_len {
             return Err(MambaError::new(
                 MambaErrorKind::InvalidInput,

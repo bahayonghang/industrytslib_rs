@@ -61,6 +61,7 @@ impl PowerMambaConfig {
         let eff = self.effective_enc_in()?;
         if self.seq_len == 0
             || self.pred_len == 0
+            || self.pred_len > self.seq_len
             || eff == 0
             || self.c_out == 0
             || self.kernel_size == 0
@@ -77,7 +78,23 @@ impl PowerMambaConfig {
                 "PowerMamba 维度配置非法",
             ));
         }
+        if !self.dropout.is_finite() || self.dropout != 0.0 {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "dropout",
+                POWER_MAMBA_ID,
+                "当前 CPU 参考仅支持 dropout=0.0",
+            ));
+        }
         if self.include_pred == 1 {
+            if self.enc_in != self.c_out {
+                return Err(MambaError::new(
+                    MambaErrorKind::InvalidConfig,
+                    "enc_in",
+                    POWER_MAMBA_ID,
+                    "include_pred=1 时要求 enc_in 等于 c_out",
+                ));
+            }
             if let Some(map) = &self.project_dict {
                 for (k, v) in map {
                     if v.len() != 2 || v[0] == 0 || v[1] == 0 {
@@ -329,7 +346,7 @@ impl PowerMamba {
     }
 
     fn apply_include_pred(&self, x: &Tensor) -> Result<Tensor, MambaError> {
-        let (batch, seq_len, channels) = x
+        let (_batch, seq_len, channels) = x
             .dims3()
             .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_x", e))?;
         if seq_len != self.config.seq_len {
@@ -357,21 +374,19 @@ impl PowerMamba {
                 "include_pred 输入通道数不足",
             ));
         }
-        let x_vals = x
-            .detach()
-            .contiguous()
-            .and_then(|t| t.to_vec3::<f32>())
-            .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_x", e))?;
+        let tail = x
+            .narrow(1, seq_len - self.config.pred_len, self.config.pred_len)
+            .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_tail", e))?;
+        let x_pred = Tensor::cat(&[x, &tail], 1)
+            .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_cat", e))?;
         let total_len = seq_len + self.config.pred_len;
-        let mut x_pred = vec![vec![vec![0.0_f32; channels]; total_len]; batch];
-        for b in 0..batch {
-            for t in 0..seq_len {
-                x_pred[b][t].copy_from_slice(&x_vals[b][t]);
-            }
-            for t in 0..self.config.pred_len {
-                let src_t = seq_len - self.config.pred_len + t;
-                x_pred[b][seq_len + t].copy_from_slice(&x_vals[b][src_t]);
-            }
+        let mut cols = Vec::with_capacity(channels);
+        for c in 0..channels {
+            cols.push(
+                x_pred
+                    .narrow(2, c, 1)
+                    .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_col", e))?,
+            );
         }
         let mut k = 0usize;
         for (key, value) in proj {
@@ -396,31 +411,35 @@ impl PowerMamba {
                         "project_dict 目标列计算下溢",
                     )
                 })?;
-            for b in 0..batch {
-                let ext: Vec<f32> = (0..self.config.pred_len)
-                    .map(|p| x_vals[b][seq_len - 1][proj_from + p])
-                    .collect();
-                for p in 0..self.config.pred_len {
-                    x_pred[b][seq_len + p][proj_to] = ext[p];
-                }
-                for t in 0..seq_len {
-                    let src_t = total_len - seq_len + t;
-                    x_pred[b][t][target_col] = x_pred[b][src_t][proj_to];
-                }
-                for p in 0..self.config.pred_len {
-                    x_pred[b][seq_len + p][target_col] = ext[p];
-                }
+            let last_step = x
+                .narrow(1, seq_len - 1, 1)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_last", e))?;
+            let mut ext_parts = Vec::with_capacity(self.config.pred_len);
+            for p in 0..self.config.pred_len {
+                ext_parts.push(
+                    last_step
+                        .narrow(2, proj_from + p, 1)
+                        .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_ext_part", e))?,
+                );
             }
+            let ext_refs: Vec<&Tensor> = ext_parts.iter().collect();
+            let ext_seq = Tensor::cat(&ext_refs, 1)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_ext", e))?;
+            let old_head = cols[proj_to]
+                .narrow(1, 0, seq_len)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_head", e))?;
+            cols[proj_to] = Tensor::cat(&[&old_head, &ext_seq], 1)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_update_proj", e))?;
+            let target_head = cols[proj_to]
+                .narrow(1, total_len - seq_len, seq_len)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_target_head", e))?;
+            cols[target_col] = Tensor::cat(&[&target_head, &ext_seq], 1)
+                .map_err(|e| tensor_err(POWER_MAMBA_ID, "include_pred_update_target", e))?;
         }
         let start_col = channels - keep_cols;
-        let mut flat = Vec::with_capacity(batch * total_len * keep_cols);
-        for row_b in &x_pred {
-            for row_t in row_b {
-                flat.extend_from_slice(&row_t[start_col..]);
-            }
-        }
-        let x_ext = Tensor::from_vec(flat, (batch, total_len, keep_cols), x.device())
-            .map_err(|e| tensor_err(POWER_MAMBA_ID, "x_ext", e))?;
+        let kept_refs: Vec<&Tensor> = cols[start_col..].iter().collect();
+        let x_ext =
+            Tensor::cat(&kept_refs, 2).map_err(|e| tensor_err(POWER_MAMBA_ID, "x_ext", e))?;
         let (x_n, stats) = self
             .revin_layer_enc
             .norm(&x_ext)

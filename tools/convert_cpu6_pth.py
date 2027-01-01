@@ -218,7 +218,7 @@ def main() -> None:
     receipts = []
     for filename in sorted(allowlist):
         src = args.input_dir / filename
-        if not src.exists():
+        if not os.path.lexists(src):
             raise FileNotFoundError(f"缺少登记的合成权重：{filename}")
         receipts.append(convert_one(src, args.output_dir, allowlist[filename]))
 

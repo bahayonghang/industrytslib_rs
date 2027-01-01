@@ -144,4 +144,95 @@ fn invalid_task_mask_and_package_roundtrip_and_quota() {
     with_alias.insert("moe_block.moe.gate.to_gates.weight".into(), bad_gate);
     assert!(canonicalize_moe_aliases(&with_alias).is_err());
     assert_eq!(im.id(), ITRANSFORMER_MAMBA_MOE_ID);
+    assert!(im.has_inplace_input_backward_error());
+}
+
+#[test]
+fn power_mamba_include_pred_preserves_input_gradient_and_rejects_bad_config() {
+    use candle_core::Var;
+    use its_models::mamba::{PowerMamba, PowerMambaConfig};
+    use std::collections::BTreeMap;
+
+    let mut pd = BTreeMap::new();
+    pd.insert("ext0".to_owned(), vec![1usize, 2usize]);
+    let cfg = PowerMambaConfig {
+        seq_len: 8,
+        pred_len: 2,
+        enc_in: 3,
+        c_out: 3,
+        kernel_size: 3,
+        n_embed: 8,
+        d_state: 4,
+        dconv: 4,
+        e_fact: 2,
+        dropout: 0.0,
+        include_pred: 1,
+        project_dict: Some(pd),
+    };
+    let spec = InitSpec::default();
+    let pm = PowerMamba::init(cfg.clone(), &spec, 401).unwrap();
+    let x_raw = Tensor::randn(0.0_f32, 0.5_f32, (2, 8, 6), &Device::Cpu).unwrap();
+    let x_var = Var::from_tensor(&x_raw).unwrap();
+    let out = pm
+        .forward_detailed_with_revin(x_var.as_tensor(), None)
+        .unwrap()
+        .output;
+    let grads = out.sum_all().unwrap().backward().unwrap();
+    let ig = grads
+        .get(x_var.as_tensor())
+        .expect("include_pred=1 必须保留对输入 x 的梯度");
+    let grad_l2: f32 = ig
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
+        .into_iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    assert!(grad_l2.is_finite() && grad_l2 > 1e-6, "grad_l2={grad_l2}");
+
+    let bad_dropout = PowerMambaConfig {
+        dropout: 0.1,
+        ..cfg.clone()
+    };
+    assert!(bad_dropout.validate().is_err());
+
+    let bad_pred_len = PowerMambaConfig {
+        pred_len: 9,
+        ..cfg.clone()
+    };
+    assert!(bad_pred_len.validate().is_err());
+
+    let bad_channels = PowerMambaConfig { enc_in: 4, ..cfg };
+    assert!(bad_channels.validate().is_err());
+
+    // 软测量 forward_stack_with_state 拒绝零长输入与多余层状态。
+    let soft = MambaSoftSensor::init(
+        MambaSoftSensorConfig {
+            in_channels: 4,
+            d_model: 8,
+            num_mamba_layers: 1,
+            out_features: 2,
+            dropout: 0.0,
+            max_len: 16,
+            d_state: 4,
+            d_conv: 4,
+            expand: 2,
+            dt_rank: json!("auto"),
+            conv_bias: true,
+            bias: false,
+        },
+        &spec,
+        401,
+    )
+    .unwrap();
+    let empty_x = Tensor::zeros((1, 0, 4), candle_core::DType::F32, &Device::Cpu).unwrap();
+    assert!(soft.forward_stack_with_state(&empty_x, 0, None).is_err());
+    let ok_x = Tensor::zeros((1, 2, 4), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let z = Tensor::zeros((1, 2), candle_core::DType::F32, &Device::Cpu).unwrap();
+    assert!(
+        soft.forward_stack_with_state(&ok_x, 0, Some(&[(z.clone(), z.clone()), (z.clone(), z)]))
+            .is_err()
+    );
 }

@@ -13,7 +13,10 @@ pub struct LayerNorm {
 
 impl LayerNorm {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let last = x.rank() - 1;
+        let last = x
+            .rank()
+            .checked_sub(1)
+            .ok_or_else(|| candle_core::Error::Msg("LayerNorm 输入至少需 1 维".into()))?;
         let dim = x.dim(last)?;
         if self.weight.dims() != [dim] || self.bias.dims() != [dim] {
             candle_core::bail!(
@@ -43,7 +46,10 @@ pub struct SimpleRmsNorm {
 
 impl SimpleRmsNorm {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let last = x.rank() - 1;
+        let last = x
+            .rank()
+            .checked_sub(1)
+            .ok_or_else(|| candle_core::Error::Msg("SimpleRmsNorm 输入至少需 1 维".into()))?;
         let dim = x.dim(last)?;
         if self.weight.dims() != [dim] {
             candle_core::bail!(

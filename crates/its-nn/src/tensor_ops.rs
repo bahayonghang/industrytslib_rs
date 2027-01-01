@@ -30,6 +30,11 @@ pub fn linear_nd_f32(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Resu
     y.reshape(out_dims)
 }
 
+/// 数值稳定可微 sigmoid：`1 / (1 + exp(-x))`。
+pub fn sigmoid_f32(x: &Tensor) -> Result<Tensor> {
+    x.neg()?.exp()?.affine(1.0, 1.0)?.recip()
+}
+
 /// 沿末维执行数值稳定 softmax（无需依赖 `candle-nn`）。
 pub fn softmax_last_dim_f32(x: &Tensor) -> Result<Tensor> {
     let last = x.rank() - 1;

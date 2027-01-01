@@ -29,6 +29,27 @@ fn dispatch<'py>(
     token.record_copy("cpu6_request_json", owned.len(), start.elapsed());
     let value = worker(py, token, move |ctx| f(&owned, ctx))?;
     drop(req_permit);
+    // 先用零分配 ByteCounter 估算序列化长度并预留配额，再分配输出 JSON 缓冲区。
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &value).map_err(|_| {
+        error(Error::new(
+            "encode",
+            "output",
+            "cpu6",
+            "输出 JSON 序列化失败",
+        ))
+    })?;
+    let _resp_permit = token.ctx.reserve(counter.0).map_err(error)?;
     // 仅返回静态脱敏错误，不将可能含受控字段或数值的底层序列化错误透传给 Python。
     let bytes = serde_json::to_vec(&value).map_err(|_| {
         error(Error::new(
@@ -38,7 +59,6 @@ fn dispatch<'py>(
             "输出 JSON 序列化失败",
         ))
     })?;
-    let _resp_permit = token.ctx.reserve(bytes.len()).map_err(error)?;
     let py_bytes = token.state_bytes(py, "cpu6_response_json", &bytes)?;
     let decoded = py.import("json")?.call_method1("loads", (py_bytes,))?;
     token.deliver(decoded)

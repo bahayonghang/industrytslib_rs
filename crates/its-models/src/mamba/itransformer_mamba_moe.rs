@@ -71,7 +71,15 @@ impl ITransformerMambaMoeConfig {
                 MambaErrorKind::InvalidConfig,
                 "activation",
                 ITRANSFORMER_MAMBA_MOE_ID,
-                format!("不支持的激活函数：{}", self.activation),
+                "不支持的激活函数",
+            ));
+        }
+        if !self.dropout.is_finite() || self.dropout != 0.0 {
+            return Err(MambaError::new(
+                MambaErrorKind::InvalidConfig,
+                "dropout",
+                ITRANSFORMER_MAMBA_MOE_ID,
+                "当前 CPU 参考仅支持 dropout=0.0",
             ));
         }
         Ok(())
@@ -94,14 +102,13 @@ fn expert_hidden(dim: usize) -> usize {
     (dim * 4 * 2) / 3
 }
 
-fn add_expert_keys(prefix: &str, dim: usize, has_prenorm: bool, out: &mut BTreeSet<String>) {
+fn add_expert_keys(prefix: &str, has_prenorm: bool, out: &mut BTreeSet<String>) {
     let (l1, g, l2) = if has_prenorm {
         out.insert(format!("{prefix}.net.0.gamma"));
         (1, 2, 3)
     } else {
         (0, 1, 2)
     };
-    let _ = dim;
     out.insert(format!("{prefix}.net.{l1}.weight"));
     out.insert(format!("{prefix}.net.{l1}.bias"));
     out.insert(format!("{prefix}.net.{g}.mult_bias"));
@@ -290,6 +297,12 @@ pub struct ITransformerMambaMoe {
 }
 
 impl ITransformerMambaMoe {
+    /// 上游 `iTransformer_Mamba_MOE` 在 `use_norm=true` 时执行就地除法，原输入反传触发 `inplace_version`；
+    /// Rust 采用非原地等价实现，并通过该标记与参考探针如实报告上游契约。
+    pub fn has_inplace_input_backward_error(&self) -> bool {
+        self.config.use_norm
+    }
+
     pub fn init(
         config: ITransformerMambaMoeConfig,
         spec: &InitSpec,
@@ -503,16 +516,11 @@ impl ITransformerMambaMoe {
         expected.insert("encoder.norm.bias".into());
         expected.insert("moe.gate.to_gates.weight".into());
         for e in 0..NUM_EXPERTS {
-            add_expert_keys(
-                &format!("moe.experts.experts.{e}"),
-                config.d_model,
-                false,
-                &mut expected,
-            );
+            add_expert_keys(&format!("moe.experts.experts.{e}"), false, &mut expected);
         }
         expected.insert("moe_block.moe_prenorm.gamma".into());
-        add_expert_keys("moe_block.ff_before", config.d_model, true, &mut expected);
-        add_expert_keys("moe_block.ff_after", config.d_model, true, &mut expected);
+        add_expert_keys("moe_block.ff_before", true, &mut expected);
+        add_expert_keys("moe_block.ff_after", true, &mut expected);
         expected.insert("projector.weight".into());
         expected.insert("projector.bias".into());
         if config.dim_var() != 0 {
