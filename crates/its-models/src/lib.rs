@@ -23,6 +23,8 @@ pub mod fusion;
 pub mod future_cv;
 #[cfg(feature = "mamba")]
 pub mod mamba;
+#[cfg(feature = "multiscale-mamba")]
+pub mod multiscale_mamba;
 #[cfg(any(feature = "ridge", feature = "dlinear"))]
 mod payload;
 #[cfg(feature = "recurrent")]

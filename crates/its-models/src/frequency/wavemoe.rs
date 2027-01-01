@@ -98,7 +98,7 @@ pub enum WaveMoeOutput {
     },
 }
 
-fn expert_param_specs(prefix: &str, dim: usize, prenorm: bool) -> Vec<(String, Vec<usize>)> {
+pub(crate) fn expert_param_specs(prefix: &str, dim: usize, prenorm: bool) -> Vec<(String, Vec<usize>)> {
     let hidden = (dim * 4 * 2) / 3;
     let mut specs = Vec::new();
     let (l1, g, l2) = if prenorm {
@@ -168,7 +168,7 @@ pub fn load_expert(
     })
 }
 
-fn insert_expert_params(prefix: &str, expert: &Expert, out: &mut NamedTensors) {
+pub(crate) fn insert_expert_params(prefix: &str, expert: &Expert, out: &mut NamedTensors) {
     let (l1, g, l2) = if let Some(pn) = &expert.prenorm {
         out.insert(format!("{prefix}.net.0.gamma"), pn.gamma.clone());
         (1, 2, 3)
