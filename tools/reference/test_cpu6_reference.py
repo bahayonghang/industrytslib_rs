@@ -12,17 +12,18 @@ HAS_TORCH = importlib.util.find_spec('torch') is not None
 
 
 class Cpu6CasebookTest(unittest.TestCase):
-    def test_version_and_pending_approval_manifest(self):
-        from evidence import ROOT, load
+    def test_version_and_approved_manifest(self):
+        from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu6.VERSION, '4.0.1-cpu-6')
-        self.assertIsNone(casebook_cpu6.APPROVAL)
+        self.assertIsNotNone(casebook_cpu6.APPROVAL)
         self.assertEqual(set(casebook_cpu6.GENERATORS), {22})
         self.assertEqual(len(casebook_cpu6.IDS[22]), 5)
         book = load(ROOT / 'evidence/rules/4.0.1-cpu-6.json')
         self.assertEqual(book['version'], '4.0.1-cpu-6')
         self.assertEqual(set(book['tickets']), {'22'})
-        self.assertIsNone(book['approval'])
+        self.assertEqual(book['approval'], casebook_cpu6.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
         synth_cases = book['tickets']['22']['references']['synthetic']['cases']
         self.assertEqual(set(synth_cases), set(casebook_cpu6.IDS[22]))
         for name in casebook_cpu6.IDS[22]:

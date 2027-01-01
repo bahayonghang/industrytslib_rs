@@ -125,6 +125,7 @@ def _approved_at(book):
     import casebook_cpu3
     import casebook_cpu4
     import casebook_cpu5
+    import casebook_cpu6
     import rules
     expected = {
         rules.VERSION: rules.APPROVAL,
@@ -132,6 +133,7 @@ def _approved_at(book):
         casebook_cpu3.VERSION: casebook_cpu3.APPROVAL,
         casebook_cpu4.VERSION: casebook_cpu4.APPROVAL,
         casebook_cpu5.VERSION: casebook_cpu5.APPROVAL,
+        casebook_cpu6.VERSION: casebook_cpu6.APPROVAL,
     }.get(book.get('version'))
     approval = book.get('approval')
     if (not expected or approval != expected
