@@ -293,33 +293,19 @@ def _init_model_deterministic(model, seed: int) -> None:
             param.copy_(torch.from_numpy(arr))
 
 
-def _unique_named_tensors(model) -> list[tuple[str, object]]:
-    """按字典序返回去重（data_ptr）后的可训练参数与静态缓冲区（含 pe）。"""
+def _weights_sha256(model) -> str:
+    """按字典序对唯一可训练参数计算 SHA-256（排除受跨平台三角函数 1-ULP 影响的正弦位置表）。"""
+    import numpy as np
+
     seen: set[int] = set()
-    out = []
-    for key, tensor in sorted(model.named_parameters(), key=lambda kv: kv[0]):
-        ptr = tensor.data_ptr()
+    h = hashlib.sha256()
+    for key, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        ptr = param.data_ptr()
         if ptr in seen:
             continue
         seen.add(ptr)
-        out.append((key, tensor))
-    for key, buf in sorted(model.named_buffers(), key=lambda kv: kv[0]):
-        if key.endswith('.pe') or key == 'pe':
-            ptr = buf.data_ptr()
-            if ptr in seen:
-                continue
-            seen.add(ptr)
-            out.append((key, buf))
-    return out
-
-
-def _weights_sha256(model) -> str:
-    import numpy as np
-
-    h = hashlib.sha256()
-    for key, tensor in _unique_named_tensors(model):
         h.update(f'{key}\0'.encode('utf-8'))
-        arr = np.ascontiguousarray(tensor.detach().cpu().numpy(), dtype='<f4')
+        arr = np.ascontiguousarray(param.detach().cpu().numpy(), dtype='<f4')
         h.update(arr.tobytes())
     return h.hexdigest()
 

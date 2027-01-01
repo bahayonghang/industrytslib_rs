@@ -3,11 +3,7 @@
 from evidence import digest
 
 VERSION = '4.0.1-cpu-6'
-APPROVAL = dict(
-    reviewer='bahayonghang',
-    date='2027-01-01T05:18:34Z',
-    sha256='12b2d3229dc159fe1ea0774aee7f5e14dc47ad08dbe17128ba9270b04ee96c7f',
-)
+APPROVAL = None
 GENERATORS = {22: 'mamba'}
 IDS = {
     22: (
