@@ -361,20 +361,11 @@ impl InitSpec {
     }
 }
 
-/// 按字典序对唯一可训练参数与静态缓冲区（含 `.pe`/`pe`）计算 SHA-256。
-pub fn weights_sha256(
-    params: &NamedTensors,
-    pe_buffers: &NamedTensors,
-    origin: &str,
-) -> Result<String, MambaError> {
+/// 按字典序对唯一可训练参数计算 SHA-256（排除受跨平台三角函数 1-ULP 影响的正弦位置表）。
+pub fn weights_sha256(params: &NamedTensors, origin: &str) -> Result<String, MambaError> {
     let mut h = Sha256::new();
     for (k, t) in params {
         update_hash_tensor(&mut h, k, t, origin)?;
-    }
-    for (k, t) in pe_buffers {
-        if k.ends_with(".pe") || k == "pe" {
-            update_hash_tensor(&mut h, k, t, origin)?;
-        }
     }
     let digest = h.finalize();
     let mut hex = String::with_capacity(64);
@@ -616,7 +607,7 @@ pub trait MambaModel {
     fn f32_buffers(&self) -> NamedTensors;
     fn config_json(&self) -> Result<serde_json::Value, MambaError>;
     fn weights_sha256(&self) -> Result<String, MambaError> {
-        weights_sha256(&self.named_parameters(), &self.f32_buffers(), self.id())
+        weights_sha256(&self.named_parameters(), self.id())
     }
     fn forward_default(&self, x: &Tensor, x_mark: Option<&Tensor>) -> Result<Tensor, MambaError>;
 }

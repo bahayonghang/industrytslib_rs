@@ -483,11 +483,17 @@ impl AdamOptimizer {
             .collect()
     }
 
-    pub fn detached_map(&self) -> NamedTensors {
-        self.vars
-            .iter()
-            .map(|(k, var)| (k.clone(), var.as_tensor().detach()))
-            .collect()
+    pub fn snapshot_map(&self, origin: &str) -> Result<NamedTensors, MambaError> {
+        let mut out = NamedTensors::new();
+        for (k, var) in &self.vars {
+            let copied = var
+                .as_tensor()
+                .detach()
+                .copy()
+                .map_err(|e| c_err(origin, k, e))?;
+            out.insert(k.clone(), copied);
+        }
+        Ok(out)
     }
 
     pub fn grad_l2_map(
@@ -1014,7 +1020,7 @@ pub(crate) fn run_train_branch(
     let init_model = init_any_model(id, cfg_json, &spec, seed)?;
     let pe_buffers = init_model.as_model().f32_buffers();
     let init_params = init_model.as_model().named_parameters();
-    let init_sha = weights_sha256(&init_params, &pe_buffers, id)?;
+    let init_sha = weights_sha256(&init_params, id)?;
     let mut opt = AdamOptimizer::new(&init_params, lr, id)?;
 
     let buf_opt = if pe_buffers.is_empty() {
@@ -1050,7 +1056,7 @@ pub(crate) fn run_train_branch(
     let mut val_rmses = Vec::new();
     let mut best_rmse = f64::INFINITY;
     let mut selected_epoch = 1usize;
-    let mut best_params = opt.detached_map();
+    let mut best_params = opt.snapshot_map(id)?;
     let mut step = 0usize;
 
     for epoch in 1..=epochs {
@@ -1101,7 +1107,7 @@ pub(crate) fn run_train_branch(
             opt.step(&grads, id)?;
             if step == 0 {
                 first_updated_l2 = Value::Object(opt.param_l2_map(id)?);
-                key_updated = Value::Object(key_weights_for(id, &opt.detached_map())?);
+                key_updated = Value::Object(key_weights_for(id, &opt.snapshot_map(id)?)?);
             }
             batch_losses.push(loss_val);
             step += 1;
@@ -1110,7 +1116,7 @@ pub(crate) fn run_train_branch(
         let vx = slice_x(&val_idx)?;
         let vy = slice_y(&val_idx)?;
         let vmark = make_mark(&val_idx, &vkey)?;
-        let v_model = rebuild_any_model(id, cfg_json, &opt.detached_map(), buf_opt)?;
+        let v_model = rebuild_any_model(id, cfg_json, &opt.snapshot_map(id)?, buf_opt)?;
         let vo = forward_with(&v_model, &vx, vmark.as_ref(), &vkey, false)?;
         let vp = vo
             .affine(scale, mean)
@@ -1124,7 +1130,7 @@ pub(crate) fn run_train_branch(
         if v_rmse < best_rmse {
             best_rmse = v_rmse;
             selected_epoch = epoch;
-            best_params = opt.detached_map();
+            best_params = opt.snapshot_map(id)?;
         }
     }
 
@@ -1150,8 +1156,23 @@ pub(crate) fn run_train_branch(
         .map_err(|e| c_err(id, "reloaded_test_pred", e))?;
 
     let mut bad_params = best_params.clone();
-    bad_params.remove(missing_key);
-    let missing_err = match rebuild_any_model(id, cfg_json, &bad_params, buf_opt) {
+    let mut bad_bufs = pe_buffers.clone();
+    let removed_p = bad_params.remove(missing_key).is_some();
+    let removed_b = bad_bufs.remove(missing_key).is_some();
+    if !removed_p && !removed_b {
+        return Err(MambaError::new(
+            MambaErrorKind::InvalidInput,
+            "missing_key",
+            id,
+            format!("missing_key 不存在于模型状态字典：{missing_key}"),
+        ));
+    }
+    let bad_buf_opt = if pe_buffers.is_empty() {
+        None
+    } else {
+        Some(&bad_bufs)
+    };
+    let missing_err = match rebuild_any_model(id, cfg_json, &bad_params, bad_buf_opt) {
         Ok(_) => "accepted",
         Err(e) => e.python_error_name(),
     };

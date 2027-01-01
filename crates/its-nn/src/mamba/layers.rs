@@ -61,11 +61,11 @@ impl SimpleRmsNorm {
 
 fn build_sinusoidal_table(max_len: usize, d_model: usize) -> Vec<f32> {
     let mut table = vec![0.0_f32; max_len * d_model];
-    let log_base = -(10000.0_f64.ln()) / (d_model as f64);
+    let log_base = (-(10000.0_f64.ln()) / (d_model as f64)) as f32;
     let mut div_terms = Vec::with_capacity(d_model.div_ceil(2));
     let mut idx = 0usize;
     while idx < d_model {
-        div_terms.push(((idx as f64) * log_base).exp() as f32);
+        div_terms.push(((idx as f32) * log_base).exp());
         idx += 2;
     }
     for pos in 0..max_len {
