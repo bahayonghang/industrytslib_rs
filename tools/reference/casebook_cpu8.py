@@ -3,7 +3,11 @@
 from evidence import digest
 
 VERSION = '4.0.1-cpu-8'
-APPROVAL = None
+APPROVAL = dict(
+    reviewer='bahayonghang',
+    date='2027-01-02T06:50:56Z',
+    sha256='1194317c3045f2dc3e222e27107af2651aecc4cdb14c39e84d3bfc05c6a30145',
+)
 GENERATORS = {25: 'graph_lf_world'}
 IDS = {
     25: (
