@@ -119,6 +119,14 @@ mod tests {
             .to_string();
             let err = run_reference_json(&payload, &ctx).unwrap_err();
             assert_eq!(err.code, "invalid_inputs", "id={canonical_id}");
+            assert!(
+                !err.reason.contains("__nonexistent_branch__"),
+                "id={canonical_id} 不应回显未知分支"
+            );
+            assert!(
+                !err.origin.contains("__nonexistent_branch__"),
+                "id={canonical_id} 不应回显未知分支"
+            );
         }
     }
 

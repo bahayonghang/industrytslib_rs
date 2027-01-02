@@ -159,7 +159,7 @@ def _storage_span(tensor) -> tuple[int, int, int]:
     return ptr, start_byte, end_byte
 
 
-def _load_and_encode_one(src: Path, spec: dict[str, object]) -> tuple[str, bytes, dict[str, object]]:
+def _read_and_verify_one(src: Path, spec: dict[str, object]) -> tuple[bytes, str]:
     _check_no_symlink_components(src, is_input=True)
     if not os.path.lexists(src) or src.is_symlink() or not src.is_file():
         raise ValueError(f"输入权重必须是普通文件：{src.name}")
@@ -170,7 +170,15 @@ def _load_and_encode_one(src: Path, spec: dict[str, object]) -> tuple[str, bytes
         raise ValueError(
             f"权重 SHA-256 不匹配：{src.name}（期望 {expected_sha}，实际 {actual_sha}）"
         )
+    return raw, actual_sha
 
+
+def _encode_verified_one(
+    src: Path,
+    raw: bytes,
+    actual_sha: str,
+    spec: dict[str, object],
+) -> tuple[str, bytes, dict[str, object]]:
     import torch
     from safetensors.torch import save as safetensors_save
 
@@ -259,6 +267,11 @@ def _load_and_encode_one(src: Path, spec: dict[str, object]) -> tuple[str, bytes
     return out_name, encoded, receipt
 
 
+def _load_and_encode_one(src: Path, spec: dict[str, object]) -> tuple[str, bytes, dict[str, object]]:
+    raw, actual_sha = _read_and_verify_one(src, spec)
+    return _encode_verified_one(src, raw, actual_sha, spec)
+
+
 def convert_one(src: Path, dst_dir: Path, spec: dict[str, object]) -> dict[str, object]:
     out_name, encoded, receipt = _load_and_encode_one(src, spec)
     _check_no_symlink_components(dst_dir, is_input=False)
@@ -288,13 +301,22 @@ def main() -> None:
     extra = sorted(present_pths - set(allowlist))
     if extra:
         raise ValueError(f"输入目录包含未登记的 .pth 文件：{extra}")
-    # 先全量读取、校验并编码至内存，确保后续文件失败时不留下部分输出目录。
-    prepared = []
+    # 第一遍：在导入 torch 前对全部 8 份登记权重完成 lexists、全路径符号链接/目录联接检查、
+    # 单次读入与 SHA-256 白名单校验，确保任一文件异常时绝不触发 import torch。
+    verified: list[tuple[Path, bytes, str, dict[str, object]]] = []
     for filename in sorted(allowlist):
         src = args.input_dir / filename
         if not os.path.lexists(src):
             raise FileNotFoundError(f"缺少登记的合成权重：{filename}")
-        prepared.append(_load_and_encode_one(src, allowlist[filename]))
+        spec = allowlist[filename]
+        raw, actual_sha = _read_and_verify_one(src, spec)
+        verified.append((src, raw, actual_sha, spec))
+
+    # 第二遍：确认 8/8 全部通过白名单校验后，再统一进入 torch 解析与编码阶段。
+    prepared = [
+        _encode_verified_one(src, raw, actual_sha, spec)
+        for src, raw, actual_sha, spec in verified
+    ]
 
     _check_no_symlink_components(args.output_dir, is_input=False)
     args.output_dir.mkdir(parents=True, exist_ok=False)

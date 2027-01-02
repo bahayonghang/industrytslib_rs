@@ -26,8 +26,7 @@ pub const DAG_ID: &str = "time_series:forecasting:DAG";
 pub const LFCOND_MAMBA_MOE_WORLD_ID: &str = "time_series:forecasting:LFCondMambaMoEWorld";
 pub const LFCOND_PATCHTST_WORLD_ID: &str = "time_series:forecasting:LFCondPatchTSTWorld";
 pub const LFCOND_TIMEMIXER_WORLD_ID: &str = "time_series:forecasting:LFCondTimeMixerWorld";
-pub const FUTURE_CV_ADAPTER_TIMEMIXER_ID: &str =
-    "time_series:forecasting:FutureCVAdapterTimeMixer";
+pub const FUTURE_CV_ADAPTER_TIMEMIXER_ID: &str = "time_series:forecasting:FutureCVAdapterTimeMixer";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GraphLfWorldErrorKind {
@@ -98,7 +97,9 @@ impl From<Error> for GraphLfWorldError {
         let code = match err.code {
             "cancelled" => Some("cancelled"),
             "timeout" => Some("timeout"),
+            "deadline_exceeded" => Some("deadline_exceeded"),
             "out_of_memory" | "resource_limit" => Some("out_of_memory"),
+            "resource_exhausted" => Some("resource_exhausted"),
             "invalid_package" => Some("invalid_package"),
             "invalid_config" => Some("invalid_config"),
             "invalid_inputs" => Some("invalid_inputs"),
@@ -239,11 +240,7 @@ impl From<crate::future_cv::FutureCvError> for GraphLfWorldError {
     }
 }
 
-pub fn tensor_err(
-    origin: &str,
-    field: &str,
-    err: candle_core::Error,
-) -> GraphLfWorldError {
+pub fn tensor_err(origin: &str, field: &str, err: candle_core::Error) -> GraphLfWorldError {
     let _ = err;
     GraphLfWorldError::new(GraphLfWorldErrorKind::Tensor, field, origin, "张量计算失败")
 }
@@ -318,11 +315,7 @@ pub fn check_dropout_zero(dropout: f64, origin: &str) -> Result<(), GraphLfWorld
     Ok(())
 }
 
-pub fn check_finite_f32(
-    t: &Tensor,
-    origin: &str,
-    field: &str,
-) -> Result<(), GraphLfWorldError> {
+pub fn check_finite_f32(t: &Tensor, origin: &str, field: &str) -> Result<(), GraphLfWorldError> {
     if t.dtype() != DType::F32 || !t.device().is_cpu() {
         return Err(GraphLfWorldError::new(
             GraphLfWorldErrorKind::InvalidInput,
@@ -360,5 +353,82 @@ pub trait GraphLfWorldModel {
     fn config_json(&self) -> Result<serde_json::Value, GraphLfWorldError>;
     fn weights_sha256(&self) -> Result<String, GraphLfWorldError> {
         weights_sha256(&self.named_parameters(), self.id()).map_err(GraphLfWorldError::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use its_core::{Error, RunContext};
+
+    use super::{GraphLfWorldError, GraphLfWorldErrorKind};
+
+    #[test]
+    fn preserves_core_error_codes_including_resource_and_deadline() {
+        for (input_code, expected_code, expected_kind) in [
+            (
+                "resource_exhausted",
+                "resource_exhausted",
+                GraphLfWorldErrorKind::Core,
+            ),
+            (
+                "deadline_exceeded",
+                "deadline_exceeded",
+                GraphLfWorldErrorKind::Core,
+            ),
+            ("cancelled", "cancelled", GraphLfWorldErrorKind::Core),
+            ("timeout", "timeout", GraphLfWorldErrorKind::Core),
+            (
+                "out_of_memory",
+                "out_of_memory",
+                GraphLfWorldErrorKind::Core,
+            ),
+            (
+                "resource_limit",
+                "out_of_memory",
+                GraphLfWorldErrorKind::Core,
+            ),
+            (
+                "invalid_package",
+                "invalid_package",
+                GraphLfWorldErrorKind::IncompatibleCheckpoint,
+            ),
+            (
+                "invalid_config",
+                "invalid_config",
+                GraphLfWorldErrorKind::InvalidConfig,
+            ),
+            (
+                "invalid_inputs",
+                "invalid_inputs",
+                GraphLfWorldErrorKind::InvalidInput,
+            ),
+            (
+                "invalid_checkpoint",
+                "invalid_checkpoint",
+                GraphLfWorldErrorKind::IncompatibleCheckpoint,
+            ),
+        ] {
+            let core_err = Error::new(input_code, "f", "origin", "msg");
+            let glw_err = GraphLfWorldError::from(core_err);
+            assert_eq!(glw_err.kind, expected_kind, "code={input_code}");
+            let back = glw_err.to_core_error();
+            assert_eq!(back.code, expected_code, "code={input_code}");
+        }
+
+        // 真实 RunContext 内存配额不足与超时经由 GraphLfWorldError 往返保持原错误码。
+        let tiny_ctx = RunContext::new(8, None);
+        let oom_core = tiny_ctx.reserve(1024).unwrap_err();
+        assert_eq!(oom_core.code, "resource_exhausted");
+        let oom_back = GraphLfWorldError::from(oom_core).to_core_error();
+        assert_eq!(oom_back.code, "resource_exhausted");
+
+        let expired_ctx = RunContext::new(1024, Some(Instant::now()));
+        std::thread::sleep(Duration::from_millis(2));
+        let deadline_core = expired_ctx.check().unwrap_err();
+        assert_eq!(deadline_core.code, "deadline_exceeded");
+        let deadline_back = GraphLfWorldError::from(deadline_core).to_core_error();
+        assert_eq!(deadline_back.code, "deadline_exceeded");
     }
 }

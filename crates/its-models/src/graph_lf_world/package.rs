@@ -33,7 +33,7 @@ use crate::{
 const PE_MAX_LEN: usize = 5000;
 const DAG_EXOG_PE_KEY: &str = "temporal_encoder.exog_patch_embedding.position_embedding.pe";
 const DAG_X_PE_KEY: &str = "temporal_encoder.x_patch_embedding.position_embedding.pe";
-const DAG_PE_TOL: f32 = 1e-4;
+const PE_TOL: f32 = 1e-4;
 const PATCHTST_BN_MEAN_KEY: &str = "backbone.encoder.norm.1.running_mean";
 const PATCHTST_BN_VAR_KEY: &str = "backbone.encoder.norm.1.running_var";
 const PATCHTST_PE_KEY: &str = "backbone.patch_embedding.position_embedding.pe";
@@ -254,12 +254,17 @@ pub fn decode_graph_lf_world_safetensors(
             Dtype::I64 => {
                 let shape = view.shape();
                 let raw = view.data();
-                if raw.len() != 8 || !(shape.is_empty() || shape == [1]) {
+                let expected_shape: &[usize] = if name == OOD_SUPPORT_COUNT_KEY {
+                    &[1]
+                } else {
+                    &[]
+                };
+                if raw.len() != 8 || shape != expected_shape {
                     return Err(GraphLfWorldError::new(
                         GraphLfWorldErrorKind::IncompatibleCheckpoint,
                         name,
                         "safetensors",
-                        "I64 张量仅支持 0D 标量或形状 [1]",
+                        "I64 缓冲形状与键契约不符",
                     ));
                 }
                 let val = i64::from_le_bytes([
@@ -321,7 +326,7 @@ fn is_lfcond_mamba_f32_buffer_key(key: &str) -> bool {
     )
 }
 
-fn verify_tensor_close(
+pub(super) fn verify_tensor_close(
     actual: &Tensor,
     expected: &Tensor,
     tol: f32,
@@ -520,8 +525,8 @@ impl AnyGraphLfWorldModel {
                         "缺少期望位置编码缓冲",
                     )
                 })?;
-                verify_tensor_close(&exog_pe, expected_exog, DAG_PE_TOL, DAG_EXOG_PE_KEY, DAG_ID)?;
-                verify_tensor_close(&x_pe, expected_x, DAG_PE_TOL, DAG_X_PE_KEY, DAG_ID)?;
+                verify_tensor_close(&exog_pe, expected_exog, PE_TOL, DAG_EXOG_PE_KEY, DAG_ID)?;
+                verify_tensor_close(&x_pe, expected_x, PE_TOL, DAG_X_PE_KEY, DAG_ID)?;
                 Ok(Self::Dag(model))
             }
             LFCOND_MAMBA_MOE_WORLD_ID => {
@@ -569,10 +574,26 @@ impl AnyGraphLfWorldModel {
                     LFCOND_PATCHTST_WORLD_ID,
                     "浮点缓冲",
                 )?;
-                let _ = require_f32(
+                let pe = require_f32(
                     &buffers,
                     PATCHTST_PE_KEY,
                     &[1, PE_MAX_LEN, cfg.d_model],
+                    LFCOND_PATCHTST_WORLD_ID,
+                )?;
+                let expected_pe = its_nn::attention::sinusoidal_pe(PE_MAX_LEN, cfg.d_model)
+                    .map_err(|_| {
+                        GraphLfWorldError::new(
+                            GraphLfWorldErrorKind::Tensor,
+                            PATCHTST_PE_KEY,
+                            LFCOND_PATCHTST_WORLD_ID,
+                            "生成期望位置编码缓冲失败",
+                        )
+                    })?;
+                verify_tensor_close(
+                    &pe,
+                    &expected_pe,
+                    PE_TOL,
+                    PATCHTST_PE_KEY,
                     LFCOND_PATCHTST_WORLD_ID,
                 )?;
                 Ok(Self::LFCondPatchTSTWorld(LFCondPatchTSTWorld::from_state(

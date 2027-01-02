@@ -39,13 +39,9 @@ impl LfInputMode {
 }
 
 /// 数值稳定的可微 Softplus（对齐 PyTorch `F.softplus(x, beta=1.0, threshold=20.0)`）。
-pub fn softplus_f32(
-    x: &Tensor,
-    origin: &str,
-    field: &str,
-) -> Result<Tensor, GraphLfWorldError> {
-    let twenty = Tensor::full(20.0_f32, x.dims(), x.device())
-        .map_err(|e| tensor_err(origin, field, e))?;
+pub fn softplus_f32(x: &Tensor, origin: &str, field: &str) -> Result<Tensor, GraphLfWorldError> {
+    let twenty =
+        Tensor::full(20.0_f32, x.dims(), x.device()).map_err(|e| tensor_err(origin, field, e))?;
     let gt = x.gt(&twenty).map_err(|e| tensor_err(origin, field, e))?;
     let clamped = x
         .minimum(&twenty)
@@ -158,8 +154,7 @@ pub fn conv1d_pad1_k3_f32(
             .narrow(2, k, 1)
             .and_then(|t| t.reshape((c_out, c_in)))
             .map_err(|e| tensor_err(origin, field, e))?;
-        let term =
-            linear_nd_f32(&slice_k, &w_k, None).map_err(|e| tensor_err(origin, field, e))?;
+        let term = linear_nd_f32(&slice_k, &w_k, None).map_err(|e| tensor_err(origin, field, e))?;
         acc = Some(match acc {
             None => term,
             Some(prev) => prev.add(&term).map_err(|e| tensor_err(origin, field, e))?,
@@ -399,9 +394,7 @@ pub fn encode_lf_context_opt(
 ) -> Result<Tensor, GraphLfWorldError> {
     match x_lf.rank() {
         2 => {
-            let (b, d) = x_lf
-                .dims2()
-                .map_err(|e| tensor_err(origin, "x_lf", e))?;
+            let (b, d) = x_lf.dims2().map_err(|e| tensor_err(origin, "x_lf", e))?;
             if b != expected_batch || d != n_lf_features {
                 return Err(GraphLfWorldError::new(
                     GraphLfWorldErrorKind::InvalidInput,
@@ -413,9 +406,7 @@ pub fn encode_lf_context_opt(
             Ok(x_lf.clone())
         }
         3 => {
-            let (b, t, d) = x_lf
-                .dims3()
-                .map_err(|e| tensor_err(origin, "x_lf", e))?;
+            let (b, t, d) = x_lf.dims3().map_err(|e| tensor_err(origin, "x_lf", e))?;
             if b != expected_batch || t == 0 || d != n_lf_features {
                 return Err(GraphLfWorldError::new(
                     GraphLfWorldErrorKind::InvalidInput,
@@ -426,9 +417,7 @@ pub fn encode_lf_context_opt(
             }
             match lf_encoder {
                 Some(gru) => gru.forward_last_hidden(x_lf, origin),
-                None => x_lf
-                    .mean(1)
-                    .map_err(|e| tensor_err(origin, "x_lf.mean", e)),
+                None => x_lf.mean(1).map_err(|e| tensor_err(origin, "x_lf.mean", e)),
             }
         }
         _ => Err(GraphLfWorldError::new(
@@ -523,7 +512,12 @@ impl DynamicModulator {
                 &[hidden_dim, lf_dim],
                 origin,
             )?,
-            b0: require_f32(params, &format!("{prefix}.mlp.0.bias"), &[hidden_dim], origin)?,
+            b0: require_f32(
+                params,
+                &format!("{prefix}.mlp.0.bias"),
+                &[hidden_dim],
+                origin,
+            )?,
             w2: require_f32(
                 params,
                 &format!("{prefix}.mlp.2.weight"),
@@ -646,7 +640,12 @@ impl LFContextFiLM {
                 &[hidden_dim, lf_dim],
                 origin,
             )?,
-            b0: require_f32(params, &format!("{prefix}.mlp.0.bias"), &[hidden_dim], origin)?,
+            b0: require_f32(
+                params,
+                &format!("{prefix}.mlp.0.bias"),
+                &[hidden_dim],
+                origin,
+            )?,
             w2: require_f32(
                 params,
                 &format!("{prefix}.mlp.2.weight"),
@@ -766,8 +765,12 @@ pub fn align_time_marks(
             .and_then(|t| t.contiguous())
             .map_err(|e| tensor_err(origin, "x_mark.trim", e))
     } else {
-        let pad = Tensor::zeros((batch, seq_len, expected - cur), DType::F32, x_mark.device())
-            .map_err(|e| tensor_err(origin, "x_mark.pad", e))?;
+        let pad = Tensor::zeros(
+            (batch, seq_len, expected - cur),
+            DType::F32,
+            x_mark.device(),
+        )
+        .map_err(|e| tensor_err(origin, "x_mark.pad", e))?;
         Tensor::cat(&[x_mark, &pad], 2).map_err(|e| tensor_err(origin, "x_mark.cat", e))
     }
 }
@@ -919,7 +922,9 @@ impl QualityRiskHead {
     }
 
     pub fn eff_hidden_dim(feature_dim: usize, hidden_dim: Option<usize>) -> usize {
-        hidden_dim.filter(|&v| v > 0).unwrap_or_else(|| feature_dim.max(16))
+        hidden_dim
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| feature_dim.max(16))
     }
 
     pub fn param_specs(
@@ -934,25 +939,58 @@ impl QualityRiskHead {
         let delta_out = (kc - 1).max(1) * out_dim;
         let slope_out = kc * out_dim;
         vec![
-            (format!("{prefix}.input_proj.weight"), vec![hidden_dim, feature_dim + lf_dim]),
+            (
+                format!("{prefix}.input_proj.weight"),
+                vec![hidden_dim, feature_dim + lf_dim],
+            ),
             (format!("{prefix}.input_proj.bias"), vec![hidden_dim]),
-            (format!("{prefix}.temporal_encoder.0.weight"), vec![hidden_dim, hidden_dim, 3]),
-            (format!("{prefix}.temporal_encoder.0.bias"), vec![hidden_dim]),
-            (format!("{prefix}.temporal_encoder.2.weight"), vec![hidden_dim, hidden_dim, 3]),
-            (format!("{prefix}.temporal_encoder.2.bias"), vec![hidden_dim]),
+            (
+                format!("{prefix}.temporal_encoder.0.weight"),
+                vec![hidden_dim, hidden_dim, 3],
+            ),
+            (
+                format!("{prefix}.temporal_encoder.0.bias"),
+                vec![hidden_dim],
+            ),
+            (
+                format!("{prefix}.temporal_encoder.2.weight"),
+                vec![hidden_dim, hidden_dim, 3],
+            ),
+            (
+                format!("{prefix}.temporal_encoder.2.bias"),
+                vec![hidden_dim],
+            ),
             (format!("{prefix}.norm.weight"), vec![hidden_dim]),
             (format!("{prefix}.norm.bias"), vec![hidden_dim]),
-            (format!("{prefix}.context_mlp.0.weight"), vec![hidden_dim, hidden_dim]),
+            (
+                format!("{prefix}.context_mlp.0.weight"),
+                vec![hidden_dim, hidden_dim],
+            ),
             (format!("{prefix}.context_mlp.0.bias"), vec![hidden_dim]),
-            (format!("{prefix}.center_proj.weight"), vec![out_dim, hidden_dim]),
+            (
+                format!("{prefix}.center_proj.weight"),
+                vec![out_dim, hidden_dim],
+            ),
             (format!("{prefix}.center_proj.bias"), vec![out_dim]),
-            (format!("{prefix}.delta_proj.weight"), vec![delta_out, hidden_dim]),
+            (
+                format!("{prefix}.delta_proj.weight"),
+                vec![delta_out, hidden_dim],
+            ),
             (format!("{prefix}.delta_proj.bias"), vec![delta_out]),
-            (format!("{prefix}.slope_proj.weight"), vec![slope_out, hidden_dim]),
+            (
+                format!("{prefix}.slope_proj.weight"),
+                vec![slope_out, hidden_dim],
+            ),
             (format!("{prefix}.slope_proj.bias"), vec![slope_out]),
-            (format!("{prefix}.scale_proj.weight"), vec![out_dim, hidden_dim]),
+            (
+                format!("{prefix}.scale_proj.weight"),
+                vec![out_dim, hidden_dim],
+            ),
             (format!("{prefix}.scale_proj.bias"), vec![out_dim]),
-            (format!("{prefix}.slope_scale_proj.weight"), vec![out_dim, hidden_dim]),
+            (
+                format!("{prefix}.slope_scale_proj.weight"),
+                vec![out_dim, hidden_dim],
+            ),
             (format!("{prefix}.slope_scale_proj.bias"), vec![out_dim]),
         ]
     }
@@ -966,7 +1004,8 @@ impl QualityRiskHead {
         out_dim: usize,
         expected: &mut BTreeSet<String>,
     ) {
-        for (k, _) in Self::param_specs(prefix, feature_dim, lf_dim, knot_count, hidden_dim, out_dim)
+        for (k, _) in
+            Self::param_specs(prefix, feature_dim, lf_dim, knot_count, hidden_dim, out_dim)
         {
             expected.insert(k);
         }
@@ -1054,8 +1093,18 @@ impl QualityRiskHead {
                 &[hidden_dim],
                 origin,
             )?,
-            norm_w: require_f32(params, &format!("{prefix}.norm.weight"), &[hidden_dim], origin)?,
-            norm_b: require_f32(params, &format!("{prefix}.norm.bias"), &[hidden_dim], origin)?,
+            norm_w: require_f32(
+                params,
+                &format!("{prefix}.norm.weight"),
+                &[hidden_dim],
+                origin,
+            )?,
+            norm_b: require_f32(
+                params,
+                &format!("{prefix}.norm.bias"),
+                &[hidden_dim],
+                origin,
+            )?,
             ctx_w: require_f32(
                 params,
                 &format!("{prefix}.context_mlp.0.weight"),
@@ -1132,17 +1181,38 @@ impl QualityRiskHead {
     }
 
     pub fn insert_params(&self, prefix: &str, out: &mut NamedTensors) {
-        out.insert(format!("{prefix}.input_proj.weight"), self.input_proj_w.clone());
-        out.insert(format!("{prefix}.input_proj.bias"), self.input_proj_b.clone());
-        out.insert(format!("{prefix}.temporal_encoder.0.weight"), self.te0_w.clone());
-        out.insert(format!("{prefix}.temporal_encoder.0.bias"), self.te0_b.clone());
-        out.insert(format!("{prefix}.temporal_encoder.2.weight"), self.te2_w.clone());
-        out.insert(format!("{prefix}.temporal_encoder.2.bias"), self.te2_b.clone());
+        out.insert(
+            format!("{prefix}.input_proj.weight"),
+            self.input_proj_w.clone(),
+        );
+        out.insert(
+            format!("{prefix}.input_proj.bias"),
+            self.input_proj_b.clone(),
+        );
+        out.insert(
+            format!("{prefix}.temporal_encoder.0.weight"),
+            self.te0_w.clone(),
+        );
+        out.insert(
+            format!("{prefix}.temporal_encoder.0.bias"),
+            self.te0_b.clone(),
+        );
+        out.insert(
+            format!("{prefix}.temporal_encoder.2.weight"),
+            self.te2_w.clone(),
+        );
+        out.insert(
+            format!("{prefix}.temporal_encoder.2.bias"),
+            self.te2_b.clone(),
+        );
         out.insert(format!("{prefix}.norm.weight"), self.norm_w.clone());
         out.insert(format!("{prefix}.norm.bias"), self.norm_b.clone());
         out.insert(format!("{prefix}.context_mlp.0.weight"), self.ctx_w.clone());
         out.insert(format!("{prefix}.context_mlp.0.bias"), self.ctx_b.clone());
-        out.insert(format!("{prefix}.center_proj.weight"), self.center_w.clone());
+        out.insert(
+            format!("{prefix}.center_proj.weight"),
+            self.center_w.clone(),
+        );
         out.insert(format!("{prefix}.center_proj.bias"), self.center_b.clone());
         out.insert(format!("{prefix}.delta_proj.weight"), self.delta_w.clone());
         out.insert(format!("{prefix}.delta_proj.bias"), self.delta_b.clone());
@@ -1150,8 +1220,14 @@ impl QualityRiskHead {
         out.insert(format!("{prefix}.slope_proj.bias"), self.slope_b.clone());
         out.insert(format!("{prefix}.scale_proj.weight"), self.scale_w.clone());
         out.insert(format!("{prefix}.scale_proj.bias"), self.scale_b.clone());
-        out.insert(format!("{prefix}.slope_scale_proj.weight"), self.slope_scale_w.clone());
-        out.insert(format!("{prefix}.slope_scale_proj.bias"), self.slope_scale_b.clone());
+        out.insert(
+            format!("{prefix}.slope_scale_proj.weight"),
+            self.slope_scale_w.clone(),
+        );
+        out.insert(
+            format!("{prefix}.slope_scale_proj.bias"),
+            self.slope_scale_b.clone(),
+        );
     }
 
     pub fn forward(
@@ -1253,8 +1329,8 @@ impl QualityRiskHead {
             cum_parts.push(next);
         }
         let cum_refs: Vec<&Tensor> = cum_parts.iter().collect();
-        let cumulative = Tensor::cat(&cum_refs, 2)
-            .map_err(|e| tensor_err(origin, "quality_head.cumsum", e))?;
+        let cumulative =
+            Tensor::cat(&cum_refs, 2).map_err(|e| tensor_err(origin, "quality_head.cumsum", e))?;
         let cum_mean = cumulative
             .mean_keepdim(2)
             .map_err(|e| tensor_err(origin, "quality_head.cmean", e))?;
@@ -1620,8 +1696,7 @@ impl OODHead {
         let h2 = linear_nd_f32(&h1, &self.w2, Some(&self.b2))
             .and_then(|t| t.gelu_erf())
             .map_err(|e| tensor_err(origin, "ood.l2", e))?;
-        linear_nd_f32(&h2, &self.w4, Some(&self.b4))
-            .map_err(|e| tensor_err(origin, "ood.l4", e))
+        linear_nd_f32(&h2, &self.w4, Some(&self.b4)).map_err(|e| tensor_err(origin, "ood.l4", e))
     }
 
     pub fn update_support(&mut self, z_t: &Tensor, origin: &str) -> Result<(), GraphLfWorldError> {
@@ -1647,7 +1722,11 @@ impl OODHead {
             .map_err(|e| tensor_err(origin, "ood.bmean", e))?;
         if prev_count == 0 {
             let centered = batch
-                .broadcast_sub(&batch_mean.unsqueeze(0).map_err(|e| tensor_err(origin, "ood.u0", e))?)
+                .broadcast_sub(
+                    &batch_mean
+                        .unsqueeze(0)
+                        .map_err(|e| tensor_err(origin, "ood.u0", e))?,
+                )
                 .map_err(|e| tensor_err(origin, "ood.c0", e))?;
             let m2 = centered
                 .t()
@@ -1663,7 +1742,11 @@ impl OODHead {
             let ratio = (n_new as f64) / (new_count as f64);
             let new_mean = self
                 .support_mean
-                .add(&delta.affine(ratio, 0.0).map_err(|e| tensor_err(origin, "ood.dr", e))?)
+                .add(
+                    &delta
+                        .affine(ratio, 0.0)
+                        .map_err(|e| tensor_err(origin, "ood.dr", e))?,
+                )
                 .map_err(|e| tensor_err(origin, "ood.nm", e))?;
             let centered_prev = batch
                 .broadcast_sub(
@@ -1707,9 +1790,7 @@ impl OODHead {
         if update_support && training {
             self.update_support(&z_t, origin)?;
         }
-        let batch = z_t
-            .dim(0)
-            .map_err(|e| tensor_err(origin, "ood.batch", e))?;
+        let batch = z_t.dim(0).map_err(|e| tensor_err(origin, "ood.batch", e))?;
         if (self.support_count as usize) < self.min_support_samples {
             let zeros = Tensor::zeros(batch, DType::F32, z_t.device())
                 .map_err(|e| tensor_err(origin, "ood.zeros", e))?;
@@ -1775,7 +1856,9 @@ pub struct NLLHead {
 
 impl NLLHead {
     pub fn eff_hidden_dim(feature_dim: usize, hidden_dim: Option<usize>) -> usize {
-        hidden_dim.filter(|&v| v > 0).unwrap_or_else(|| feature_dim.max(32))
+        hidden_dim
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| feature_dim.max(32))
     }
 
     pub fn add_keys(prefix: &str, expected: &mut BTreeSet<String>) {
@@ -2142,11 +2225,16 @@ pub fn encode_glw_safetensors(
                 "整数缓冲与张量键冲突",
             ));
         }
+        let shape = if name == "ood_head.support_count" {
+            vec![1]
+        } else {
+            Vec::new()
+        };
         entries.insert(
             name.clone(),
             RawStTensor {
                 dtype: StDtype::I64,
-                shape: Vec::new(),
+                shape,
                 data: val.to_le_bytes().to_vec(),
             },
         );
@@ -2217,12 +2305,17 @@ pub fn decode_glw_safetensors(
             }
             StDtype::I64 => {
                 let raw = view.data();
-                if raw.len() != 8 || !(view.shape().is_empty() || view.shape() == [1]) {
+                let expected_shape: &[usize] = if name == "ood_head.support_count" {
+                    &[1]
+                } else {
+                    &[]
+                };
+                if raw.len() != 8 || view.shape() != expected_shape {
                     return Err(GraphLfWorldError::new(
                         GraphLfWorldErrorKind::IncompatibleCheckpoint,
                         name,
                         origin,
-                        "I64 缓冲须为标量或单元素张量",
+                        "I64 缓冲形状与键契约不符",
                     ));
                 }
                 let v = i64::from_le_bytes([

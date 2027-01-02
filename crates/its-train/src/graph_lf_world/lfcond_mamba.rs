@@ -13,15 +13,16 @@ use its_models::mamba::its_nn::mamba::MambaBlock;
 use its_models::mamba::its_nn::st_moe::SparseMoEBlock;
 use serde_json::{Map, Value, json};
 
+use super::lfcond_patchtst::NamedAdam;
 use crate::graph_lf_world::{
-    build_lf_from_window, build_lf_seq_from_window, build_windows, glw_c_err, parse_init_spec,
+    build_windows, check_indices, glw_c_err, parse_init_spec, slice_batch_3d, slice_lf_batch,
+    slice_qual_batch,
 };
 use crate::mamba::{
     AdamOptimizer, mae_rmse_f64, make_norm_series, mse_loss, parse_f32_tensor, parse_f64_vec,
     parse_usize_vec, require_f64, require_obj_field, require_str, require_u64, require_usize,
     tensor_all_finite, tensor_l2_f64, tensor_to_json,
 };
-use super::lfcond_patchtst::NamedAdam;
 
 const ID: &str = LFCOND_MAMBA_MOE_WORLD_ID;
 
@@ -212,7 +213,12 @@ fn check_scan_chunk(
         .and_then(|s| s.backward())
         .map_err(|e| glw_c_err(ID, "w_bwd", e))?;
     let w_ig = w_grads.get(xw_var.as_tensor()).ok_or_else(|| {
-        GraphLfWorldError::new(GraphLfWorldErrorKind::Tensor, "w_ig", ID, "缺少整段输入梯度")
+        GraphLfWorldError::new(
+            GraphLfWorldErrorKind::Tensor,
+            "w_ig",
+            ID,
+            "缺少整段输入梯度",
+        )
     })?;
     let w_pg = mamba_block_grad_l2(&opt_w, prefix, &w_grads)?;
 
@@ -248,7 +254,12 @@ fn check_scan_chunk(
         .and_then(|s| s.backward())
         .map_err(|e| glw_c_err(ID, "c_bwd", e))?;
     let c_ig = c_grads.get(xc_var.as_tensor()).ok_or_else(|| {
-        GraphLfWorldError::new(GraphLfWorldErrorKind::Tensor, "c_ig", ID, "缺少分块输入梯度")
+        GraphLfWorldError::new(
+            GraphLfWorldErrorKind::Tensor,
+            "c_ig",
+            ID,
+            "缺少分块输入梯度",
+        )
     })?;
     let c_pg = mamba_block_grad_l2(&opt_c, prefix, &c_grads)?;
 
@@ -306,13 +317,11 @@ fn check_scan_chunk(
     );
     out.insert(
         "whole_ssm_state".into(),
-        tensor_to_json(&w_res.ssm_state, ID, "whole_ssm_state")
-            .map_err(GraphLfWorldError::from)?,
+        tensor_to_json(&w_res.ssm_state, ID, "whole_ssm_state").map_err(GraphLfWorldError::from)?,
     );
     out.insert(
         "chunked_ssm_state".into(),
-        tensor_to_json(&c2.ssm_state, ID, "chunked_ssm_state")
-            .map_err(GraphLfWorldError::from)?,
+        tensor_to_json(&c2.ssm_state, ID, "chunked_ssm_state").map_err(GraphLfWorldError::from)?,
     );
     out.insert(
         "whole_input_grad".into(),
@@ -619,9 +628,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
         .and_then(|s| s.add(&out_b.main_pred.sum_all()?))
         .and_then(|s| s.add(&out_b.quality_pred.sum_all()?))
         .map_err(|e| glw_c_err(ID, "bwd_loss", e))?;
-    let grads = bwd_loss
-        .backward()
-        .map_err(|e| glw_c_err(ID, "bwd", e))?;
+    let grads = bwd_loss.backward().map_err(|e| glw_c_err(ID, "bwd", e))?;
     let bwd_ok = match (grads.get(x_var.as_tensor()), grads.get(lf_var.as_tensor())) {
         (Some(xg), Some(lfg)) => {
             tensor_all_finite(xg, ID, "x_grad").map_err(GraphLfWorldError::from)?
@@ -650,13 +657,12 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
         Err(_) => "invalid_config",
     };
 
-    let const_all_finite =
-        tensor_all_finite(&out_c.main_part, ID, "const_main_part")
+    let const_all_finite = tensor_all_finite(&out_c.main_part, ID, "const_main_part")
+        .map_err(GraphLfWorldError::from)?
+        && tensor_all_finite(&out_c.main_pred, ID, "const_main_pred")
             .map_err(GraphLfWorldError::from)?
-            && tensor_all_finite(&out_c.main_pred, ID, "const_main_pred")
-                .map_err(GraphLfWorldError::from)?
-            && tensor_all_finite(&out_c.quality_pred, ID, "const_quality_pred")
-                .map_err(GraphLfWorldError::from)?;
+        && tensor_all_finite(&out_c.quality_pred, ID, "const_quality_pred")
+            .map_err(GraphLfWorldError::from)?;
     let out_dims = vec![
         out_v.main_part.dims().to_vec(),
         out_v.main_pred.dims().to_vec(),
@@ -726,8 +732,7 @@ fn run_scan_and_moe(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWo
         ID,
     )
     .map_err(GraphLfWorldError::from)?;
-    let ov_len =
-        require_usize(inputs, "overflow_seq_len", ID).map_err(GraphLfWorldError::from)?;
+    let ov_len = require_usize(inputs, "overflow_seq_len", ID).map_err(GraphLfWorldError::from)?;
 
     let mut merged = check_scan_chunk(&m.mamba_block.mamba, &scan_x, split_at)?;
     let moe_map = check_st_moe(&m.moe_block, &moe_feat, &moe_rp, cfg.num_experts, ov_len)?;
@@ -735,10 +740,7 @@ fn run_scan_and_moe(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWo
     Ok(Value::Object(merged))
 }
 
-fn parse_tensor_list(
-    inputs: &Value,
-    key: &str,
-) -> Result<Vec<Tensor>, GraphLfWorldError> {
+fn parse_tensor_list(inputs: &Value, key: &str) -> Result<Vec<Tensor>, GraphLfWorldError> {
     let arr = require_obj_field(inputs, key, ID)
         .map_err(GraphLfWorldError::from)?
         .as_array()
@@ -753,108 +755,10 @@ fn parse_tensor_list(
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         out.push(
-            parse_f32_tensor(item, &format!("{key}.{i}"), ID)
-                .map_err(GraphLfWorldError::from)?,
+            parse_f32_tensor(item, &format!("{key}.{i}"), ID).map_err(GraphLfWorldError::from)?,
         );
     }
     Ok(out)
-}
-
-fn slice_batch_3d(
-    windows: &[Vec<Vec<f32>>],
-    indices: &[usize],
-    rows: usize,
-    cols: usize,
-    field: &str,
-) -> Result<Tensor, GraphLfWorldError> {
-    let cap = indices
-        .len()
-        .checked_mul(rows)
-        .and_then(|v| v.checked_mul(cols))
-        .ok_or_else(|| {
-            GraphLfWorldError::new(
-                GraphLfWorldErrorKind::InvalidInput,
-                field,
-                ID,
-                "批次张量元素数溢出",
-            )
-        })?;
-    let mut flat = Vec::with_capacity(cap);
-    for &idx in indices {
-        let win = windows.get(idx).ok_or_else(|| {
-            GraphLfWorldError::new(GraphLfWorldErrorKind::InvalidInput, field, ID, "窗口索引越界")
-        })?;
-        for step in win {
-            flat.extend_from_slice(&step[..cols]);
-        }
-    }
-    Tensor::from_vec(flat, (indices.len(), rows, cols), &Device::Cpu)
-        .map_err(|e| glw_c_err(ID, field, e))
-}
-
-fn slice_lf_batch(
-    xs: &[Vec<Vec<f32>>],
-    indices: &[usize],
-    d_lf: usize,
-    is_seq: bool,
-    seq_len: usize,
-) -> Result<Tensor, GraphLfWorldError> {
-    if is_seq {
-        let mut flat = Vec::with_capacity(indices.len() * seq_len * d_lf);
-        for &idx in indices {
-            let win = xs.get(idx).ok_or_else(|| {
-                GraphLfWorldError::new(
-                    GraphLfWorldErrorKind::InvalidInput,
-                    "lf_seq",
-                    ID,
-                    "窗口索引越界",
-                )
-            })?;
-            for step in build_lf_seq_from_window(win, d_lf) {
-                flat.extend_from_slice(&step);
-            }
-        }
-        Tensor::from_vec(flat, (indices.len(), seq_len, d_lf), &Device::Cpu)
-            .map_err(|e| glw_c_err(ID, "lf_seq", e))
-    } else {
-        let mut flat = Vec::with_capacity(indices.len() * d_lf);
-        for &idx in indices {
-            let win = xs.get(idx).ok_or_else(|| {
-                GraphLfWorldError::new(
-                    GraphLfWorldErrorKind::InvalidInput,
-                    "lf_vec",
-                    ID,
-                    "窗口索引越界",
-                )
-            })?;
-            flat.extend_from_slice(&build_lf_from_window(win, d_lf));
-        }
-        Tensor::from_vec(flat, (indices.len(), d_lf), &Device::Cpu)
-            .map_err(|e| glw_c_err(ID, "lf_vec", e))
-    }
-}
-
-fn slice_qual_batch(
-    ys_full: &[Vec<Vec<f32>>],
-    indices: &[usize],
-    pred_len: usize,
-) -> Result<Tensor, GraphLfWorldError> {
-    let mut flat = Vec::with_capacity(indices.len() * pred_len);
-    for &idx in indices {
-        let win = ys_full.get(idx).ok_or_else(|| {
-            GraphLfWorldError::new(
-                GraphLfWorldErrorKind::InvalidInput,
-                "ys_qual",
-                ID,
-                "窗口索引越界",
-            )
-        })?;
-        for row in win {
-            flat.push(((row[0] as f64) * 0.5 + 0.1) as f32);
-        }
-    }
-    Tensor::from_vec(flat, (indices.len(), pred_len, 1), &Device::Cpu)
-        .map_err(|e| glw_c_err(ID, "ys_qual", e))
 }
 
 fn key_updated_weights(params: &NamedTensors) -> Result<Map<String, Value>, GraphLfWorldError> {
@@ -950,6 +854,9 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let (mean, scale, norm) =
         make_norm_series(&values, train_end, ID).map_err(GraphLfWorldError::from)?;
     let (xs, ys_full) = build_windows(&norm, cfg.seq_len, cfg.pred_len, cfg.n_points, win_offset);
+    check_indices(&train_idx, xs.len(), "train_idx", ID)?;
+    check_indices(&val_idx, xs.len(), "val_idx", ID)?;
+    check_indices(&test_idx, xs.len(), "test_idx", ID)?;
     let is_seq = cfg.lf_input_mode == LfInputMode::Sequence;
 
     let mut model = LFCondMambaMoEWorld::init(cfg.clone(), &spec, seed)?;
@@ -988,10 +895,11 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     for epoch in 0..epochs {
         ctx.check().map_err(GraphLfWorldError::from)?;
         for chunk in train_idx.chunks(batch_size) {
-            let bx = slice_batch_3d(&xs, chunk, cfg.seq_len, cfg.n_points, "bx")?;
-            let blf = slice_lf_batch(&xs, chunk, cfg.n_lf_features, is_seq, cfg.seq_len)?;
-            let bym = slice_batch_3d(&ys_full, chunk, cfg.pred_len, cfg.c_out, "bym")?;
-            let byq = slice_qual_batch(&ys_full, chunk, cfg.pred_len)?;
+            ctx.check().map_err(GraphLfWorldError::from)?;
+            let bx = slice_batch_3d(&xs, chunk, cfg.seq_len, cfg.n_points, "bx", ID)?;
+            let blf = slice_lf_batch(&xs, chunk, cfg.n_lf_features, is_seq, cfg.seq_len, ID)?;
+            let bym = slice_batch_3d(&ys_full, chunk, cfg.pred_len, cfg.c_out, "bym", ID)?;
+            let byq = slice_qual_batch(&ys_full, chunk, cfg.pred_len, ID)?;
             let rp = step_rps.get(step_seq).ok_or_else(|| {
                 GraphLfWorldError::new(
                     GraphLfWorldErrorKind::InvalidInput,
@@ -1030,8 +938,9 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
                         "缺少低频输入梯度",
                     )
                 })?;
-                input_grad =
-                    Some(tensor_to_json(ig, ID, "input_gradient").map_err(GraphLfWorldError::from)?);
+                input_grad = Some(
+                    tensor_to_json(ig, ID, "input_gradient").map_err(GraphLfWorldError::from)?,
+                );
                 lf_grad = Some(
                     tensor_to_json(lg, ID, "lf_input_gradient").map_err(GraphLfWorldError::from)?,
                 );
@@ -1081,12 +990,13 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
         }
 
         // 验证轮评估
-        let vx = slice_batch_3d(&xs, &val_idx, cfg.seq_len, cfg.n_points, "vx")?;
-        let vlf = slice_lf_batch(&xs, &val_idx, cfg.n_lf_features, is_seq, cfg.seq_len)?;
-        let vym = slice_batch_3d(&ys_full, &val_idx, cfg.pred_len, cfg.c_out, "vym")?
+        ctx.check().map_err(GraphLfWorldError::from)?;
+        let vx = slice_batch_3d(&xs, &val_idx, cfg.seq_len, cfg.n_points, "vx", ID)?;
+        let vlf = slice_lf_batch(&xs, &val_idx, cfg.n_lf_features, is_seq, cfg.seq_len, ID)?;
+        let vym = slice_batch_3d(&ys_full, &val_idx, cfg.pred_len, cfg.c_out, "vym", ID)?
             .affine(scale, mean)
             .map_err(|e| glw_c_err(ID, "vym", e))?;
-        let vyq = slice_qual_batch(&ys_full, &val_idx, cfg.pred_len)?
+        let vyq = slice_qual_batch(&ys_full, &val_idx, cfg.pred_len, ID)?
             .affine(scale, mean)
             .map_err(|e| glw_c_err(ID, "vyq", e))?;
         let vrp = val_rps.get(epoch).ok_or_else(|| {
@@ -1143,12 +1053,12 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
         Some(&best_i64_bufs),
     )?;
 
-    let tx = slice_batch_3d(&xs, &test_idx, cfg.seq_len, cfg.n_points, "tx")?;
-    let tlf = slice_lf_batch(&xs, &test_idx, cfg.n_lf_features, is_seq, cfg.seq_len)?;
-    let tym = slice_batch_3d(&ys_full, &test_idx, cfg.pred_len, cfg.c_out, "tym")?
+    let tx = slice_batch_3d(&xs, &test_idx, cfg.seq_len, cfg.n_points, "tx", ID)?;
+    let tlf = slice_lf_batch(&xs, &test_idx, cfg.n_lf_features, is_seq, cfg.seq_len, ID)?;
+    let tym = slice_batch_3d(&ys_full, &test_idx, cfg.pred_len, cfg.c_out, "tym", ID)?
         .affine(scale, mean)
         .map_err(|e| glw_c_err(ID, "tym", e))?;
-    let tyq = slice_qual_batch(&ys_full, &test_idx, cfg.pred_len)?
+    let tyq = slice_qual_batch(&ys_full, &test_idx, cfg.pred_len, ID)?
         .affine(scale, mean)
         .map_err(|e| glw_c_err(ID, "tyq", e))?;
     let tout = best_model.forward_eval(&tx, &tlf, Some(&test_rp))?;
@@ -1242,7 +1152,7 @@ pub fn run_branch(
             GraphLfWorldErrorKind::InvalidInput,
             "branch",
             ID,
-            format!("不支持的 LFCondMambaMoEWorld 分支：{branch}"),
+            "不支持的 LFCondMambaMoEWorld 参考分支",
         )),
     }
 }
@@ -1325,14 +1235,12 @@ mod tests {
 
     #[test]
     fn lfcond_mamba_all_five_frozen_branches_match_reference_and_rules() {
-        let reference: Value = serde_json::from_str(include_str!(
-            "../../../../evidence/references/25.json"
-        ))
-        .expect("解析 evidence/references/25.json 失败");
-        let rules: Value = serde_json::from_str(include_str!(
-            "../../../../evidence/rules/4.0.1-cpu-8.json"
-        ))
-        .expect("解析 evidence/rules/4.0.1-cpu-8.json 失败");
+        let reference: Value =
+            serde_json::from_str(include_str!("../../../../evidence/references/25.json"))
+                .expect("解析 evidence/references/25.json 失败");
+        let rules: Value =
+            serde_json::from_str(include_str!("../../../../evidence/rules/4.0.1-cpu-8.json"))
+                .expect("解析 evidence/rules/4.0.1-cpu-8.json 失败");
 
         let exact_set: BTreeSet<&str> = rules["exact"]
             .as_array()
@@ -1433,10 +1341,9 @@ mod tests {
             "projection.weight"
         );
 
-        let reference: Value = serde_json::from_str(include_str!(
-            "../../../../evidence/references/25.json"
-        ))
-        .expect("解析 25.json 失败");
+        let reference: Value =
+            serde_json::from_str(include_str!("../../../../evidence/references/25.json"))
+                .expect("解析 25.json 失败");
         let cfg_json =
             &reference["items"][LFCOND_MAMBA_MOE_WORLD_ID]["contract"]["inputs"]["config"];
         let cfg = LFCondMambaMoEWorldConfig::from_json_checked(cfg_json).expect("配置解析应成功");
@@ -1463,24 +1370,38 @@ mod tests {
             "output_proj.projection.weight".into(),
             raw["projection.weight"].clone(),
         );
-        let reloaded = LFCondMambaMoEWorld::from_pytorch_state_dict(cfg.clone(), &raw, Some(&ibufs))
-            .expect("合法别名 state_dict 应加载成功");
+        let reloaded =
+            LFCondMambaMoEWorld::from_pytorch_state_dict(cfg.clone(), &raw, Some(&ibufs))
+                .expect("合法别名 state_dict 应加载成功");
         assert_eq!(
             m.weights_sha256().expect("sha"),
             reloaded.weights_sha256().expect("sha")
         );
 
         // 别名数值不一致必须拒绝
-        let bad_alias = raw["projection.weight"]
-            .affine(1.0, 1.0)
-            .expect("perturb");
+        let bad_alias = raw["projection.weight"].affine(1.0, 1.0).expect("perturb");
         raw.insert("output_proj.projection.weight".into(), bad_alias);
         let err = dedup_shared_state_dict(&raw, LFCOND_MAMBA_MOE_WORLD_ID).unwrap_err();
         assert_eq!(err.kind, GraphLfWorldErrorKind::IncompatibleCheckpoint);
 
-        // 未知分支拒绝
+        // 未知分支拒绝且不回显外部输入
         let ctx = RunContext::new(64 << 20, None);
-        let b_err = run_branch("unknown", &json!({}), &ctx).unwrap_err();
+        let b_err = run_branch("__secret_unknown_branch__", &json!({}), &ctx).unwrap_err();
         assert_eq!(b_err.kind, GraphLfWorldErrorKind::InvalidInput);
+        assert!(!b_err.reason.contains("__secret_unknown_branch__"));
+
+        // 空 train_idx 与 c_out > n_points 均返回 InvalidInput 而非 panic
+        let mut empty_train =
+            reference["items"][LFCOND_MAMBA_MOE_WORLD_ID]["train_401"]["inputs"].clone();
+        empty_train["train_idx"] = json!([]);
+        let e_err = run_branch("train_401", &empty_train, &ctx).unwrap_err();
+        assert_eq!(e_err.kind, GraphLfWorldErrorKind::InvalidInput);
+
+        let mut wide_cout =
+            reference["items"][LFCOND_MAMBA_MOE_WORLD_ID]["train_401"]["inputs"].clone();
+        let n_pts = wide_cout["config"]["n_points"].as_u64().expect("n_points");
+        wide_cout["config"]["c_out"] = json!(n_pts + 2);
+        let c_err = run_branch("train_401", &wide_cout, &ctx).unwrap_err();
+        assert_eq!(c_err.kind, GraphLfWorldErrorKind::InvalidInput);
     }
 }

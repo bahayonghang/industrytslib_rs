@@ -31,8 +31,7 @@ use std::collections::BTreeSet;
 
 use candle_core::{CpuStorage, CustomOp2, DType, Layout, Shape, Tensor};
 use its_nn::attention::{
-    LayerNorm, apply_activation, replication_pad_right, sinusoidal_pe, softmax_dim,
-    unfold_last_dim,
+    LayerNorm, apply_activation, replication_pad_right, sinusoidal_pe, softmax_dim, unfold_last_dim,
 };
 use its_nn::tensor_ops::sigmoid_f32;
 use serde::{Deserialize, Serialize};
@@ -141,9 +140,7 @@ impl DagCriterion {
                 .and_then(|s| s.mean_all())
                 .map_err(|e| tensor_err(DAG_ID, "criterion_mse", e)),
             Self::Huber(delta) => {
-                let abs_d = diff
-                    .abs()
-                    .map_err(|e| tensor_err(DAG_ID, "huber_abs", e))?;
+                let abs_d = diff.abs().map_err(|e| tensor_err(DAG_ID, "huber_abs", e))?;
                 let delta_t = Tensor::full(delta as f32, abs_d.dims(), abs_d.device())
                     .map_err(|e| tensor_err(DAG_ID, "huber_delta", e))?;
                 let mask = abs_d
@@ -324,6 +321,7 @@ impl DagConfig {
                 "DAG 仅支持 relu 或 gelu 激活函数",
             ));
         }
+        let _ = self.head_nf()?;
         let _ = self.resolve_criterion()?;
         Ok(())
     }
@@ -332,12 +330,51 @@ impl DagConfig {
         self.enc_in.saturating_sub(self.series_dim)
     }
 
-    pub fn num_patches(&self) -> usize {
-        (self.seq_len - self.patch_len) / self.stride + 2
+    pub fn num_patches(&self) -> Result<usize, GraphLfWorldError> {
+        if self.patch_len == 0 || self.stride == 0 {
+            return Err(GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidConfig,
+                "patch_len",
+                DAG_ID,
+                "DAG patch_len 和 stride 必须为正",
+            ));
+        }
+        let span = self.seq_len.checked_sub(self.patch_len).ok_or_else(|| {
+            GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidConfig,
+                "seq_len",
+                DAG_ID,
+                "DAG seq_len 不能小于 patch_len",
+            )
+        })?;
+        let base = span.checked_div(self.stride).ok_or_else(|| {
+            GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidConfig,
+                "stride",
+                DAG_ID,
+                "DAG stride 必须为正",
+            )
+        })?;
+        base.checked_add(2).ok_or_else(|| {
+            GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidConfig,
+                "seq_len",
+                DAG_ID,
+                "DAG patch 数量溢出",
+            )
+        })
     }
 
-    pub fn head_nf(&self) -> usize {
-        self.d_model * self.num_patches()
+    pub fn head_nf(&self) -> Result<usize, GraphLfWorldError> {
+        let patches = self.num_patches()?;
+        self.d_model.checked_mul(patches).ok_or_else(|| {
+            GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidConfig,
+                "d_model",
+                DAG_ID,
+                "DAG head_nf 维度溢出",
+            )
+        })
     }
 }
 
@@ -386,7 +423,11 @@ impl CustomOp2 for BiasAddOp {
         grad_res: &Tensor,
     ) -> candle_core::Result<(Option<Tensor>, Option<Tensor>)> {
         let (rows, cols) = grad_res.dims2()?;
-        let g = grad_res.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+        let g = grad_res
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let mut acc = vec![0.0_f64; cols];
         for r in 0..rows {
             let base = r * cols;
@@ -489,9 +530,7 @@ impl DagAttentionLayer {
         exog_attn: Option<&Tensor>,
         attn_alpha: Option<&Tensor>,
     ) -> Result<(Tensor, Option<Tensor>), GraphLfWorldError> {
-        let (batch, length, d_model) = x
-            .dims3()
-            .map_err(|e| tensor_err(DAG_ID, "attn_in", e))?;
+        let (batch, length, d_model) = x.dims3().map_err(|e| tensor_err(DAG_ID, "attn_in", e))?;
         let head_dim = d_model / self.n_heads;
         let scale = 1.0_f64 / (head_dim as f64).sqrt();
 
@@ -520,10 +559,18 @@ impl DagAttentionLayer {
         if let Some(exog) = exog_attn {
             let injected = match attn_alpha {
                 Some(alpha) => attention
-                    .add(&exog.broadcast_mul(alpha).map_err(|e| tensor_err(DAG_ID, "attn_alpha", e))?)
+                    .add(
+                        &exog
+                            .broadcast_mul(alpha)
+                            .map_err(|e| tensor_err(DAG_ID, "attn_alpha", e))?,
+                    )
                     .map_err(|e| tensor_err(DAG_ID, "attn_inject", e))?,
                 None => attention
-                    .add(&exog.affine(0.5, 0.0).map_err(|e| tensor_err(DAG_ID, "attn_half", e))?)
+                    .add(
+                        &exog
+                            .affine(0.5, 0.0)
+                            .map_err(|e| tensor_err(DAG_ID, "attn_half", e))?,
+                    )
                     .map_err(|e| tensor_err(DAG_ID, "attn_inject", e))?,
             };
             attention =
@@ -659,9 +706,7 @@ struct DagPatchEmbedding {
 
 impl DagPatchEmbedding {
     fn forward(&self, x: &Tensor) -> Result<(Tensor, usize), GraphLfWorldError> {
-        let (batch, n_vars, _) = x
-            .dims3()
-            .map_err(|e| tensor_err(DAG_ID, "patch_in", e))?;
+        let (batch, n_vars, _) = x.dims3().map_err(|e| tensor_err(DAG_ID, "patch_in", e))?;
         let padded = replication_pad_right(x, self.padding)
             .map_err(|e| tensor_err(DAG_ID, "patch_pad", e))?;
         let unfolded = unfold_last_dim(&padded, self.patch_len, self.stride)
@@ -704,9 +749,8 @@ struct FlattenHead {
 
 impl FlattenHead {
     fn forward(&self, x: &Tensor) -> Result<Tensor, GraphLfWorldError> {
-        let (batch, vars, d_model, patches) = x
-            .dims4()
-            .map_err(|e| tensor_err(DAG_ID, "head_in", e))?;
+        let (batch, vars, d_model, patches) =
+            x.dims4().map_err(|e| tensor_err(DAG_ID, "head_in", e))?;
         let flat = x
             .contiguous()
             .and_then(|t| t.reshape((batch, vars, d_model * patches)))
@@ -765,8 +809,8 @@ impl ChannelDataEmbedding {
             .and_then(|t| t.contiguous())
             .and_then(|t| linear_nd_f32(&t, &self.value_w, Some(&self.value_b)))
             .map_err(|e| tensor_err(DAG_ID, "chan_emb_val", e))?;
-        let cat = Tensor::cat(&[&v, &g_exp], 2)
-            .map_err(|e| tensor_err(DAG_ID, "chan_emb_cat", e))?;
+        let cat =
+            Tensor::cat(&[&v, &g_exp], 2).map_err(|e| tensor_err(DAG_ID, "chan_emb_cat", e))?;
         linear_nd_f32(&cat, &self.projector_w, Some(&self.projector_b))
             .map_err(|e| tensor_err(DAG_ID, "chan_emb_proj", e))
     }
@@ -1024,7 +1068,10 @@ fn push_encoder_specs(
             "value_projection",
             "out_projection",
         ] {
-            out.push((format!("{lp}.attention.{proj}.weight"), vec![d_model, d_model]));
+            out.push((
+                format!("{lp}.attention.{proj}.weight"),
+                vec![d_model, d_model],
+            ));
             out.push((format!("{lp}.attention.{proj}.bias"), vec![d_model]));
         }
         out.push((format!("{lp}.conv1.weight"), vec![d_ff, d_model, 1]));
@@ -1063,7 +1110,10 @@ fn push_chan_emb_specs(
     out: &mut Vec<(String, Vec<usize>)>,
 ) {
     let g_dim = d_model / 4;
-    out.push((format!("{prefix}.value_embedding.weight"), vec![d_model, seq_len]));
+    out.push((
+        format!("{prefix}.value_embedding.weight"),
+        vec![d_model, seq_len],
+    ));
     out.push((format!("{prefix}.value_embedding.bias"), vec![d_model]));
     push_cap_specs(
         &format!("{prefix}.global_embedding"),
@@ -1085,7 +1135,7 @@ fn dag_param_specs(cfg: &DagConfig) -> Result<Vec<(String, Vec<usize>)>, GraphLf
     let d_ff = cfg.d_ff;
     let e_layers = cfg.e_layers;
     let exog_dim = cfg.exog_dim();
-    let head_nf = cfg.head_nf();
+    let head_nf = cfg.head_nf()?;
     let mut out = Vec::new();
 
     out.push((
@@ -1390,7 +1440,12 @@ fn load_chan_emb(
             &[d_model, d_model + g_dim],
             DAG_ID,
         )?,
-        projector_b: require_f32(params, &format!("{prefix}.projector.bias"), &[d_model], DAG_ID)?,
+        projector_b: require_f32(
+            params,
+            &format!("{prefix}.projector.bias"),
+            &[d_model],
+            DAG_ID,
+        )?,
     })
 }
 
@@ -1479,11 +1534,7 @@ fn insert_chan_emb_params(prefix: &str, emb: &ChannelDataEmbedding, out: &mut Na
 }
 
 impl Dag {
-    pub fn init(
-        config: DagConfig,
-        spec: &InitSpec,
-        seed: u64,
-    ) -> Result<Self, GraphLfWorldError> {
+    pub fn init(config: DagConfig, spec: &InitSpec, seed: u64) -> Result<Self, GraphLfWorldError> {
         config.validate()?;
         spec.validate(DAG_ID).map_err(GraphLfWorldError::from)?;
         let specs = dag_param_specs(&config)?;
@@ -1497,10 +1548,7 @@ impl Dag {
         Self::from_named(config, &params)
     }
 
-    pub fn from_named(
-        config: DagConfig,
-        params: &NamedTensors,
-    ) -> Result<Self, GraphLfWorldError> {
+    pub fn from_named(config: DagConfig, params: &NamedTensors) -> Result<Self, GraphLfWorldError> {
         config.validate()?;
         let specs = dag_param_specs(&config)?;
         let expected: BTreeSet<String> = specs.iter().map(|(k, _)| k.clone()).collect();
@@ -1508,7 +1556,7 @@ impl Dag {
 
         let criterion = config.resolve_criterion()?;
         let exog_dim = config.exog_dim();
-        let head_nf = config.head_nf();
+        let head_nf = config.head_nf()?;
         let pe = sinusoidal_pe(PE_MAX_LEN, config.d_model)
             .map_err(|e| tensor_err(DAG_ID, "positional_encoding", e))?;
 
@@ -1694,7 +1742,8 @@ impl Dag {
         use_exog: bool,
     ) -> Result<(Tensor, Tensor, Tensor), GraphLfWorldError> {
         let (x_out, exog_out, loss, _) =
-            self.temporal_encoder.forward(x_enc, exog_future, use_exog)?;
+            self.temporal_encoder
+                .forward(x_enc, exog_future, use_exog)?;
         Ok((x_out, exog_out, loss))
     }
 
@@ -1965,5 +2014,81 @@ impl GraphLfWorldModel for Dag {
                 "DAG 配置序列化失败",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DagConfig, GraphLfWorldErrorKind};
+
+    fn sample_cfg() -> DagConfig {
+        DagConfig {
+            seq_len: 12,
+            pred_len: 4,
+            enc_in: 3,
+            series_dim: 1,
+            patch_len: 4,
+            stride: 2,
+            d_model: 8,
+            d_ff: 16,
+            n_heads: 2,
+            e_layers: 1,
+            dropout: 0.0,
+            factor: 3,
+            activation: "gelu".to_owned(),
+            alpha: 0.5,
+            beta: 0.5,
+            use_t: true,
+            use_c: true,
+            use_t_exog: true,
+            use_c_exog: true,
+            infer_use_future: false,
+            criterion: Some("mse".to_owned()),
+            loss: None,
+            huber_delta: 1.0,
+        }
+    }
+
+    #[test]
+    fn num_patches_and_head_nf_do_not_panic_before_validate() {
+        let base = sample_cfg();
+        assert_eq!(base.num_patches().expect("valid patches"), 6);
+        assert_eq!(base.head_nf().expect("valid head_nf"), 48);
+
+        let mut short_seq = base.clone();
+        short_seq.seq_len = 2;
+        assert_eq!(
+            short_seq.num_patches().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
+        assert_eq!(
+            short_seq.head_nf().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
+
+        let mut zero_stride = base.clone();
+        zero_stride.stride = 0;
+        assert_eq!(
+            zero_stride.num_patches().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
+        assert_eq!(
+            zero_stride.head_nf().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
+
+        let mut zero_patch = base.clone();
+        zero_patch.patch_len = 0;
+        assert_eq!(
+            zero_patch.num_patches().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
+
+        let mut overflow_nf = base.clone();
+        overflow_nf.d_model = usize::MAX;
+        assert_eq!(
+            overflow_nf.head_nf().unwrap_err().kind,
+            GraphLfWorldErrorKind::InvalidConfig
+        );
     }
 }

@@ -115,7 +115,8 @@ pub struct LFCondPatchTSTWorldConfig {
 
 impl LFCondPatchTSTWorldConfig {
     pub fn eff_label_len(&self) -> usize {
-        self.label_len.unwrap_or_else(|| self.pred_len.max(self.seq_len / 2))
+        self.label_len
+            .unwrap_or_else(|| self.pred_len.max(self.seq_len / 2))
     }
 
     pub fn eff_lf_encoder_hidden_dim(&self) -> usize {
@@ -147,9 +148,8 @@ impl LFCondPatchTSTWorldConfig {
                 "patch_len 与 stride 须为正",
             ));
         }
-        let raw = ((self.seq_len as isize - self.patch_len as isize) as f64)
-            / (self.stride as f64)
-            + 2.0;
+        let raw =
+            ((self.seq_len as isize - self.patch_len as isize) as f64) / (self.stride as f64) + 2.0;
         if !raw.is_finite() || raw < 1.0 {
             return Err(GraphLfWorldError::new(
                 GraphLfWorldErrorKind::InvalidConfig,
@@ -270,7 +270,9 @@ impl LFCondPatchTSTWorld {
         matches!(key, Self::BN_MEAN_KEY | Self::BN_VAR_KEY | Self::PE_KEY)
     }
 
-    fn backbone_param_specs(self_cfg: &LFCondPatchTSTWorldConfig) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
+    fn backbone_param_specs(
+        self_cfg: &LFCondPatchTSTWorldConfig,
+    ) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
         let d_model = self_cfg.d_model;
         let d_ff = self_cfg.eff_d_ff();
         let patch_num = self_cfg.patch_num()?;
@@ -294,7 +296,10 @@ impl LFCondPatchTSTWorld {
                 "value_projection",
                 "out_projection",
             ] {
-                specs.push((format!("{p}.attention.{proj}.weight"), vec![d_model, d_model]));
+                specs.push((
+                    format!("{p}.attention.{proj}.weight"),
+                    vec![d_model, d_model],
+                ));
                 specs.push((format!("{p}.attention.{proj}.bias"), vec![d_model]));
             }
             specs.push((format!("{p}.conv1.weight"), vec![d_ff, d_model, 1]));
@@ -482,9 +487,10 @@ impl LFCondPatchTSTWorld {
         bb_bufs
             .floats
             .insert("encoder.norm.1.running_var".to_owned(), bn_var);
-        bb_bufs
-            .ints
-            .insert("encoder.norm.1.num_batches_tracked".to_owned(), num_batches_tracked);
+        bb_bufs.ints.insert(
+            "encoder.norm.1.num_batches_tracked".to_owned(),
+            num_batches_tracked,
+        );
 
         let backbone = PatchTST::from_named(
             cfg.backbone_config(),
@@ -579,6 +585,7 @@ impl LFCondPatchTSTWorld {
         bytes: &[u8],
     ) -> Result<Self, GraphLfWorldError> {
         let origin = LFCOND_PATCHTST_WORLD_ID;
+        cfg.validate()?;
         let (f32_all, i64_bufs) = decode_glw_safetensors(bytes, origin)?;
         let mut params = NamedTensors::new();
         let mut f32_bufs = NamedTensors::new();
@@ -588,6 +595,11 @@ impl LFCondPatchTSTWorld {
             } else {
                 params.insert(k, v);
             }
+        }
+        if let Some(pe) = f32_bufs.get(Self::PE_KEY) {
+            let expected_pe = its_nn::attention::sinusoidal_pe(5000, cfg.d_model)
+                .map_err(|e| tensor_err(origin, Self::PE_KEY, e))?;
+            super::package::verify_tensor_close(pe, &expected_pe, 1e-4, Self::PE_KEY, origin)?;
         }
         Self::from_state(cfg, &params, Some(&f32_bufs), Some(&i64_bufs))
     }

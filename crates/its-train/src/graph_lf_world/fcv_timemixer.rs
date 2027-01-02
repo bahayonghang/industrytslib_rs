@@ -104,10 +104,7 @@ fn max_abs_diff(a: &Tensor, b: &Tensor, field: &str) -> Result<f32, GraphLfWorld
     tensor_abs_max(&d, field)
 }
 
-fn expect_joint(
-    out: FutureCvOutput,
-    field: &str,
-) -> Result<(Tensor, Tensor), GraphLfWorldError> {
+fn expect_joint(out: FutureCvOutput, field: &str) -> Result<(Tensor, Tensor), GraphLfWorldError> {
     match out {
         FutureCvOutput::Joint {
             y_main, y_quality, ..
@@ -239,9 +236,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     )
     .map_err(GraphLfWorldError::from)?;
 
-    let batch = x_hist
-        .dim(0)
-        .map_err(|e| glw_c_err(ORIGIN, "x_hist", e))?;
+    let batch = x_hist.dim(0).map_err(|e| glw_c_err(ORIGIN, "x_hist", e))?;
 
     let m = FutureCvAdapterTimeMixer::init(cfg.clone(), &spec, seed)?;
     let yb_zero = Tensor::zeros((batch, cfg.pred_len, cfg.c_out), DType::F32, &Device::Cpu)
@@ -274,7 +269,9 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
         "joint_hidden",
     )?;
     let (ym_pt, _) = expect_joint(
-        m.forward(&FutureCvInputs::new(&x_hist, &q_ctx, &f_cv_pert, None, None))?,
+        m.forward(&FutureCvInputs::new(
+            &x_hist, &q_ctx, &f_cv_pert, None, None,
+        ))?,
         "perturbed",
     )?;
     let (c_ym, c_yf) = expect_joint(
@@ -328,7 +325,9 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     };
     let mut q_grad_main_zero = qh_grad_nonzero;
     for (k, p) in &vars {
-        if k.starts_with("inner.") || k.starts_with("output_head.") || k.starts_with("quality_bias.")
+        if k.starts_with("inner.")
+            || k.starts_with("output_head.")
+            || k.starts_with("quality_bias.")
         {
             if let Some(g) = q_grads.get(p) {
                 if tensor_abs_sum(g, k)? != 0.0 {
@@ -375,11 +374,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     let full_params = m.named_parameters();
     let mut no_qh_params = full_params.clone();
     no_qh_params.retain(|k, _| !k.starts_with(QUALITY_HEAD_PREFIX));
-    let m_leg = FutureCvAdapterTimeMixer::from_legacy_compat(
-        cfg.clone(),
-        &no_qh_params,
-        Some(&bufs),
-    )?;
+    let m_leg =
+        FutureCvAdapterTimeMixer::from_legacy_compat(cfg.clone(), &no_qh_params, Some(&bufs))?;
     let (leg_ym, leg_yf) = expect_joint(
         m_leg.forward(&FutureCvInputs::new(&x_hist, &q_ctx, &f_cv, None, None))?,
         "legacy",
@@ -516,10 +512,12 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let seed = require_u64(inputs, "init_seed", ORIGIN).map_err(GraphLfWorldError::from)?;
     let values = parse_f64_vec(inputs, "values", ORIGIN).map_err(GraphLfWorldError::from)?;
     let train_end = require_usize(inputs, "train_end", ORIGIN).map_err(GraphLfWorldError::from)?;
-    let train_idx = parse_usize_vec(inputs, "train_idx", ORIGIN).map_err(GraphLfWorldError::from)?;
+    let train_idx =
+        parse_usize_vec(inputs, "train_idx", ORIGIN).map_err(GraphLfWorldError::from)?;
     let val_idx = parse_usize_vec(inputs, "val_idx", ORIGIN).map_err(GraphLfWorldError::from)?;
     let test_idx = parse_usize_vec(inputs, "test_idx", ORIGIN).map_err(GraphLfWorldError::from)?;
-    let batch_size = require_usize(inputs, "batch_size", ORIGIN).map_err(GraphLfWorldError::from)?;
+    let batch_size =
+        require_usize(inputs, "batch_size", ORIGIN).map_err(GraphLfWorldError::from)?;
     let epochs = require_usize(inputs, "epochs", ORIGIN).map_err(GraphLfWorldError::from)?;
     let lr = require_f64(inputs, "lr", ORIGIN).map_err(GraphLfWorldError::from)?;
     let window_seed_offset =
@@ -560,8 +558,13 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
 
     let (mean, scale, norm) =
         make_norm_series(&values, train_end, ORIGIN).map_err(GraphLfWorldError::from)?;
-    let (xs_full, ys_full) =
-        build_windows(&norm, cfg.seq_len, cfg.pred_len, combined, window_seed_offset);
+    let (xs_full, ys_full) = build_windows(
+        &norm,
+        cfg.seq_len,
+        cfg.pred_len,
+        combined,
+        window_seed_offset,
+    );
     let win_count = xs_full.len();
     check_indices(&train_idx, win_count, "train_idx")?;
     check_indices(&val_idx, win_count, "val_idx")?;
@@ -579,7 +582,7 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
             .iter()
             .map(|r| r[nh..nh + ncv].to_vec())
             .collect();
-        let q_vec = build_lf_from_window(&hist_w, nq);
+        let q_vec = build_lf_from_window(&hist_w, nq)?;
         let ym_w: Vec<Vec<f32>> = yw.iter().map(|r| r[..cout].to_vec()).collect();
         let yq_w: Vec<Vec<f32>> = yw
             .iter()
@@ -962,7 +965,9 @@ mod tests {
     use super::run_branch;
 
     fn load_json(rel: &str) -> Result<Value, String> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel);
         let raw = fs::read_to_string(&path).map_err(|e| format!("读取 {rel} 失败: {e}"))?;
         serde_json::from_str(&raw).map_err(|e| format!("解析 {rel} 失败: {e}"))
     }
@@ -1018,9 +1023,7 @@ mod tests {
                 }
                 let mut max_diff = 0.0_f64;
                 for (k, ev) in e {
-                    let av = a
-                        .get(k)
-                        .ok_or_else(|| format!("{path}.{k}: 缺少键"))?;
+                    let av = a.get(k).ok_or_else(|| format!("{path}.{k}: 缺少键"))?;
                     let d = compare_numeric(av, ev, atol, rtol, &format!("{path}.{k}"))?;
                     if d > max_diff {
                         max_diff = d;
@@ -1160,8 +1163,8 @@ mod tests {
         .map_err(|e| format!("process_pretrain 配置解析失败: {e}"))?;
 
         let spec = InitSpec::default();
-        let m_pre = FutureCvAdapterTimeMixer::init(cfg.clone(), &spec, 401)
-            .map_err(|e| e.to_string())?;
+        let m_pre =
+            FutureCvAdapterTimeMixer::init(cfg.clone(), &spec, 401).map_err(|e| e.to_string())?;
         assert!(!m_pre.has_quality_head());
         let p_keys: BTreeSet<String> = m_pre.named_parameters().keys().cloned().collect();
         let b_keys: BTreeSet<String> = m_pre
@@ -1176,9 +1179,7 @@ mod tests {
         assert!(!p_keys.iter().any(|k| k.contains("temporal_embedding")));
         assert_eq!(b_keys.len(), 6);
         assert!(b_keys.contains("inner.enc_embedding.position_embedding.pe"));
-        assert!(
-            b_keys.contains("inner.enc_embedding.temporal_embedding.minute_embed.emb.weight")
-        );
+        assert!(b_keys.contains("inner.enc_embedding.temporal_embedding.minute_embed.emb.weight"));
 
         let xh = Tensor::zeros((1, 12, 2), DType::F32, &Device::Cpu).map_err(|e| e.to_string())?;
         let fcv = Tensor::ones((1, 4, 1), DType::F32, &Device::Cpu).map_err(|e| e.to_string())?;
@@ -1233,8 +1234,7 @@ mod tests {
         eq_cfg.pred_len = 4;
         eq_cfg.channel_independence = 1;
         eq_cfg.embed = "timeF".to_owned();
-        let m_eq = FutureCvAdapterTimeMixer::init(eq_cfg, &spec, 401)
-            .map_err(|e| e.to_string())?;
+        let m_eq = FutureCvAdapterTimeMixer::init(eq_cfg, &spec, 401).map_err(|e| e.to_string())?;
         assert!(m_eq.can_respond());
         let eq_bufs = m_eq.f32_buffers().map_err(|e| e.to_string())?;
         assert_eq!(eq_bufs.len(), 1);
@@ -1269,8 +1269,8 @@ mod tests {
         let mut short_cfg = cfg;
         short_cfg.seq_len = 4;
         short_cfg.pred_len = 6;
-        let m_short = FutureCvAdapterTimeMixer::init(short_cfg, &spec, 401)
-            .map_err(|e| e.to_string())?;
+        let m_short =
+            FutureCvAdapterTimeMixer::init(short_cfg, &spec, 401).map_err(|e| e.to_string())?;
         assert!(!m_short.can_respond());
         let r_err = m_short
             .require_respond()

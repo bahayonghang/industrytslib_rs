@@ -135,6 +135,48 @@ class Cpu8CasebookTest(unittest.TestCase):
         self.assertTrue(fcv['respond_eligible'])
         self.assertTrue(fcv['non_responsive_rejected'])
 
+    def test_cpu8_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU8_TICKETS, evaluate, expected_records
+
+        self.assertIn(25, CPU8_TICKETS)
+        rows = expected_records(ROOT / 'evidence', 25)
+        self.assertEqual(len(rows), 70)
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-8.json')
+        ref = load(ROOT / 'evidence/references/25.json')
+        sample_case = ref['items']['time_series:forecasting:TimeMixer']['contract']
+        now = datetime.now(UTC).isoformat()
+        status, err = evaluate(
+            book,
+            'time_series:forecasting:TimeMixer',
+            'contract',
+            'synthetic',
+            sample_case,
+            sample_case['outputs'],
+            now,
+            issue=25,
+            task='long_term_forecast',
+        )
+        self.assertEqual(status, 'passed', err)
+
+        tampered = deepcopy(sample_case['outputs'])
+        tampered['backward_reachable'] = False
+        bad_status, bad_err = evaluate(
+            book,
+            'time_series:forecasting:TimeMixer',
+            'contract',
+            'synthetic',
+            sample_case,
+            tampered,
+            now,
+            issue=25,
+            task='long_term_forecast',
+        )
+        self.assertNotEqual(bad_status, 'passed')
+        self.assertIsNotNone(bad_err)
+
 
 if __name__ == '__main__':
     unittest.main()

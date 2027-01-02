@@ -42,12 +42,7 @@ fn require_bool(inputs: &Value, key: &str) -> Result<bool, GraphLfWorldError> {
         })
 }
 
-fn checked_mul3(
-    a: usize,
-    b: usize,
-    c: usize,
-    field: &str,
-) -> Result<usize, GraphLfWorldError> {
+fn checked_mul3(a: usize, b: usize, c: usize, field: &str) -> Result<usize, GraphLfWorldError> {
     a.checked_mul(b)
         .and_then(|v| v.checked_mul(c))
         .ok_or_else(|| {
@@ -86,7 +81,31 @@ fn slice_windows(
     let cap = checked_mul3(indices.len(), steps, channels, field)?;
     let mut flat = Vec::with_capacity(cap);
     for &i in indices {
-        for row in &windows[i] {
+        let win = windows.get(i).ok_or_else(|| {
+            GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidInput,
+                field,
+                TIMEMIXER_ID,
+                "窗口索引越界",
+            )
+        })?;
+        if win.len() != steps {
+            return Err(GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidInput,
+                field,
+                TIMEMIXER_ID,
+                "窗口时间步长度与配置不符",
+            ));
+        }
+        for row in win {
+            if row.len() < channels {
+                return Err(GraphLfWorldError::new(
+                    GraphLfWorldErrorKind::InvalidInput,
+                    field,
+                    TIMEMIXER_ID,
+                    "窗口通道宽不足以切片目标通道数",
+                ));
+            }
             flat.extend_from_slice(&row[..channels]);
         }
     }
@@ -94,10 +113,7 @@ fn slice_windows(
         .map_err(|e| glw_c_err(TIMEMIXER_ID, field, e))
 }
 
-fn slice_marks(
-    marks_all: &Tensor,
-    indices: &[usize],
-) -> Result<Tensor, GraphLfWorldError> {
+fn slice_marks(marks_all: &Tensor, indices: &[usize]) -> Result<Tensor, GraphLfWorldError> {
     let idx_u32: Vec<u32> = indices
         .iter()
         .map(|&i| {
@@ -182,8 +198,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     // 对齐 graph_lf_world.py:1016-1022：pdm_blocks.0 前向钩子在连续调用 x_t 与 const_t 后保留 const_t 的捕获结果。
     let (const_out, pdm_cap) =
         m_avg.forward_with_pdm_capture(&const_x, Some(&mt), None, None, None)?;
-    let const_ok =
-        tensor_all_finite(&const_out, TIMEMIXER_ID, "const_output").map_err(GraphLfWorldError::from)?;
+    let const_ok = tensor_all_finite(&const_out, TIMEMIXER_ID, "const_output")
+        .map_err(GraphLfWorldError::from)?;
 
     let x_var = Var::from_tensor(&x).map_err(|e| glw_c_err(TIMEMIXER_ID, "x_var", e))?;
     let bwd_out = m_avg.forward(x_var.as_tensor(), Some(&mt), None, None, None)?;
@@ -195,8 +211,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
         Some(g) => {
             let fin = tensor_all_finite(g, TIMEMIXER_ID, "input_grad")
                 .map_err(GraphLfWorldError::from)?;
-            let l2 = tensor_l2_f64(g, TIMEMIXER_ID, "input_grad")
-                .map_err(GraphLfWorldError::from)?;
+            let l2 =
+                tensor_l2_f64(g, TIMEMIXER_ID, "input_grad").map_err(GraphLfWorldError::from)?;
             fin && l2 > 0.0
         }
         None => false,
@@ -320,7 +336,8 @@ fn run_tasks(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     )
     .map_err(GraphLfWorldError::from)?;
 
-    let st_out = TimeMixer::init(cfg_short, &spec, seed)?.forward(&x, Some(&mt), None, None, None)?;
+    let st_out =
+        TimeMixer::init(cfg_short, &spec, seed)?.forward(&x, Some(&mt), None, None, None)?;
     let imp_out = TimeMixer::init(cfg_imp, &spec, seed)?.forward(
         &x,
         Some(&mt),
@@ -328,7 +345,8 @@ fn run_tasks(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
         None,
         Some(&imp_mask),
     )?;
-    let ano_out = TimeMixer::init(cfg_ano, &spec, seed)?.forward(&x, Some(&mt), None, None, None)?;
+    let ano_out =
+        TimeMixer::init(cfg_ano, &spec, seed)?.forward(&x, Some(&mt), None, None, None)?;
     let cls_out =
         TimeMixer::init(cfg_cls, &spec, seed)?.forward(&x, Some(&cls_mask), None, None, None)?;
 
@@ -371,10 +389,10 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let epochs = require_usize(inputs, "epochs", TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
     let lr = require_f64(inputs, "lr", TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
     let use_marks = require_bool(inputs, "use_marks")?;
-    let marks_seed_offset = require_f64(inputs, "marks_seed_offset", TIMEMIXER_ID)
-        .map_err(GraphLfWorldError::from)?;
-    let window_seed_offset = require_f64(inputs, "window_seed_offset", TIMEMIXER_ID)
-        .map_err(GraphLfWorldError::from)?;
+    let marks_seed_offset =
+        require_f64(inputs, "marks_seed_offset", TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
+    let window_seed_offset =
+        require_f64(inputs, "window_seed_offset", TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
     let missing_key =
         require_str(inputs, "missing_key", TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
 
@@ -389,7 +407,13 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
 
     let (mean, scale, norm) =
         make_norm_series(&values, train_end, TIMEMIXER_ID).map_err(GraphLfWorldError::from)?;
-    let (xs, ys) = build_windows(&norm, cfg.seq_len, cfg.pred_len, cfg.enc_in, window_seed_offset);
+    let (xs, ys) = build_windows(
+        &norm,
+        cfg.seq_len,
+        cfg.pred_len,
+        cfg.enc_in,
+        window_seed_offset,
+    );
     let win_count = xs.len();
     check_indices(&train_idx, win_count, "train_idx")?;
     check_indices(&val_idx, win_count, "val_idx")?;
@@ -670,13 +694,17 @@ mod tests {
     use candle_core::{Device, Tensor};
     use its_core::RunContext;
     use its_models::graph_lf_world::timemixer::{TimeMixer, TimeMixerConfig};
-    use its_models::graph_lf_world::{GraphLfWorldErrorKind, GraphLfWorldModel, InitSpec, TIMEMIXER_ID};
+    use its_models::graph_lf_world::{
+        GraphLfWorldErrorKind, GraphLfWorldModel, InitSpec, TIMEMIXER_ID,
+    };
     use serde_json::{Value, json};
 
     use super::run_branch;
 
     fn load_json(rel: &str) -> Result<Value, String> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel);
         let raw = fs::read_to_string(&path).map_err(|e| format!("读取 {rel} 失败: {e}"))?;
         serde_json::from_str(&raw).map_err(|e| format!("解析 {rel} 失败: {e}"))
     }
@@ -732,9 +760,7 @@ mod tests {
                 }
                 let mut max_diff = 0.0_f64;
                 for (k, ev) in e {
-                    let av = a
-                        .get(k)
-                        .ok_or_else(|| format!("{path}.{k}: 缺少键"))?;
+                    let av = a.get(k).ok_or_else(|| format!("{path}.{k}: 缺少键"))?;
                     let d = compare_numeric(av, ev, atol, rtol, &format!("{path}.{k}"))?;
                     if d > max_diff {
                         max_diff = d;
@@ -993,19 +1019,16 @@ mod tests {
             .map(|i| ((i as f32) * 0.17).sin() + 0.05 * (i as f32))
             .collect();
         let x = Tensor::from_vec(x_data, (2, 12, 3), &Device::Cpu).map_err(|e| e.to_string())?;
-        let marks_f =
-            crate::graph_lf_world::build_fixed_marks_tensor(2, 12, 1, TIMEMIXER_ID)
-                .map_err(|e| e.to_string())?;
-        let marks_tf =
-            crate::graph_lf_world::build_timef_marks_tensor(2, 12, 5, 0.3, TIMEMIXER_ID)
-                .map_err(|e| e.to_string())?;
+        let marks_f = crate::graph_lf_world::build_fixed_marks_tensor(2, 12, 1, TIMEMIXER_ID)
+            .map_err(|e| e.to_string())?;
+        let marks_tf = crate::graph_lf_world::build_timef_marks_tensor(2, 12, 5, 0.3, TIMEMIXER_ID)
+            .map_err(|e| e.to_string())?;
 
         // channel_independence=1 时 out_cross_layer 获得非零梯度，且 max 下采样反传可达
         let cfg_ci_max = make_cfg(1, "max", "timeF")?;
         let m_ci = TimeMixer::init(cfg_ci_max, &spec, 401).map_err(|e| e.to_string())?;
-        let opt_ci =
-            AdamOptimizer::new(&m_ci.named_parameters(), 1e-3, TIMEMIXER_ID)
-                .map_err(|e| e.to_string())?;
+        let opt_ci = AdamOptimizer::new(&m_ci.named_parameters(), 1e-3, TIMEMIXER_ID)
+            .map_err(|e| e.to_string())?;
         let m_ci_w = m_ci
             .rebind_vars(&opt_ci.params_map())
             .map_err(|e| e.to_string())?;
@@ -1029,17 +1052,15 @@ mod tests {
             .get(x_var.as_tensor())
             .ok_or_else(|| "max 池化缺少输入梯度".to_owned())?;
         assert!(
-            crate::mamba::tensor_l2_f64(x_grad, TIMEMIXER_ID, "xg")
-                .map_err(|e| e.to_string())?
+            crate::mamba::tensor_l2_f64(x_grad, TIMEMIXER_ID, "xg").map_err(|e| e.to_string())?
                 > 0.0
         );
 
         // embed="learned" 可训练时间嵌入表支持反向传播
         let cfg_learn = make_cfg(0, "avg", "learned")?;
         let m_learn = TimeMixer::init(cfg_learn, &spec, 401).map_err(|e| e.to_string())?;
-        let opt_l =
-            AdamOptimizer::new(&m_learn.named_parameters(), 1e-3, TIMEMIXER_ID)
-                .map_err(|e| e.to_string())?;
+        let opt_l = AdamOptimizer::new(&m_learn.named_parameters(), 1e-3, TIMEMIXER_ID)
+            .map_err(|e| e.to_string())?;
         let m_learn_w = m_learn
             .rebind_vars(&opt_l.params_map())
             .map_err(|e| e.to_string())?;
@@ -1079,7 +1100,10 @@ mod tests {
         let extra_err = TimeMixer::from_named(cfg_check.clone(), &extra_params, None)
             .err()
             .ok_or_else(|| "多键应报错".to_owned())?;
-        assert_eq!(extra_err.kind, GraphLfWorldErrorKind::IncompatibleCheckpoint);
+        assert_eq!(
+            extra_err.kind,
+            GraphLfWorldErrorKind::IncompatibleCheckpoint
+        );
 
         let mut bad_shape = m_check.named_parameters();
         bad_shape.insert(
@@ -1090,7 +1114,17 @@ mod tests {
         let shape_err = TimeMixer::from_named(cfg_check, &bad_shape, None)
             .err()
             .ok_or_else(|| "错误形状应报错".to_owned())?;
-        assert_eq!(shape_err.kind, GraphLfWorldErrorKind::IncompatibleCheckpoint);
+        assert_eq!(
+            shape_err.kind,
+            GraphLfWorldErrorKind::IncompatibleCheckpoint
+        );
+
+        // slice_windows 在 c_out > row.len() 时返回 InvalidInput 而非越界 panic
+        let narrow_win = vec![vec![vec![1.0_f32, 2.0]; 4]];
+        let slice_err = super::slice_windows(&narrow_win, &[0], 4, 3, "batch_y")
+            .err()
+            .ok_or_else(|| "超宽切片应报错".to_owned())?;
+        assert_eq!(slice_err.kind, GraphLfWorldErrorKind::InvalidInput);
         Ok(())
     }
 }

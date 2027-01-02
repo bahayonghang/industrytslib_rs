@@ -188,6 +188,109 @@ class ConvertCpu8PthTest(unittest.TestCase):
                 mod._check_no_symlink_components(Path('relative_file.pth'), is_input=True)
             self.assertGreater(len(seen_names), 1)
 
+    def test_two_pass_main_verifies_all_eight_before_importing_torch(self):
+        """前 7 份通过 SHA-256 白名单但第 8 份缺失/篡改/符号链接时，绝不得触发 import torch。"""
+        mod = _load_module()
+        rules_data = json.loads(RULES.read_text(encoding='utf-8'))
+        cases = rules_data['tickets']['25']['references']['synthetic']['cases']
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            in_dir = tmp_path / 'in'
+            in_dir.mkdir()
+
+            ordered_entries = []
+            for _model_id, branches in sorted(cases.items()):
+                entry = branches['train_401']
+                fname = entry['object']['reference'].removeprefix('controlled:')
+                ordered_entries.append((fname, entry))
+            ordered_entries.sort(key=lambda item: item[0])
+            self.assertEqual(len(ordered_entries), 8)
+
+            # 前 7 份写入与规则表 SHA-256 严格一致的内容，第 8 份留作失败触发点。
+            for idx, (fname, entry) in enumerate(ordered_entries):
+                payload = f'valid-stub-{idx}'.encode('utf-8')
+                entry['object']['sha256'] = hashlib.sha256(payload).hexdigest()
+                if idx < 7:
+                    (in_dir / fname).write_bytes(payload)
+
+            rules_path = tmp_path / 'rules.json'
+            rules_path.write_text(json.dumps(rules_data), encoding='utf-8')
+            last_name = ordered_entries[7][0]
+
+            blocker = _TorchBlocker()
+            saved_torch = sys.modules.pop('torch', None)
+            sys.meta_path.insert(0, blocker)
+            try:
+                # 1) 第 8 份缺失 -> FileNotFoundError 且未导入 torch。
+                out_missing = tmp_path / 'out_missing'
+                with patch.object(
+                    sys,
+                    'argv',
+                    [
+                        'convert_cpu8_pth.py',
+                        '--rules',
+                        str(rules_path),
+                        '--input-dir',
+                        str(in_dir),
+                        '--output-dir',
+                        str(out_missing),
+                    ],
+                ):
+                    with self.assertRaisesRegex(FileNotFoundError, '缺少登记'):
+                        mod.main()
+                self.assertFalse(out_missing.exists())
+
+                # 2) 第 8 份篡改 -> ValueError 且未导入 torch。
+                (in_dir / last_name).write_bytes(b'tampered-last-file')
+                out_tampered = tmp_path / 'out_tampered'
+                with patch.object(
+                    sys,
+                    'argv',
+                    [
+                        'convert_cpu8_pth.py',
+                        '--rules',
+                        str(rules_path),
+                        '--input-dir',
+                        str(in_dir),
+                        '--output-dir',
+                        str(out_tampered),
+                    ],
+                ):
+                    with self.assertRaisesRegex(ValueError, 'SHA-256 不匹配'):
+                        mod.main()
+                self.assertFalse(out_tampered.exists())
+
+                # 3) 第 8 份为符号链接 -> ValueError 且未导入 torch。
+                orig_is_symlink = Path.is_symlink
+
+                def _only_last_symlink(self_p):
+                    if self_p.name == last_name:
+                        return True
+                    return orig_is_symlink(self_p)
+
+                out_link = tmp_path / 'out_link'
+                with patch.object(Path, 'is_symlink', _only_last_symlink), patch.object(
+                    sys,
+                    'argv',
+                    [
+                        'convert_cpu8_pth.py',
+                        '--rules',
+                        str(rules_path),
+                        '--input-dir',
+                        str(in_dir),
+                        '--output-dir',
+                        str(out_link),
+                    ],
+                ):
+                    with self.assertRaisesRegex(ValueError, '符号链接'):
+                        mod.main()
+                self.assertFalse(out_link.exists())
+            finally:
+                sys.meta_path.remove(blocker)
+                if saved_torch is not None:
+                    sys.modules['torch'] = saved_torch
+
     def test_allowlist_rejects_traversal_duplicate_count_and_bad_sha256(self):
         mod = _load_module()
         data = json.loads(RULES.read_text(encoding='utf-8'))

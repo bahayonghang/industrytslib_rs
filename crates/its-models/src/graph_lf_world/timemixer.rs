@@ -156,14 +156,16 @@ impl TimeMixerConfig {
         let mut denom = 1usize;
         for i in 0..=self.down_sampling_layers {
             if i > 0 {
-                denom = denom.checked_mul(self.down_sampling_window).ok_or_else(|| {
-                    GraphLfWorldError::new(
-                        GraphLfWorldErrorKind::InvalidConfig,
-                        "down_sampling_layers",
-                        origin,
-                        "下采样尺度因子溢出",
-                    )
-                })?;
+                denom = denom
+                    .checked_mul(self.down_sampling_window)
+                    .ok_or_else(|| {
+                        GraphLfWorldError::new(
+                            GraphLfWorldErrorKind::InvalidConfig,
+                            "down_sampling_layers",
+                            origin,
+                            "下采样尺度因子溢出",
+                        )
+                    })?;
             }
             let len = self.seq_len / denom;
             if len == 0 {
@@ -397,7 +399,12 @@ pub struct Mlp2 {
 }
 
 impl Mlp2 {
-    pub fn forward(&self, x: &Tensor, origin: &str, field: &str) -> Result<Tensor, GraphLfWorldError> {
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        origin: &str,
+        field: &str,
+    ) -> Result<Tensor, GraphLfWorldError> {
         let h = self
             .fc1
             .forward(x)
@@ -442,6 +449,16 @@ impl PastDecomposableMixing {
                 "多尺度混合至少需要 2 个尺度序列",
             ));
         }
+        let transitions = x_list.len() - 1;
+        if self.season_down_layers.len() != transitions || self.trend_up_layers.len() != transitions
+        {
+            return Err(GraphLfWorldError::new(
+                GraphLfWorldErrorKind::InvalidInput,
+                "pdm.x_list",
+                origin,
+                "多尺度输入尺度数与下采样或上采样层数不匹配",
+            ));
+        }
         let mut length_list = Vec::with_capacity(x_list.len());
         let mut season_list = Vec::with_capacity(x_list.len());
         let mut trend_list = Vec::with_capacity(x_list.len());
@@ -449,9 +466,7 @@ impl PastDecomposableMixing {
         let mut raw_t0 = None;
 
         for (idx, x) in x_list.iter().enumerate() {
-            let (_, seq_t, _) = x
-                .dims3()
-                .map_err(|e| tensor_err(origin, "pdm.x_dims", e))?;
+            let (_, seq_t, _) = x.dims3().map_err(|e| tensor_err(origin, "pdm.x_dims", e))?;
             length_list.push(seq_t);
             let comp = moving_average(x, self.moving_avg)
                 .map_err(|e| tensor_err(origin, "pdm.decompsition", e))?;
@@ -526,11 +541,8 @@ impl PastDecomposableMixing {
                 .map_err(|e| tensor_err(origin, "pdm.trend_out", e))?,
         );
         for i in 0..(trend_rev.len() - 1) {
-            let out_high_res = self.trend_up_layers[i].forward(
-                &t_low,
-                origin,
-                "pdm.mixing_multi_scale_trend",
-            )?;
+            let out_high_res =
+                self.trend_up_layers[i].forward(&t_low, origin, "pdm.mixing_multi_scale_trend")?;
             t_high = t_high
                 .add(&out_high_res)
                 .map_err(|e| tensor_err(origin, "pdm.trend_res", e))?;
@@ -654,13 +666,30 @@ fn load_mlp2(
     origin: &str,
 ) -> Result<Mlp2, GraphLfWorldError> {
     Ok(Mlp2 {
-        fc1: load_linear(params, prefix, &format!("{base}.0"), mid_dim, in_dim, origin)?,
-        fc2: load_linear(params, prefix, &format!("{base}.2"), out_dim, mid_dim, origin)?,
+        fc1: load_linear(
+            params,
+            prefix,
+            &format!("{base}.0"),
+            mid_dim,
+            in_dim,
+            origin,
+        )?,
+        fc2: load_linear(
+            params,
+            prefix,
+            &format!("{base}.2"),
+            out_dim,
+            mid_dim,
+            origin,
+        )?,
     })
 }
 
 fn insert_linear(prefix: &str, base: &str, lin: &LinearParams, out: &mut NamedTensors) {
-    out.insert(qualify(prefix, &format!("{base}.weight")), lin.weight.clone());
+    out.insert(
+        qualify(prefix, &format!("{base}.weight")),
+        lin.weight.clone(),
+    );
     if let Some(b) = &lin.bias {
         out.insert(qualify(prefix, &format!("{base}.bias")), b.clone());
     }
@@ -671,14 +700,8 @@ fn insert_mlp2(prefix: &str, base: &str, mlp: &Mlp2, out: &mut NamedTensors) {
     insert_linear(prefix, &format!("{base}.2"), &mlp.fc2, out);
 }
 
-fn avg_pool1d_stride(
-    x: &Tensor,
-    window: usize,
-    origin: &str,
-) -> Result<Tensor, GraphLfWorldError> {
-    let (b, c, length) = x
-        .dims3()
-        .map_err(|e| tensor_err(origin, "avg_pool1d", e))?;
+fn avg_pool1d_stride(x: &Tensor, window: usize, origin: &str) -> Result<Tensor, GraphLfWorldError> {
+    let (b, c, length) = x.dims3().map_err(|e| tensor_err(origin, "avg_pool1d", e))?;
     let l_out = length / window;
     if l_out == 0 {
         return Err(GraphLfWorldError::new(
@@ -703,14 +726,8 @@ fn avg_pool1d_stride(
 }
 
 /// 可微且与 PyTorch `MaxPool1d` 首次极大值平局规则一致的一维最大池化。
-fn max_pool1d_stride(
-    x: &Tensor,
-    window: usize,
-    origin: &str,
-) -> Result<Tensor, GraphLfWorldError> {
-    let (b, c, length) = x
-        .dims3()
-        .map_err(|e| tensor_err(origin, "max_pool1d", e))?;
+fn max_pool1d_stride(x: &Tensor, window: usize, origin: &str) -> Result<Tensor, GraphLfWorldError> {
+    let (b, c, length) = x.dims3().map_err(|e| tensor_err(origin, "max_pool1d", e))?;
     let l_out = length / window;
     if l_out == 0 {
         return Err(GraphLfWorldError::new(
@@ -754,11 +771,7 @@ fn max_pool1d_stride(
         .map_err(|e| tensor_err(origin, "max_pool1d.apply", e))
 }
 
-fn stride_slice_time(
-    x: &Tensor,
-    step: usize,
-    origin: &str,
-) -> Result<Tensor, GraphLfWorldError> {
+fn stride_slice_time(x: &Tensor, step: usize, origin: &str) -> Result<Tensor, GraphLfWorldError> {
     let (_, length, _) = x
         .dims3()
         .map_err(|e| tensor_err(origin, "x_mark.stride", e))?;
@@ -804,7 +817,9 @@ impl View for &RawSafeTensor {
 
 impl TimeMixer {
     /// 返回全部可训练参数（`requires_grad=True`）的键名与形状清单（不含冻结缓冲）。
-    pub fn param_specs(cfg: &TimeMixerConfig) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
+    pub fn param_specs(
+        cfg: &TimeMixerConfig,
+    ) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
         cfg.validate(TIMEMIXER_ID)?;
         let scale_lens = cfg.scale_lengths(TIMEMIXER_ID)?;
         let num_scales = cfg.down_sampling_layers + 1;
@@ -854,11 +869,20 @@ impl TimeMixer {
             _ => {}
         }
         for i in 0..num_scales {
-            specs.push((format!("normalize_layers.{i}.affine_weight"), vec![cfg.enc_in]));
-            specs.push((format!("normalize_layers.{i}.affine_bias"), vec![cfg.enc_in]));
+            specs.push((
+                format!("normalize_layers.{i}.affine_weight"),
+                vec![cfg.enc_in],
+            ));
+            specs.push((
+                format!("normalize_layers.{i}.affine_bias"),
+                vec![cfg.enc_in],
+            ));
         }
         for l in 0..cfg.e_layers {
-            specs.push((format!("pdm_blocks.{l}.layer_norm.weight"), vec![cfg.d_model]));
+            specs.push((
+                format!("pdm_blocks.{l}.layer_norm.weight"),
+                vec![cfg.d_model],
+            ));
             specs.push((format!("pdm_blocks.{l}.layer_norm.bias"), vec![cfg.d_model]));
             if !cfg.is_channel_independent() {
                 specs.push((
@@ -878,7 +902,8 @@ impl TimeMixer {
             for i in 0..cfg.down_sampling_layers {
                 let l_high = scale_lens[i];
                 let l_low = scale_lens[i + 1];
-                let base = format!("pdm_blocks.{l}.mixing_multi_scale_season.down_sampling_layers.{i}");
+                let base =
+                    format!("pdm_blocks.{l}.mixing_multi_scale_season.down_sampling_layers.{i}");
                 specs.push((format!("{base}.0.weight"), vec![l_low, l_high]));
                 specs.push((format!("{base}.0.bias"), vec![l_low]));
                 specs.push((format!("{base}.2.weight"), vec![l_low, l_low]));
@@ -888,7 +913,8 @@ impl TimeMixer {
                 let i = cfg.down_sampling_layers - 1 - j;
                 let l_low = scale_lens[i + 1];
                 let l_high = scale_lens[i];
-                let base = format!("pdm_blocks.{l}.mixing_multi_scale_trend.up_sampling_layers.{j}");
+                let base =
+                    format!("pdm_blocks.{l}.mixing_multi_scale_trend.up_sampling_layers.{j}");
                 specs.push((format!("{base}.0.weight"), vec![l_high, l_low]));
                 specs.push((format!("{base}.0.bias"), vec![l_high]));
                 specs.push((format!("{base}.2.weight"), vec![l_high, l_high]));
@@ -914,7 +940,10 @@ impl TimeMixer {
         match cfg.task_name.as_str() {
             "long_term_forecast" | "short_term_forecast" => {
                 for (i, &l_i) in scale_lens.iter().enumerate() {
-                    specs.push((format!("predict_layers.{i}.weight"), vec![cfg.pred_len, l_i]));
+                    specs.push((
+                        format!("predict_layers.{i}.weight"),
+                        vec![cfg.pred_len, l_i],
+                    ));
                     specs.push((format!("predict_layers.{i}.bias"), vec![cfg.pred_len]));
                 }
                 let proj_out = if cfg.is_channel_independent() {
@@ -960,10 +989,7 @@ impl TimeMixer {
                         "分类头输入维度溢出",
                     )
                 })?;
-                specs.push((
-                    "projection.weight".to_owned(),
-                    vec![cfg.num_class, flat_in],
-                ));
+                specs.push(("projection.weight".to_owned(), vec![cfg.num_class, flat_in]));
                 specs.push(("projection.bias".to_owned(), vec![cfg.num_class]));
             }
             _ => {}
@@ -972,7 +998,9 @@ impl TimeMixer {
     }
 
     /// 返回全部 `f32` 缓冲区（含未调用但已注册的 `position_embedding.pe` 与冻结 `FixedEmbedding` 表）的键名与形状清单。
-    pub fn buffer_specs(cfg: &TimeMixerConfig) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
+    pub fn buffer_specs(
+        cfg: &TimeMixerConfig,
+    ) -> Result<Vec<(String, Vec<usize>)>, GraphLfWorldError> {
         cfg.validate(TIMEMIXER_ID)?;
         let mut specs = vec![(
             "enc_embedding.position_embedding.pe".to_owned(),
@@ -1042,12 +1070,16 @@ impl TimeMixer {
         f32_buffers: Option<&NamedTensors>,
     ) -> Result<Self, GraphLfWorldError> {
         cfg.validate(TIMEMIXER_ID)?;
-        let expected_params: BTreeSet<String> =
-            Self::param_specs(&cfg)?.into_iter().map(|(k, _)| k).collect();
+        let expected_params: BTreeSet<String> = Self::param_specs(&cfg)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         check_exact_keys(params, &expected_params, TIMEMIXER_ID, "参数")?;
         if let Some(buf) = f32_buffers {
-            let expected_bufs: BTreeSet<String> =
-                Self::buffer_specs(&cfg)?.into_iter().map(|(k, _)| k).collect();
+            let expected_bufs: BTreeSet<String> = Self::buffer_specs(&cfg)?
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
             check_exact_keys(buf, &expected_bufs, TIMEMIXER_ID, "缓冲")?;
         }
         Self::from_maps(cfg, params, f32_buffers, "", TIMEMIXER_ID)
@@ -1080,7 +1112,12 @@ impl TimeMixer {
         let pe_key = qualify(prefix, "enc_embedding.position_embedding.pe");
         let pe = match f32_buffers {
             Some(buf) => {
-                let t = require_f32(buf, &pe_key, &[1, TIMEMIXER_PE_MAX_LEN, cfg.d_model], origin)?;
+                let t = require_f32(
+                    buf,
+                    &pe_key,
+                    &[1, TIMEMIXER_PE_MAX_LEN, cfg.d_model],
+                    origin,
+                )?;
                 check_finite_f32(&t, origin, &pe_key)?;
                 t
             }
@@ -1426,14 +1463,8 @@ impl TimeMixer {
                         "分类头输入维度溢出",
                     )
                 })?;
-                let projection = load_linear(
-                    params,
-                    prefix,
-                    "projection",
-                    cfg.num_class,
-                    flat_in,
-                    origin,
-                )?;
+                let projection =
+                    load_linear(params, prefix, "projection", cfg.num_class, flat_in, origin)?;
                 TimeMixerHead::Classification { projection }
             }
             _ => {
@@ -1470,7 +1501,13 @@ impl TimeMixer {
     ) -> Result<Self, GraphLfWorldError> {
         let mut prefixed_bufs = NamedTensors::new();
         self.insert_f32_buffers_with_prefix(prefix, &mut prefixed_bufs)?;
-        Self::from_prefixed(self.config.clone(), vars, Some(&prefixed_bufs), prefix, origin)
+        Self::from_prefixed(
+            self.config.clone(),
+            vars,
+            Some(&prefixed_bufs),
+            prefix,
+            origin,
+        )
     }
 
     pub fn insert_named_parameters_with_prefix(&self, prefix: &str, out: &mut NamedTensors) {
@@ -1703,10 +1740,14 @@ impl TimeMixer {
         bytes: &[u8],
     ) -> Result<Self, GraphLfWorldError> {
         cfg.validate(TIMEMIXER_ID)?;
-        let param_keys: BTreeSet<String> =
-            Self::param_specs(&cfg)?.into_iter().map(|(k, _)| k).collect();
-        let buf_keys: BTreeSet<String> =
-            Self::buffer_specs(&cfg)?.into_iter().map(|(k, _)| k).collect();
+        let param_keys: BTreeSet<String> = Self::param_specs(&cfg)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let buf_keys: BTreeSet<String> = Self::buffer_specs(&cfg)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         let st = SafeTensors::deserialize(bytes).map_err(|_| {
             GraphLfWorldError::new(
                 GraphLfWorldErrorKind::IncompatibleCheckpoint,
@@ -2424,5 +2465,48 @@ impl GraphLfWorldModel for TimeMixer {
                 "TimeMixer 配置序列化失败",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_core::{DType, Device, Tensor};
+
+    use super::{GraphLfWorldErrorKind, InitSpec, TimeMixer, TimeMixerConfig};
+
+    #[test]
+    fn pdm_forward_rejects_mismatched_scale_count_without_panic() {
+        let cfg = TimeMixerConfig {
+            task_name: "long_term_forecast".to_owned(),
+            seq_len: 12,
+            label_len: 4,
+            pred_len: 4,
+            enc_in: 3,
+            c_out: 3,
+            d_model: 8,
+            d_ff: 16,
+            e_layers: 1,
+            down_sampling_layers: 1,
+            down_sampling_window: 2,
+            down_sampling_method: "avg".to_owned(),
+            moving_avg: 3,
+            channel_independence: 1,
+            decomp_method: "moving_avg".to_owned(),
+            top_k: 2,
+            use_norm: 1,
+            embed: "timeF".to_owned(),
+            freq: "h".to_owned(),
+            dropout: 0.0,
+            num_class: 1,
+        };
+        let model = TimeMixer::init(cfg, &InitSpec::default(), 7).expect("init");
+        let pdm = &model.pdm_blocks[0];
+        let x0 = Tensor::zeros((1, 12, 8), DType::F32, &Device::Cpu).expect("x0");
+        let x1 = Tensor::zeros((1, 6, 8), DType::F32, &Device::Cpu).expect("x1");
+        let x2 = Tensor::zeros((1, 3, 8), DType::F32, &Device::Cpu).expect("x2");
+
+        // pdm 仅有 1 个下采样/上采样过渡层（期望 2 个尺度），传入 3 个尺度应返回 InvalidInput 而非 panic。
+        let err = pdm.forward(&[x0, x1, x2], "test", false).unwrap_err();
+        assert_eq!(err.kind, GraphLfWorldErrorKind::InvalidInput);
     }
 }

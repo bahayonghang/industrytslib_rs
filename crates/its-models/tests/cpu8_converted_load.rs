@@ -16,6 +16,7 @@ use its_models::graph_lf_world::gcgnet::{GcgNet, GcgNetConfig};
 use its_models::graph_lf_world::gtfts::{Gtfts, GtftsConfig};
 use its_models::graph_lf_world::lfcond_mamba::{LFCondMambaMoEWorld, LFCondMambaMoEWorldConfig};
 use its_models::graph_lf_world::lfcond_patchtst::{LFCondPatchTSTWorld, LFCondPatchTSTWorldConfig};
+use its_models::graph_lf_world::lfcond_shared::{decode_glw_safetensors, encode_glw_safetensors};
 use its_models::graph_lf_world::lfcond_timemixer::{
     LfCondTimeMixerWorld, LfCondTimeMixerWorldConfig,
 };
@@ -29,7 +30,7 @@ use its_models::graph_lf_world::{
     LFCOND_MAMBA_MOE_WORLD_ID, LFCOND_PATCHTST_WORLD_ID, LFCOND_TIMEMIXER_WORLD_ID, TIMEMIXER_ID,
 };
 use its_models::{Expected, PackageKind, check_package};
-use safetensors::{Dtype, View};
+use safetensors::{Dtype, SafeTensors, View};
 use serde_json::{Value, json};
 
 const ALL_CPU8_IDS: [&str; 8] = [
@@ -358,10 +359,11 @@ fn roundtrips_all_eight_models_inference_packages_and_weights_sha256() {
         // 拒绝覆盖已存在的推理包目录。
         assert!(model.save_inference(&pkg_dir, Some(&ctx)).is_err());
 
-        // 内存预算不足时拒绝写入且不留半成品目录。
+        // 内存预算不足时拒绝写入且不留半成品目录，且保留 resource_exhausted 错误码。
         let tiny_ctx = RunContext::new(64, None);
         let oom_dir = tmp.path().join("pkg-oom");
-        assert!(model.save_inference(&oom_dir, Some(&tiny_ctx)).is_err());
+        let oom_err = model.save_inference(&oom_dir, Some(&tiny_ctx)).unwrap_err();
+        assert_eq!(oom_err.to_core_error().code, "resource_exhausted");
         assert!(!oom_dir.exists());
 
         let loaded = AnyGraphLfWorldModel::load_inference(
@@ -391,11 +393,24 @@ fn rejects_corrupt_missing_extra_wrong_dtype_and_alias_safetensors() {
     let empty_bytes =
         encode_graph_lf_world_safetensors(&empty_f32, &empty_f32, &empty_i64).unwrap();
 
-    // 基础编解码边界：合法 I64 0D 标量与 [1] 向量放行；非法形状/dtype/非有限浮点全部拒绝。
-    let valid_scalar_i64 =
-        serialize_raw_entry("tracked", Dtype::I64, vec![], 7i64.to_le_bytes().to_vec());
+    // 基础编解码边界：合法 I64 0D 标量（*.num_batches_tracked）与 [1]（ood_head.support_count）放行；
+    // 形状交叉错配、非法形状/dtype/非有限浮点全部拒绝。
+    let valid_scalar_i64 = serialize_raw_entry(
+        "backbone.encoder.norm.1.num_batches_tracked",
+        Dtype::I64,
+        vec![],
+        7i64.to_le_bytes().to_vec(),
+    );
     let (_, decoded_scalar) = decode_graph_lf_world_safetensors(&valid_scalar_i64).unwrap();
-    assert_eq!(decoded_scalar.get("tracked"), Some(&7));
+    assert_eq!(
+        decoded_scalar.get("backbone.encoder.norm.1.num_batches_tracked"),
+        Some(&7)
+    );
+    let (_, decoded_scalar_glw) = decode_glw_safetensors(&valid_scalar_i64, "test").unwrap();
+    assert_eq!(
+        decoded_scalar_glw.get("backbone.encoder.norm.1.num_batches_tracked"),
+        Some(&7)
+    );
 
     let valid_vec1_i64 = serialize_raw_entry(
         "ood_head.support_count",
@@ -405,6 +420,45 @@ fn rejects_corrupt_missing_extra_wrong_dtype_and_alias_safetensors() {
     );
     let (_, decoded_vec1) = decode_graph_lf_world_safetensors(&valid_vec1_i64).unwrap();
     assert_eq!(decoded_vec1.get("ood_head.support_count"), Some(&12));
+    let (_, decoded_vec1_glw) = decode_glw_safetensors(&valid_vec1_i64, "test").unwrap();
+    assert_eq!(decoded_vec1_glw.get("ood_head.support_count"), Some(&12));
+
+    // ood_head.support_count 为 0D [] 或 num_batches_tracked 为 [1] 必须严格拒绝。
+    let bad_ood_0d = serialize_raw_entry(
+        "ood_head.support_count",
+        Dtype::I64,
+        vec![],
+        12i64.to_le_bytes().to_vec(),
+    );
+    assert!(decode_graph_lf_world_safetensors(&bad_ood_0d).is_err());
+    assert!(decode_glw_safetensors(&bad_ood_0d, "test").is_err());
+
+    let bad_nbt_vec1 = serialize_raw_entry(
+        "backbone.encoder.norm.1.num_batches_tracked",
+        Dtype::I64,
+        vec![1],
+        7i64.to_le_bytes().to_vec(),
+    );
+    assert!(decode_graph_lf_world_safetensors(&bad_nbt_vec1).is_err());
+    assert!(decode_glw_safetensors(&bad_nbt_vec1, "test").is_err());
+
+    // encode_glw_safetensors 与 package 编码端对 ood_head.support_count 均产出 [1]、对 num_batches_tracked 产出 []。
+    let mut mixed_i64 = BTreeMap::new();
+    mixed_i64.insert("ood_head.support_count".to_owned(), 5);
+    mixed_i64.insert("backbone.encoder.norm.1.num_batches_tracked".to_owned(), 3);
+    let glw_encoded = encode_glw_safetensors(&empty_f32, &empty_f32, &mixed_i64, "test").unwrap();
+    let st_raw = SafeTensors::deserialize(&glw_encoded).unwrap();
+    assert_eq!(
+        st_raw.tensor("ood_head.support_count").unwrap().shape(),
+        &[1]
+    );
+    assert_eq!(
+        st_raw
+            .tensor("backbone.encoder.norm.1.num_batches_tracked")
+            .unwrap()
+            .shape(),
+        &[] as &[usize]
+    );
 
     let bad_i64_vec2 = serialize_raw_entry(
         "bad_vec2",
@@ -557,8 +611,30 @@ fn rejects_corrupt_missing_extra_wrong_dtype_and_alias_safetensors() {
             assert!(AnyGraphLfWorldModel::decode_from_safetensors(id, cfg, &tampered).is_err());
         }
 
-        // LFCondMambaMoEWorld：孤立共享别名键、负 support_count 以及关闭 OOD 后的残余键均拒绝。
+        // LFCondPatchTSTWorld 固定位置编码缓冲篡改拒绝（package 与模型独立解码均拦截）。
+        if id == LFCOND_PATCHTST_WORLD_ID {
+            let mut bad_pe = f32_bufs.clone();
+            let pe_key = "backbone.patch_embedding.position_embedding.pe";
+            bad_pe.insert(
+                pe_key.into(),
+                Tensor::zeros(f32_bufs[pe_key].dims(), DType::F32, &Device::Cpu).unwrap(),
+            );
+            let tampered = encode_graph_lf_world_safetensors(&params, &bad_pe, &i64_bufs).unwrap();
+            assert!(AnyGraphLfWorldModel::decode_from_safetensors(id, cfg, &tampered).is_err());
+            let ptst_cfg: LFCondPatchTSTWorldConfig = serde_json::from_value(cfg.clone()).unwrap();
+            assert!(LFCondPatchTSTWorld::decode_from_safetensors(ptst_cfg, &tampered).is_err());
+        }
+
+        // LFCondMambaMoEWorld：独立编码 ood_head.support_count 为 I64[1]，孤立共享别名键、负 support_count 以及关闭 OOD 后的残余键均拒绝。
         if id == LFCOND_MAMBA_MOE_WORLD_ID {
+            if let AnyGraphLfWorldModel::LFCondMambaMoEWorld(ref m) = model {
+                let direct_blob = m.encode_safetensors().unwrap();
+                let raw_st = SafeTensors::deserialize(&direct_blob).unwrap();
+                assert_eq!(
+                    raw_st.tensor("ood_head.support_count").unwrap().shape(),
+                    &[1]
+                );
+            }
             let mut orphan_params = params.clone();
             orphan_params.remove("projection.weight");
             orphan_params.insert(
