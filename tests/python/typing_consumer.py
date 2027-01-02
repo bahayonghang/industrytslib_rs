@@ -12,6 +12,7 @@ from industrytslib_rs import (
     IndustryTSError,
     Ridge,
     capabilities,
+    cpu8,
     opt,
     run,
     run_attention,
@@ -20,6 +21,7 @@ from industrytslib_rs import (
     run_frequency,
     run_fusion,
     run_future_cv,
+    run_graph_lf_world,
     run_mamba,
     run_monitoring,
     run_multiscale_mamba,
@@ -92,3 +94,7 @@ def consume(
     assert_type(run_mamba("{}", token=token), dict[str, Any])
     assert_type(run_multiscale_mamba({}, token=token), dict[str, Any])
     assert_type(run_multiscale_mamba("{}", token=token), dict[str, Any])
+    assert_type(run_graph_lf_world({}, token=token), dict[str, Any])
+    assert_type(run_graph_lf_world("{}", token=token), dict[str, Any])
+    assert_type(cpu8.run_graph_lf_world({}, token=token), dict[str, Any])
+    assert_type(cpu8.run_graph_lf_world("{}", token=token), dict[str, Any])

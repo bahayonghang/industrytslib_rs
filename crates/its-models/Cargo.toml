@@ -39,6 +39,10 @@ multiscale-mamba = [
     "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/multiscale-mamba",
     "dep:tempfile", "frequency", "mamba",
 ]
+graph-lf-world = [
+    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/graph-lf-world",
+    "dep:tempfile", "attention", "dlinear", "frequency", "mamba", "multiscale-mamba", "future-cv",
+]
 future-cv = [
     "recurrent", "attention",
 ]
