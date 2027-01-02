@@ -364,3 +364,38 @@ fn top_n_gating_overflow_and_tie_break() {
     let r = moe.forward(&x, false, Some(&probs)).unwrap();
     assert_eq!(r.outputs.dims(), &[1, 12, 4]);
 }
+
+#[test]
+fn revin_norm_matches_pytorch_f32_sum_div_mean_on_constant_window() {
+    let v = 0.9_f32;
+    let expected_mean = ((12.0_f64 * (v as f64)) as f32) / 12.0_f32;
+    assert_ne!(expected_mean.to_bits(), v.to_bits());
+    let expected_stdev = (1e-5_f64).sqrt() as f32;
+
+    let revin = RevIN {
+        num_features: 3,
+        eps: 1e-5,
+        subtract_last: false,
+        affine_weight: None,
+        affine_bias: None,
+    };
+    let rx = Tensor::full(v, (1, 12, 3), &Device::Cpu).unwrap();
+    let (_normed, stats) = revin.norm(&rx).unwrap();
+    let anchors = stats
+        .anchor
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    let stdevs = stats.stdev.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    assert!(
+        anchors
+            .iter()
+            .all(|a| a.to_bits() == expected_mean.to_bits())
+    );
+    assert!(
+        stdevs
+            .iter()
+            .all(|s| s.to_bits() == expected_stdev.to_bits())
+    );
+}

@@ -29,9 +29,11 @@ impl RevIN {
                 self.num_features
             );
         }
-        // 在 f64 中累加已 detach 的统计量，避免常量窗口经 sqrt(eps) 放大 f32 累加舍入误差。
+        // 在 f64 中累加已 detach 的统计量：均值先转 f32 再除以 seq_len as f32 以逐位对齐
+        // PyTorch CPU torch.mean 的 f32 除法舍入；方差按 f64 均值中心化以保持常量窗口 var == 0。
         let x_rows = x.detach().contiguous()?.to_vec3::<f32>()?;
         let n_f64 = seq_len as f64;
+        let n_f32 = seq_len as f32;
         let mut mean_vals = vec![0.0_f32; batch * features];
         let mut stdev_vals = vec![0.0_f32; batch * features];
         for b in 0..batch {
@@ -47,7 +49,7 @@ impl RevIN {
                     var_sum += d * d;
                 }
                 let var = var_sum / n_f64;
-                mean_vals[b * features + f] = mean as f32;
+                mean_vals[b * features + f] = (sum as f32) / n_f32;
                 stdev_vals[b * features + f] = (var + self.eps).sqrt() as f32;
             }
         }
