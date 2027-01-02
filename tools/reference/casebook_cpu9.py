@@ -1,9 +1,13 @@
-"""把 #26 独立 Python 参考绑定到 4.0.1-cpu-9 待批规则表，不签署批准。"""
+"""把 #26 独立 Python 参考绑定到 4.0.1-cpu-9 已预批规则表。"""
 
 from evidence import digest
 
 VERSION = '4.0.1-cpu-9'
-APPROVAL = None
+APPROVAL = dict(
+    reviewer='bahayonghang',
+    date='2027-01-02T10:42:57Z',
+    sha256='01649179857f192cb1e1989d2518214759bc583ad8c5e8db591b61ae1d0f4a7f',
+)
 GENERATORS = {26: 'future_cv_world'}
 IDS = {
     26: (

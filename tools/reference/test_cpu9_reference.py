@@ -1,4 +1,4 @@
-"""核对 4.0.1-cpu-9（#26）待批参考契约、顶层零三方依赖与 7 个 FutureCV 世界模型边界不变量。"""
+"""核对 4.0.1-cpu-9（#26）已预批参考契约、顶层零三方依赖与 7 个 FutureCV 世界模型边界不变量。"""
 
 import ast
 from contextlib import chdir
@@ -26,11 +26,16 @@ class Cpu9CasebookTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 self.assertIn(node.module.split('.')[0], STDLIB)
 
-    def test_version_and_pending_manifest(self):
-        from evidence import ROOT, difference, load, numerical_rule
+    def test_version_and_approved_manifest(self):
+        from evidence import ROOT, _approved_at, difference, load, numerical_rule
 
         self.assertEqual(casebook_cpu9.VERSION, '4.0.1-cpu-9')
-        self.assertIsNone(casebook_cpu9.APPROVAL)
+        self.assertIsInstance(casebook_cpu9.APPROVAL, dict)
+        self.assertEqual(casebook_cpu9.APPROVAL['reviewer'], 'bahayonghang')
+        self.assertEqual(
+            casebook_cpu9.APPROVAL['sha256'],
+            '01649179857f192cb1e1989d2518214759bc583ad8c5e8db591b61ae1d0f4a7f',
+        )
         self.assertEqual(set(casebook_cpu9.GENERATORS), {26})
         self.assertEqual(len(casebook_cpu9.IDS[26]), 7)
 
@@ -38,7 +43,8 @@ class Cpu9CasebookTest(unittest.TestCase):
         ref = load(ROOT / 'evidence/references/26.json')
         self.assertEqual(book['version'], '4.0.1-cpu-9')
         self.assertEqual(set(book['tickets']), {'26'})
-        self.assertIsNone(book['approval'])
+        self.assertEqual(book['approval'], casebook_cpu9.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
 
         exact_set = set(book['exact'])
         for name, bindings in future_cv_world.OUTPUTS.items():
