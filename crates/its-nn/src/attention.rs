@@ -883,3 +883,560 @@ impl Decoder {
         Ok(out)
     }
 }
+
+pub const TEMPORAL_MINUTE_SIZE: usize = 4;
+pub const TEMPORAL_HOUR_SIZE: usize = 24;
+pub const TEMPORAL_WEEKDAY_SIZE: usize = 7;
+pub const TEMPORAL_DAY_SIZE: usize = 32;
+pub const TEMPORAL_MONTH_SIZE: usize = 13;
+
+fn check_embedding_weight(
+    weight: &Tensor,
+    expected: Option<(usize, usize)>,
+    field: &str,
+) -> Result<(usize, usize)> {
+    if weight.dtype() != DType::F32 || !weight.device().is_cpu() {
+        candle_core::bail!("{field} 权重须为 CPU float32")
+    }
+    let (rows, cols) = weight.dims2()?;
+    if rows == 0 || cols == 0 {
+        candle_core::bail!("{field} 权重维度须为正")
+    }
+    if let Some((er, ec)) = expected
+        && (rows != er || cols != ec)
+    {
+        candle_core::bail!("{field} 权重形状不符：期望 ({er}, {ec})，实际 ({rows}, {cols})")
+    }
+    check_finite(weight, field)?;
+    Ok((rows, cols))
+}
+
+/// 按 PyTorch `x.long()` 向零截断语义执行嵌入表查表；`detach=true` 时阻断表权重梯度。
+fn embedding_lookup(
+    weight: &Tensor,
+    indices: &Tensor,
+    detach: bool,
+    field: &str,
+) -> Result<Tensor> {
+    if weight.dtype() != DType::F32 || !weight.device().is_cpu() {
+        candle_core::bail!("{field} 嵌入权重须为 CPU float32")
+    }
+    if !indices.device().is_cpu() {
+        candle_core::bail!("{field} 索引张量须位于 CPU")
+    }
+    let (num_embeddings, d_model) = weight.dims2()?;
+    if num_embeddings == 0 || d_model == 0 {
+        candle_core::bail!("{field} 嵌入权重维度须为正")
+    }
+    let flat = indices.detach().contiguous()?.flatten_all()?;
+    let idx_u32: Vec<u32> = match flat.dtype() {
+        DType::F32 => {
+            let vals = flat.to_vec1::<f32>()?;
+            let limit = num_embeddings as f64;
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if !v.is_finite() {
+                    candle_core::bail!("{field} 索引含非有限值")
+                }
+                let trunc = (v as f64).trunc();
+                if trunc < 0.0 || trunc >= limit {
+                    candle_core::bail!("{field} 索引越界：有效范围 [0, {num_embeddings})")
+                }
+                let idx = trunc as usize;
+                let idx_u32 = u32::try_from(idx)
+                    .map_err(|_| candle_core::Error::Msg(format!("{field} 索引超出 u32 范围")))?;
+                out.push(idx_u32);
+            }
+            out
+        }
+        DType::I64 => {
+            let vals = flat.to_vec1::<i64>()?;
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if v < 0 || (v as usize) >= num_embeddings {
+                    candle_core::bail!("{field} 索引越界：有效范围 [0, {num_embeddings})")
+                }
+                let idx_u32 = u32::try_from(v)
+                    .map_err(|_| candle_core::Error::Msg(format!("{field} 索引超出 u32 范围")))?;
+                out.push(idx_u32);
+            }
+            out
+        }
+        DType::U32 => {
+            let vals = flat.to_vec1::<u32>()?;
+            for &v in &vals {
+                if (v as usize) >= num_embeddings {
+                    candle_core::bail!("{field} 索引越界：有效范围 [0, {num_embeddings})")
+                }
+            }
+            vals
+        }
+        DType::U8 => {
+            let vals = flat.to_vec1::<u8>()?;
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                if (v as usize) >= num_embeddings {
+                    candle_core::bail!("{field} 索引越界：有效范围 [0, {num_embeddings})")
+                }
+                out.push(u32::from(v));
+            }
+            out
+        }
+        other => candle_core::bail!("{field} 不支持的索引类型：{other:?}"),
+    };
+
+    let idx_tensor = Tensor::from_vec(idx_u32, (indices.elem_count(),), weight.device())?;
+    let selected = weight.index_select(&idx_tensor, 0)?;
+    let mut out_dims = indices.dims().to_vec();
+    out_dims.push(d_model);
+    let reshaped = selected.reshape(out_dims)?;
+    if detach {
+        Ok(reshaped.detach())
+    } else {
+        Ok(reshaped)
+    }
+}
+
+/// 固定正余弦查表嵌入（对齐 `Embed.py::FixedEmbedding`，权重冻结 `requires_grad=False`）。
+#[derive(Clone, Debug)]
+pub struct FixedEmbedding {
+    pub weight: Tensor,
+}
+
+impl FixedEmbedding {
+    pub fn new(c_in: usize, d_model: usize) -> Result<Self> {
+        let weight = sinusoidal_pe(c_in, d_model)?.squeeze(0)?.detach();
+        Ok(Self { weight })
+    }
+
+    pub fn from_weight(weight: Tensor) -> Result<Self> {
+        check_embedding_weight(&weight, None, "fixed_embedding")?;
+        Ok(Self {
+            weight: weight.detach(),
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        embedding_lookup(&self.weight, x, true, "fixed_embedding")
+    }
+}
+
+/// 时间嵌入查找表：固定冻结正余弦表或可训练查表。
+#[derive(Clone, Debug)]
+pub enum TemporalEmbedTable {
+    Fixed(FixedEmbedding),
+    Learned(Tensor),
+}
+
+impl TemporalEmbedTable {
+    pub fn forward(&self, x: &Tensor, field: &str) -> Result<Tensor> {
+        match self {
+            Self::Fixed(fixed) => embedding_lookup(&fixed.weight, x, true, field),
+            Self::Learned(weight) => embedding_lookup(weight, x, false, field),
+        }
+    }
+
+    pub fn weight(&self) -> &Tensor {
+        match self {
+            Self::Fixed(fixed) => &fixed.weight,
+            Self::Learned(weight) => weight,
+        }
+    }
+
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, Self::Fixed(_))
+    }
+}
+
+/// 离散日历时间嵌入（对齐 `Embed.py::TemporalEmbedding`，按 `freq` 控制 `minute_embed`）。
+#[derive(Clone, Debug)]
+pub struct TemporalEmbedding {
+    pub minute_embed: Option<TemporalEmbedTable>,
+    pub hour_embed: TemporalEmbedTable,
+    pub weekday_embed: TemporalEmbedTable,
+    pub day_embed: TemporalEmbedTable,
+    pub month_embed: TemporalEmbedTable,
+}
+
+impl TemporalEmbedding {
+    pub fn new_fixed(d_model: usize, freq: &str) -> Result<Self> {
+        if d_model == 0 {
+            candle_core::bail!("TemporalEmbedding d_model 须为正")
+        }
+        let minute_embed = if freq == "t" {
+            Some(TemporalEmbedTable::Fixed(FixedEmbedding::new(
+                TEMPORAL_MINUTE_SIZE,
+                d_model,
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            minute_embed,
+            hour_embed: TemporalEmbedTable::Fixed(FixedEmbedding::new(
+                TEMPORAL_HOUR_SIZE,
+                d_model,
+            )?),
+            weekday_embed: TemporalEmbedTable::Fixed(FixedEmbedding::new(
+                TEMPORAL_WEEKDAY_SIZE,
+                d_model,
+            )?),
+            day_embed: TemporalEmbedTable::Fixed(FixedEmbedding::new(TEMPORAL_DAY_SIZE, d_model)?),
+            month_embed: TemporalEmbedTable::Fixed(FixedEmbedding::new(
+                TEMPORAL_MONTH_SIZE,
+                d_model,
+            )?),
+        })
+    }
+
+    pub fn from_fixed_weights(
+        d_model: usize,
+        freq: &str,
+        minute: Option<Tensor>,
+        hour: Tensor,
+        weekday: Tensor,
+        day: Tensor,
+        month: Tensor,
+    ) -> Result<Self> {
+        let minute_embed = match (freq == "t", minute) {
+            (true, Some(w)) => {
+                check_embedding_weight(
+                    &w,
+                    Some((TEMPORAL_MINUTE_SIZE, d_model)),
+                    "temporal_embedding.minute_embed",
+                )?;
+                Some(TemporalEmbedTable::Fixed(FixedEmbedding::from_weight(w)?))
+            }
+            (true, None) => candle_core::bail!("freq=t 时缺少 minute_embed 权重"),
+            (false, Some(_)) => candle_core::bail!("freq!=t 时不应提供 minute_embed 权重"),
+            (false, None) => None,
+        };
+        check_embedding_weight(
+            &hour,
+            Some((TEMPORAL_HOUR_SIZE, d_model)),
+            "temporal_embedding.hour_embed",
+        )?;
+        check_embedding_weight(
+            &weekday,
+            Some((TEMPORAL_WEEKDAY_SIZE, d_model)),
+            "temporal_embedding.weekday_embed",
+        )?;
+        check_embedding_weight(
+            &day,
+            Some((TEMPORAL_DAY_SIZE, d_model)),
+            "temporal_embedding.day_embed",
+        )?;
+        check_embedding_weight(
+            &month,
+            Some((TEMPORAL_MONTH_SIZE, d_model)),
+            "temporal_embedding.month_embed",
+        )?;
+        Ok(Self {
+            minute_embed,
+            hour_embed: TemporalEmbedTable::Fixed(FixedEmbedding::from_weight(hour)?),
+            weekday_embed: TemporalEmbedTable::Fixed(FixedEmbedding::from_weight(weekday)?),
+            day_embed: TemporalEmbedTable::Fixed(FixedEmbedding::from_weight(day)?),
+            month_embed: TemporalEmbedTable::Fixed(FixedEmbedding::from_weight(month)?),
+        })
+    }
+
+    pub fn from_learned_weights(
+        d_model: usize,
+        freq: &str,
+        minute: Option<Tensor>,
+        hour: Tensor,
+        weekday: Tensor,
+        day: Tensor,
+        month: Tensor,
+    ) -> Result<Self> {
+        let minute_embed = match (freq == "t", minute) {
+            (true, Some(w)) => {
+                check_embedding_weight(
+                    &w,
+                    Some((TEMPORAL_MINUTE_SIZE, d_model)),
+                    "temporal_embedding.minute_embed",
+                )?;
+                Some(TemporalEmbedTable::Learned(w))
+            }
+            (true, None) => candle_core::bail!("freq=t 时缺少 minute_embed 权重"),
+            (false, Some(_)) => candle_core::bail!("freq!=t 时不应提供 minute_embed 权重"),
+            (false, None) => None,
+        };
+        check_embedding_weight(
+            &hour,
+            Some((TEMPORAL_HOUR_SIZE, d_model)),
+            "temporal_embedding.hour_embed",
+        )?;
+        check_embedding_weight(
+            &weekday,
+            Some((TEMPORAL_WEEKDAY_SIZE, d_model)),
+            "temporal_embedding.weekday_embed",
+        )?;
+        check_embedding_weight(
+            &day,
+            Some((TEMPORAL_DAY_SIZE, d_model)),
+            "temporal_embedding.day_embed",
+        )?;
+        check_embedding_weight(
+            &month,
+            Some((TEMPORAL_MONTH_SIZE, d_model)),
+            "temporal_embedding.month_embed",
+        )?;
+        Ok(Self {
+            minute_embed,
+            hour_embed: TemporalEmbedTable::Learned(hour),
+            weekday_embed: TemporalEmbedTable::Learned(weekday),
+            day_embed: TemporalEmbedTable::Learned(day),
+            month_embed: TemporalEmbedTable::Learned(month),
+        })
+    }
+
+    pub fn is_fixed(&self) -> bool {
+        self.hour_embed.is_fixed()
+    }
+
+    pub fn forward(&self, x_mark: &Tensor) -> Result<Tensor> {
+        let (_, _, width) = x_mark.dims3()?;
+        let required = if self.minute_embed.is_some() { 5 } else { 4 };
+        if width < required {
+            candle_core::bail!(
+                "TemporalEmbedding 时间标记列数不足：期望至少 {required}，实际 {width}"
+            )
+        }
+        let col0 = x_mark.narrow(2, 0, 1)?.squeeze(2)?;
+        let col1 = x_mark.narrow(2, 1, 1)?.squeeze(2)?;
+        let col2 = x_mark.narrow(2, 2, 1)?.squeeze(2)?;
+        let col3 = x_mark.narrow(2, 3, 1)?.squeeze(2)?;
+        let hour_x = self
+            .hour_embed
+            .forward(&col3, "temporal_embedding.hour_embed")?;
+        let weekday_x = self
+            .weekday_embed
+            .forward(&col2, "temporal_embedding.weekday_embed")?;
+        let day_x = self
+            .day_embed
+            .forward(&col1, "temporal_embedding.day_embed")?;
+        let month_x = self
+            .month_embed
+            .forward(&col0, "temporal_embedding.month_embed")?;
+        let mut sum = hour_x.add(&weekday_x)?.add(&day_x)?.add(&month_x)?;
+        if let Some(min_emb) = &self.minute_embed {
+            let col4 = x_mark.narrow(2, 4, 1)?.squeeze(2)?;
+            let minute_x = min_emb.forward(&col4, "temporal_embedding.minute_embed")?;
+            sum = sum.add(&minute_x)?;
+        }
+        Ok(sum)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum TemporalEmbeddingKind {
+    TimeFeature(TimeFeatureEmbedding),
+    Temporal(TemporalEmbedding),
+}
+
+impl TemporalEmbeddingKind {
+    pub fn forward(&self, x_mark: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::TimeFeature(tf) => tf.forward(x_mark),
+            Self::Temporal(temp) => temp.forward(x_mark),
+        }
+    }
+}
+
+/// 无位置项数据嵌入（对齐 `Embed.py::DataEmbedding_wo_pos`，仍持有已注册的 `pe` 缓冲区以支持精确重载）。
+#[derive(Clone, Debug)]
+pub struct DataEmbeddingWoPos {
+    pub name: String,
+    pub value_embedding: TokenEmbedding,
+    pub temporal_embedding: TemporalEmbeddingKind,
+    pub pe: Tensor,
+    pub dropout: f32,
+}
+
+impl DataEmbeddingWoPos {
+    pub fn forward(
+        &self,
+        x: &Tensor,
+        x_mark: Option<&Tensor>,
+        opts: &mut ForwardOptions<'_>,
+    ) -> Result<Tensor> {
+        let val = self.value_embedding.forward(x)?;
+        let sum = match x_mark {
+            Some(mark) => val.add(&self.temporal_embedding.forward(mark)?)?,
+            None => val,
+        };
+        let drop_name = format!("{}.dropout", self.name);
+        let out = apply_dropout(
+            &sum,
+            self.dropout,
+            opts.train,
+            &drop_name,
+            opts.replay.as_deref_mut(),
+        )?;
+        let out = if let Some(cap) = opts.capture.as_deref_mut() {
+            cap.record_layer(self.name.clone(), &out)?
+        } else {
+            out
+        };
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Var;
+
+    #[test]
+    fn fixed_embedding_matches_sinusoidal_and_truncates_toward_zero() -> Result<()> {
+        let emb = FixedEmbedding::new(13, 8)?;
+        assert_eq!(emb.weight.dims(), &[13, 8]);
+        let table = emb.weight.to_vec2::<f32>()?;
+        let scale = -((10000.0_f64.ln() as f32) / 8.0_f32);
+        for (pos, row) in table.iter().enumerate() {
+            for idx in 0..4 {
+                let angle = (pos as f32) * (((idx * 2) as f32) * scale).exp();
+                assert!((row[idx * 2] - angle.sin()).abs() < 1e-6);
+                assert!((row[idx * 2 + 1] - angle.cos()).abs() < 1e-6);
+            }
+        }
+
+        // PyTorch `.long()` 向零截断：-0.9 -> 0，2.9 -> 2，12.4 -> 12
+        let idx_f32 = Tensor::from_vec(vec![-0.9_f32, 0.2, 2.9, 12.4], (2, 2), &Device::Cpu)?;
+        let out = emb.forward(&idx_f32)?;
+        assert_eq!(out.dims(), &[2, 2, 8]);
+        let out_v = out.to_vec3::<f32>()?;
+        assert_eq!(out_v[0][0], table[0]);
+        assert_eq!(out_v[0][1], table[0]);
+        assert_eq!(out_v[1][0], table[2]);
+        assert_eq!(out_v[1][1], table[12]);
+
+        // 越界与非有限值必须拒绝
+        for bad in [-1.0_f32, 13.0, f32::NAN, f32::INFINITY] {
+            let t = Tensor::from_vec(vec![bad], (1, 1), &Device::Cpu)?;
+            assert!(emb.forward(&t).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_embedding_is_frozen_and_detached() -> Result<()> {
+        let w_var = Var::from_tensor(&sinusoidal_pe(4, 6)?.squeeze(0)?)?;
+        let emb = FixedEmbedding::from_weight(w_var.as_tensor().clone())?;
+        let idx = Tensor::from_vec(vec![0.0_f32, 3.0], (1, 2), &Device::Cpu)?;
+        let out = emb.forward(&idx)?;
+        let grads = out.sum_all()?.backward()?;
+        assert!(grads.get(w_var.as_tensor()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_embedding_supports_freq_t_and_h_fixed_and_learned() -> Result<()> {
+        let te_t = TemporalEmbedding::new_fixed(8, "t")?;
+        assert!(te_t.minute_embed.is_some());
+        assert_eq!(te_t.hour_embed.weight().dims(), &[24, 8]);
+        assert_eq!(te_t.weekday_embed.weight().dims(), &[7, 8]);
+        assert_eq!(te_t.day_embed.weight().dims(), &[32, 8]);
+        assert_eq!(te_t.month_embed.weight().dims(), &[13, 8]);
+
+        // [month=1, day=2, weekday=3, hour=4, minute=2]
+        let mark_t = Tensor::from_vec(vec![1.7_f32, 2.2, 3.9, 4.1, 2.8], (1, 1, 5), &Device::Cpu)?;
+        let out_t = te_t.forward(&mark_t)?;
+        assert_eq!(out_t.dims(), &[1, 1, 8]);
+
+        let expected = te_t
+            .hour_embed
+            .weight()
+            .narrow(0, 4, 1)?
+            .add(&te_t.weekday_embed.weight().narrow(0, 3, 1)?)?
+            .add(&te_t.day_embed.weight().narrow(0, 2, 1)?)?
+            .add(&te_t.month_embed.weight().narrow(0, 1, 1)?)?
+            .add(
+                &te_t
+                    .minute_embed
+                    .as_ref()
+                    .ok_or_else(|| candle_core::Error::Msg("缺少 minute_embed".into()))?
+                    .weight()
+                    .narrow(0, 2, 1)?,
+            )?
+            .to_vec2::<f32>()?;
+        assert_eq!(out_t.to_vec3::<f32>()?[0][0], expected[0]);
+
+        // freq="h" 忽略 minute_embed，允许 4 列输入
+        let te_h = TemporalEmbedding::new_fixed(8, "h")?;
+        assert!(te_h.minute_embed.is_none());
+        let mark_h = Tensor::from_vec(vec![1.0_f32, 2.0, 3.0, 4.0], (1, 1, 4), &Device::Cpu)?;
+        let out_h = te_h.forward(&mark_h)?;
+        let expected_h = te_h
+            .hour_embed
+            .weight()
+            .narrow(0, 4, 1)?
+            .add(&te_h.weekday_embed.weight().narrow(0, 3, 1)?)?
+            .add(&te_h.day_embed.weight().narrow(0, 2, 1)?)?
+            .add(&te_h.month_embed.weight().narrow(0, 1, 1)?)?
+            .to_vec2::<f32>()?;
+        assert_eq!(out_h.to_vec3::<f32>()?[0][0], expected_h[0]);
+
+        // 可训练 TemporalEmbedding 梯度可回传到各查表权重
+        let w_min = Var::zeros((4, 4), DType::F32, &Device::Cpu)?;
+        let w_hr = Var::zeros((24, 4), DType::F32, &Device::Cpu)?;
+        let w_wd = Var::zeros((7, 4), DType::F32, &Device::Cpu)?;
+        let w_day = Var::zeros((32, 4), DType::F32, &Device::Cpu)?;
+        let w_mon = Var::zeros((13, 4), DType::F32, &Device::Cpu)?;
+        let te_learn = TemporalEmbedding::from_learned_weights(
+            4,
+            "t",
+            Some(w_min.as_tensor().clone()),
+            w_hr.as_tensor().clone(),
+            w_wd.as_tensor().clone(),
+            w_day.as_tensor().clone(),
+            w_mon.as_tensor().clone(),
+        )?;
+        let out_l = te_learn.forward(&mark_t)?;
+        let grads = out_l.sum_all()?.backward()?;
+        assert!(grads.get(w_min.as_tensor()).is_some());
+        assert!(grads.get(w_hr.as_tensor()).is_some());
+        assert!(grads.get(w_wd.as_tensor()).is_some());
+        assert!(grads.get(w_day.as_tensor()).is_some());
+        assert!(grads.get(w_mon.as_tensor()).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn data_embedding_wo_pos_omits_pe_and_supports_fixed_marks() -> Result<()> {
+        let token_w = Tensor::ones((4, 2, 3), DType::F32, &Device::Cpu)?;
+        let pe = sinusoidal_pe(5000, 4)?;
+        let emb = DataEmbeddingWoPos {
+            name: "enc_embedding".to_owned(),
+            value_embedding: TokenEmbedding { weight: token_w },
+            temporal_embedding: TemporalEmbeddingKind::Temporal(TemporalEmbedding::new_fixed(
+                4, "t",
+            )?),
+            pe,
+            dropout: 0.0,
+        };
+        let x = Tensor::zeros((1, 3, 2), DType::F32, &Device::Cpu)?;
+        let mut opts = ForwardOptions::eval();
+        let out_no_mark = emb.forward(&x, None, &mut opts)?;
+        // x 全 0 且无 x_mark 时，因不加 position_embedding.pe，输出应全 0
+        assert!(
+            out_no_mark
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        let mark = Tensor::from_vec(
+            vec![
+                1.0_f32, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 1.0, 1.0, 1.0, 3.0, 3.0, 2.0, 2.0, 2.0,
+            ],
+            (1, 3, 5),
+            &Device::Cpu,
+        )?;
+        let out_with_mark = emb.forward(&x, Some(&mark), &mut opts)?;
+        let expected = emb.temporal_embedding.forward(&mark)?;
+        assert_eq!(out_with_mark.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+        Ok(())
+    }
+}
