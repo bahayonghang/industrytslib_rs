@@ -408,10 +408,8 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
                         .map_err(GraphLfWorldError::from)?,
                 );
                 opt.step(&grads, DAG_ID).map_err(GraphLfWorldError::from)?;
-                first_updated_l2 = Value::Object(
-                    opt.param_l2_map(DAG_ID)
-                        .map_err(GraphLfWorldError::from)?,
-                );
+                first_updated_l2 =
+                    Value::Object(opt.param_l2_map(DAG_ID).map_err(GraphLfWorldError::from)?);
                 let snap = opt.snapshot_map(DAG_ID).map_err(GraphLfWorldError::from)?;
                 key_w = Value::Object(key_weights_json(&snap)?);
                 is_first = false;
@@ -536,7 +534,12 @@ mod tests {
         serde_json::from_slice(&raw).expect("parse evidence json")
     }
 
-    fn lookup_rule(rules_doc: &Value, model_id: &str, field: &str, binding_unit: &str) -> (f64, f64) {
+    fn lookup_rule(
+        rules_doc: &Value,
+        model_id: &str,
+        field: &str,
+        binding_unit: &str,
+    ) -> (f64, f64) {
         let mapped_unit = match binding_unit {
             "sample" | "metric" => "synthetic",
             other => other,
@@ -652,7 +655,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing branch {branch}"));
             let actual = run_branch(branch, &case["inputs"], &ctx)
                 .unwrap_or_else(|e| panic!("DAG branch {branch} failed: {e}"));
-            let expected_obj = case["outputs"].as_object().expect("expected outputs object");
+            let expected_obj = case["outputs"]
+                .as_object()
+                .expect("expected outputs object");
             let actual_obj = actual.as_object().expect("actual outputs object");
             let ek: BTreeSet<&String> = expected_obj.keys().collect();
             let ak: BTreeSet<&String> = actual_obj.keys().collect();
@@ -693,9 +698,10 @@ mod tests {
         use its_models::graph_lf_world::{GraphLfWorldModel, InitSpec};
 
         let ref_doc = load_json("evidence/references/25.json");
-        let mut base_cfg: DagConfig =
-            serde_json::from_value(ref_doc["items"][DAG_ID]["contract"]["inputs"]["config"].clone())
-                .expect("base cfg");
+        let mut base_cfg: DagConfig = serde_json::from_value(
+            ref_doc["items"][DAG_ID]["contract"]["inputs"]["config"].clone(),
+        )
+        .expect("base cfg");
         let spec = InitSpec::default();
         let x = Tensor::ones((2, 12, 3), DType::F32, &Device::Cpu).expect("x");
         let exog = Tensor::zeros((2, 4, 2), DType::F32, &Device::Cpu).expect("exog");

@@ -481,8 +481,13 @@ impl LFCondMambaMoEWorld {
         .map_err(GraphLfWorldError::from)?;
         params.insert(
             "projection.weight".into(),
-            spec.gen_tensor(seed, "projection.weight", &[cfg.c_out, cfg.n_points], origin)
-                .map_err(GraphLfWorldError::from)?,
+            spec.gen_tensor(
+                seed,
+                "projection.weight",
+                &[cfg.c_out, cfg.n_points],
+                origin,
+            )
+            .map_err(GraphLfWorldError::from)?,
         );
         params.insert(
             "projection.bias".into(),
@@ -692,8 +697,9 @@ impl LFCondMambaMoEWorld {
         for (i, gc) in gp_cfgs.into_iter().enumerate() {
             nets.push(load_gp_module(i, gc, params, origin).map_err(GraphLfWorldError::from)?);
         }
-        let mamba_block = load_wave_mamba_block("mamba_block", cfg.n_points, &m_cfg, params, origin)
-            .map_err(GraphLfWorldError::from)?;
+        let mamba_block =
+            load_wave_mamba_block("mamba_block", cfg.n_points, &m_cfg, params, origin)
+                .map_err(GraphLfWorldError::from)?;
         let moe_block = build_moe_block_from_state(
             cfg.n_points,
             cfg.num_experts,
@@ -1011,8 +1017,12 @@ impl LFCondMambaMoEWorld {
             .moe_block
             .forward(&h_mamba, training, routing_probs)
             .map_err(|e| tensor_err(origin, "moe_block", e))?;
-        let main_pred = linear_nd_f32(&moe_out.outputs, &self.projection_w, Some(&self.projection_b))
-            .map_err(|e| tensor_err(origin, "projection", e))?;
+        let main_pred = linear_nd_f32(
+            &moe_out.outputs,
+            &self.projection_w,
+            Some(&self.projection_b),
+        )
+        .map_err(|e| tensor_err(origin, "projection", e))?;
 
         // 10. QualityRiskHead
         let quality_pred = self.quality_head.forward(&pred_out, &lf_context, origin)?;

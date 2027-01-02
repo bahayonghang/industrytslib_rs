@@ -18,7 +18,12 @@ use crate::mamba::{
 
 fn train_tensor_err(field: &str, err: candle_core::Error) -> GraphLfWorldError {
     let _ = err;
-    GraphLfWorldError::new(GraphLfWorldErrorKind::Tensor, field, GCGNET_ID, "张量计算失败")
+    GraphLfWorldError::new(
+        GraphLfWorldErrorKind::Tensor,
+        field,
+        GCGNET_ID,
+        "张量计算失败",
+    )
 }
 
 fn cfg_err(field: &str) -> GraphLfWorldError {
@@ -241,8 +246,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
         Some(&mut draws_const),
     )?;
     draws_const.ensure_exhausted(GCGNET_ID, "draws_const")?;
-    let const_ok =
-        tensor_all_finite(&const_out, GCGNET_ID, "const_output").map_err(GraphLfWorldError::from)?;
+    let const_ok = tensor_all_finite(&const_out, GCGNET_ID, "const_output")
+        .map_err(GraphLfWorldError::from)?;
 
     let (x_perm, exo_perm) = permute_exog_columns(&x, &exo, cfg.series_dim, cfg.enc_in)?;
     let (p_perm, _) =
@@ -271,8 +276,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
 
     // 校验反向可达且未调用的 ffn.{0,3}.* 梯度严格为 0.0
     let mut m_bwd = m.clone();
-    let opt =
-        AdamOptimizer::new(&m.named_parameters(), 1e-3, GCGNET_ID).map_err(GraphLfWorldError::from)?;
+    let opt = AdamOptimizer::new(&m.named_parameters(), 1e-3, GCGNET_ID)
+        .map_err(GraphLfWorldError::from)?;
     let param_vars = opt.params_map();
     m_bwd.rebind_vars(&param_vars)?;
     let x_var = Var::from_tensor(&x).map_err(|e| train_tensor_err("x_var", e))?;
@@ -531,7 +536,8 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let spec = parse_init_spec(inputs, GCGNET_ID)?;
     let seed = require_u64(inputs, "init_seed", GCGNET_ID).map_err(GraphLfWorldError::from)?;
     let values = parse_f64_vec(inputs, "values", GCGNET_ID).map_err(GraphLfWorldError::from)?;
-    let train_end = require_usize(inputs, "train_end", GCGNET_ID).map_err(GraphLfWorldError::from)?;
+    let train_end =
+        require_usize(inputs, "train_end", GCGNET_ID).map_err(GraphLfWorldError::from)?;
     let train_idx =
         parse_usize_vec(inputs, "train_idx", GCGNET_ID).map_err(GraphLfWorldError::from)?;
     let val_idx = parse_usize_vec(inputs, "val_idx", GCGNET_ID).map_err(GraphLfWorldError::from)?;
@@ -630,7 +636,9 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let mut val_rmses = Vec::with_capacity(epochs);
     let mut best_rmse = f64::INFINITY;
     let mut selected_epoch = 1usize;
-    let mut best_params = opt.snapshot_map(GCGNET_ID).map_err(GraphLfWorldError::from)?;
+    let mut best_params = opt
+        .snapshot_map(GCGNET_ID)
+        .map_err(GraphLfWorldError::from)?;
     let mut step = 0usize;
 
     let endo_num = cfg.series_dim;
@@ -664,8 +672,7 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
             )?;
             replay.ensure_exhausted(GCGNET_ID, "step_draws")?;
 
-            let main_loss =
-                mse_loss(&pred, &b_endo, GCGNET_ID).map_err(GraphLfWorldError::from)?;
+            let main_loss = mse_loss(&pred, &b_endo, GCGNET_ID).map_err(GraphLfWorldError::from)?;
             let loss = main_loss
                 .add(&aux)
                 .map_err(|e| train_tensor_err("total_loss", e))?;
@@ -696,13 +703,16 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
                         .map_err(GraphLfWorldError::from)?,
                 );
             }
-            opt.step(&grads, GCGNET_ID).map_err(GraphLfWorldError::from)?;
+            opt.step(&grads, GCGNET_ID)
+                .map_err(GraphLfWorldError::from)?;
             if step == 0 {
                 first_updated_l2 = Value::Object(
                     opt.param_l2_map(GCGNET_ID)
                         .map_err(GraphLfWorldError::from)?,
                 );
-                let snap = opt.snapshot_map(GCGNET_ID).map_err(GraphLfWorldError::from)?;
+                let snap = opt
+                    .snapshot_map(GCGNET_ID)
+                    .map_err(GraphLfWorldError::from)?;
                 key_updated = Value::Object(key_weights_for(&snap)?);
             }
             batch_main_losses.push(main_val);
@@ -714,7 +724,9 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
         let (vx, vy) =
             batch_from_windows(&xs, &ys, &val_idx, cfg.seq_len, cfg.pred_len, cfg.enc_in)?;
         let (v_exo, v_endo) = split_future_targets(&vy, endo_num, exog_num)?;
-        let snap = opt.snapshot_map(GCGNET_ID).map_err(GraphLfWorldError::from)?;
+        let snap = opt
+            .snapshot_map(GCGNET_ID)
+            .map_err(GraphLfWorldError::from)?;
         cur_model.rebind_vars(&snap)?;
         let mut val_replay = NoiseReplay::from_draws(val_draws[epoch - 1].clone());
         let (vp, _) = cur_model.forward_with_noise(
@@ -744,18 +756,12 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     }
 
     let best_model = GcgNet::from_named(cfg.clone(), &best_params, Some(&bufs))?;
-    let (tx, ty) =
-        batch_from_windows(&xs, &ys, &test_idx, cfg.seq_len, cfg.pred_len, cfg.enc_in)?;
+    let (tx, ty) = batch_from_windows(&xs, &ys, &test_idx, cfg.seq_len, cfg.pred_len, cfg.enc_in)?;
     let (t_exo, t_endo) = split_future_targets(&ty, endo_num, exog_num)?;
 
     let mut test_replay = NoiseReplay::from_draws(test_draws.clone());
-    let (tp, _) = best_model.forward_with_noise(
-        &tx,
-        t_exo.as_ref(),
-        None,
-        false,
-        Some(&mut test_replay),
-    )?;
+    let (tp, _) =
+        best_model.forward_with_noise(&tx, t_exo.as_ref(), None, false, Some(&mut test_replay))?;
     test_replay.ensure_exhausted(GCGNET_ID, "test_draws")?;
     let tp_s = tp
         .affine(scale, mean)
@@ -769,13 +775,8 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
     let blob = best_model.encode_safetensors()?;
     let reloaded = GcgNet::decode_from_safetensors(cfg.clone(), &blob)?;
     let mut reload_replay = NoiseReplay::from_draws(test_draws);
-    let (rtp, _) = reloaded.forward_with_noise(
-        &tx,
-        t_exo.as_ref(),
-        None,
-        false,
-        Some(&mut reload_replay),
-    )?;
+    let (rtp, _) =
+        reloaded.forward_with_noise(&tx, t_exo.as_ref(), None, false, Some(&mut reload_replay))?;
     reload_replay.ensure_exhausted(GCGNET_ID, "reload_draws")?;
     let rtp_s = rtp
         .affine(scale, mean)
@@ -916,14 +917,12 @@ mod tests {
 
     #[test]
     fn gcgnet_all_five_frozen_branches_match_reference_and_rules() {
-        let reference: Value = serde_json::from_str(include_str!(
-            "../../../../evidence/references/25.json"
-        ))
-        .expect("解析 evidence/references/25.json 失败");
-        let rules: Value = serde_json::from_str(include_str!(
-            "../../../../evidence/rules/4.0.1-cpu-8.json"
-        ))
-        .expect("解析 evidence/rules/4.0.1-cpu-8.json 失败");
+        let reference: Value =
+            serde_json::from_str(include_str!("../../../../evidence/references/25.json"))
+                .expect("解析 evidence/references/25.json 失败");
+        let rules: Value =
+            serde_json::from_str(include_str!("../../../../evidence/rules/4.0.1-cpu-8.json"))
+                .expect("解析 evidence/rules/4.0.1-cpu-8.json 失败");
 
         let exact_set: BTreeSet<&str> = rules["exact"]
             .as_array()

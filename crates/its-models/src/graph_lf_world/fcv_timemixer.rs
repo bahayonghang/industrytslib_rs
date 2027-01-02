@@ -381,13 +381,19 @@ impl FutureCvAdapterTimeMixer {
     pub fn expected_param_keys(
         cfg: &FutureCvAdapterTimeMixerConfig,
     ) -> Result<BTreeSet<String>, GraphLfWorldError> {
-        Ok(Self::param_specs(cfg)?.into_iter().map(|(k, _)| k).collect())
+        Ok(Self::param_specs(cfg)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
     }
 
     pub fn expected_buffer_keys(
         cfg: &FutureCvAdapterTimeMixerConfig,
     ) -> Result<BTreeSet<String>, GraphLfWorldError> {
-        Ok(Self::buffer_specs(cfg)?.into_iter().map(|(k, _)| k).collect())
+        Ok(Self::buffer_specs(cfg)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
     }
 
     /// 按确定性 `InitSpec` 与 `seed` 初始化全部可训练参数，并构造冻结缓冲区。
@@ -681,25 +687,29 @@ impl FutureCvAdapterTimeMixer {
         let future_pad = if pad_steps > 0 {
             let zeros = Tensor::zeros((bh, pad_steps, ff), DType::F32, &Device::Cpu)
                 .map_err(|e| tensor_err(origin, "future_cv", e))?;
-            Tensor::cat(&[&zeros, future_cv], 1)
-                .map_err(|e| tensor_err(origin, "future_cv", e))?
+            Tensor::cat(&[&zeros, future_cv], 1).map_err(|e| tensor_err(origin, "future_cv", e))?
         } else {
             future_cv.clone()
         };
-        let x_enc = Tensor::cat(&[x_hist, &future_pad], 2)
-            .map_err(|e| tensor_err(origin, "x_enc", e))?;
-        let x_mark_enc = Tensor::zeros((bh, self.config.seq_len, TIME_MARK_COLS), DType::F32, &Device::Cpu)
-            .map_err(|e| tensor_err(origin, "x_mark_enc", e))?;
+        let x_enc =
+            Tensor::cat(&[x_hist, &future_pad], 2).map_err(|e| tensor_err(origin, "x_enc", e))?;
+        let x_mark_enc = Tensor::zeros(
+            (bh, self.config.seq_len, TIME_MARK_COLS),
+            DType::F32,
+            &Device::Cpu,
+        )
+        .map_err(|e| tensor_err(origin, "x_mark_enc", e))?;
         Ok((x_enc, x_mark_enc, pad_steps))
     }
 
     /// 执行世界模型前向：`y_baseline` 与 `y_history` 仅保留接口兼容且严格不参与计算。
-    pub fn forward(&self, inputs: &FutureCvInputs<'_>) -> Result<FutureCvOutput, GraphLfWorldError> {
+    pub fn forward(
+        &self,
+        inputs: &FutureCvInputs<'_>,
+    ) -> Result<FutureCvOutput, GraphLfWorldError> {
         let origin = FUTURE_CV_ADAPTER_TIMEMIXER_ID;
         let (x_enc, x_mark_enc, _) = self.build_inner_inputs(inputs.x_hist, inputs.future_cv)?;
-        let batch = x_enc
-            .dim(0)
-            .map_err(|e| tensor_err(origin, "x_enc", e))?;
+        let batch = x_enc.dim(0).map_err(|e| tensor_err(origin, "x_enc", e))?;
         check_finite_f32(inputs.quality_ctx, origin, "quality_ctx")?;
         let (qb, qd) = inputs
             .quality_ctx

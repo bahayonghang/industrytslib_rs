@@ -227,7 +227,11 @@ impl CustomOp1 for SafeL2NormLastDimOp {
         "safe_l2_norm_last_dim"
     }
 
-    fn cpu_fwd(&self, storage: &CpuStorage, layout: &Layout) -> candle_core::Result<(CpuStorage, Shape)> {
+    fn cpu_fwd(
+        &self,
+        storage: &CpuStorage,
+        layout: &Layout,
+    ) -> candle_core::Result<(CpuStorage, Shape)> {
         let vals = storage.as_slice::<f32>()?;
         if !layout.is_contiguous() {
             candle_core::bail!("safe_l2_norm_last_dim 需要连续输入张量");
@@ -270,7 +274,11 @@ impl CustomOp1 for SafeL2NormLastDimOp {
         let rows: usize = dims[..dims.len() - 1].iter().product();
         let x = arg.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
         let r = res.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
-        let g = grad_res.detach().contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+        let g = grad_res
+            .detach()
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         if x.len() != rows * last || r.len() != rows || g.len() != rows {
             candle_core::bail!("safe_l2_norm_last_dim 反向传播张量元素数不匹配");
         }
@@ -549,8 +557,8 @@ impl GatLayer {
             .and_then(|t| t.broadcast_as((batch, nodes, nodes, out_dim)))
             .and_then(|t| t.contiguous())
             .map_err(|e| tensor_err(GTFTS_ID, "gat_right", e))?;
-        let pair = Tensor::cat(&[&left, &right], 3)
-            .map_err(|e| tensor_err(GTFTS_ID, "gat_pair", e))?;
+        let pair =
+            Tensor::cat(&[&left, &right], 3).map_err(|e| tensor_err(GTFTS_ID, "gat_pair", e))?;
         let score = linear_nd_f32(&pair, &self.attn_w, Some(&self.attn_b))
             .and_then(|t| t.squeeze(3))
             .map_err(|e| tensor_err(GTFTS_ID, "gat_score", e))?;
@@ -904,7 +912,10 @@ impl Gtfts {
                 .and_then(|fc| fc.add(&i_gate.mul(&g_gate)?))
                 .map_err(|e| tensor_err(GTFTS_ID, "lstm_c", e))?;
             h = o_gate
-                .mul(&c.tanh().map_err(|e| tensor_err(GTFTS_ID, "lstm_ctanh", e))?)
+                .mul(
+                    &c.tanh()
+                        .map_err(|e| tensor_err(GTFTS_ID, "lstm_ctanh", e))?,
+                )
                 .map_err(|e| tensor_err(GTFTS_ID, "lstm_h", e))?;
             steps.push(h.clone());
         }
@@ -1011,25 +1022,13 @@ impl GraphLfWorldModel for Gtfts {
     fn named_parameters(&self) -> NamedTensors {
         let mut out = NamedTensors::new();
         for (prefix, mg) in [("time_gat", &self.time_gat), ("freq_gat", &self.freq_gat)] {
-            out.insert(
-                format!("{prefix}.gat1.proj.weight"),
-                mg.gat1.proj_w.clone(),
-            );
+            out.insert(format!("{prefix}.gat1.proj.weight"), mg.gat1.proj_w.clone());
             out.insert(format!("{prefix}.gat1.proj.bias"), mg.gat1.proj_b.clone());
-            out.insert(
-                format!("{prefix}.gat1.attn.weight"),
-                mg.gat1.attn_w.clone(),
-            );
+            out.insert(format!("{prefix}.gat1.attn.weight"), mg.gat1.attn_w.clone());
             out.insert(format!("{prefix}.gat1.attn.bias"), mg.gat1.attn_b.clone());
-            out.insert(
-                format!("{prefix}.gat2.proj.weight"),
-                mg.gat2.proj_w.clone(),
-            );
+            out.insert(format!("{prefix}.gat2.proj.weight"), mg.gat2.proj_w.clone());
             out.insert(format!("{prefix}.gat2.proj.bias"), mg.gat2.proj_b.clone());
-            out.insert(
-                format!("{prefix}.gat2.attn.weight"),
-                mg.gat2.attn_w.clone(),
-            );
+            out.insert(format!("{prefix}.gat2.attn.weight"), mg.gat2.attn_w.clone());
             out.insert(format!("{prefix}.gat2.attn.bias"), mg.gat2.attn_b.clone());
         }
         out.insert("fusion.fc1.weight".into(), self.fusion.fc1_w.clone());

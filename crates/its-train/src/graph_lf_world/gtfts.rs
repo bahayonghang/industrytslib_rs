@@ -27,7 +27,12 @@ const GTFTS_KEY_WEIGHTS: [&str; 4] = [
 ];
 
 fn cfg_err(field: &str, reason: &str) -> GraphLfWorldError {
-    GraphLfWorldError::new(GraphLfWorldErrorKind::InvalidConfig, field, GTFTS_ID, reason)
+    GraphLfWorldError::new(
+        GraphLfWorldErrorKind::InvalidConfig,
+        field,
+        GTFTS_ID,
+        reason,
+    )
 }
 
 fn input_err(field: &str, reason: &str) -> GraphLfWorldError {
@@ -131,8 +136,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     let ones_x = x
         .ones_like()
         .map_err(|e| glw_c_err(GTFTS_ID, "ones_x", e))?;
-    let (eval_pred_yf, _) =
-        m.forward(&x, None, Some(&ones_x), None, Some(&y_future), false)?;
+    let (eval_pred_yf, _) = m.forward(&x, None, Some(&ones_x), None, Some(&y_future), false)?;
     let eval_ignores = max_abs_diff_f64(&eval_pred, &eval_pred_yf, "eval_ignores")? == 0.0;
     let adj_bin = is_binary_01(&adj, "adjacency")?;
     let const_graph_finite =
@@ -142,9 +146,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     let const_all_finite =
         tensor_all_finite(&const_out, GTFTS_ID, "const_out").map_err(GraphLfWorldError::from)?;
 
-    let ch = x
-        .dim(2)
-        .map_err(|e| glw_c_err(GTFTS_ID, "x_channels", e))?;
+    let ch = x.dim(2).map_err(|e| glw_c_err(GTFTS_ID, "x_channels", e))?;
     if ch < 3 {
         return Err(input_err("x", "节点置换校验需要至少 3 个通道"));
     }
@@ -198,8 +200,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
     };
 
     let x_var = Var::from_tensor(&x).map_err(|e| glw_c_err(GTFTS_ID, "x_var", e))?;
-    let (p_b, a_b_opt) =
-        m.forward(x_var.as_tensor(), None, None, None, Some(&y_future), true)?;
+    let (p_b, a_b_opt) = m.forward(x_var.as_tensor(), None, None, None, Some(&y_future), true)?;
     let a_b = a_b_opt.ok_or_else(|| input_err("y_future", "训练态应返回辅助损失"))?;
     let bwd_grads = p_b
         .sum_all()
@@ -216,7 +217,8 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldE
 
     let mut cfg_high = cfg.clone();
     cfg_high.n_fft = 16;
-    let invalid_nfft_high_error = expect_invalid_config(cfg_high, &spec, seed, "invalid_nfft_high")?;
+    let invalid_nfft_high_error =
+        expect_invalid_config(cfg_high, &spec, seed, "invalid_nfft_high")?;
 
     let mut cfg_low = cfg.clone();
     cfg_low.n_fft = 2;
@@ -426,8 +428,8 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
             batch_losses.push(l_val);
 
             if is_first {
-                first_pred =
-                    tensor_to_json(&pred, GTFTS_ID, "first_pred").map_err(GraphLfWorldError::from)?;
+                first_pred = tensor_to_json(&pred, GTFTS_ID, "first_pred")
+                    .map_err(GraphLfWorldError::from)?;
                 if let Some(v) = &bx_var {
                     let g = grads.get(v.as_tensor()).ok_or_else(|| {
                         GraphLfWorldError::new(
@@ -473,8 +475,7 @@ fn run_train(inputs: &Value, ctx: &RunContext) -> Result<Value, GraphLfWorldErro
         let vp = vp_norm
             .affine(scale, mean)
             .map_err(|e| glw_c_err(GTFTS_ID, "vp", e))?;
-        let (vmae, vrmse) =
-            mae_rmse_f64(&vp, &vy, GTFTS_ID).map_err(GraphLfWorldError::from)?;
+        let (vmae, vrmse) = mae_rmse_f64(&vp, &vy, GTFTS_ID).map_err(GraphLfWorldError::from)?;
         val_maes.push(vmae);
         val_rmses.push(vrmse);
         if vrmse < best_rmse {
@@ -574,7 +575,12 @@ mod tests {
         serde_json::from_slice(&raw).expect("parse evidence json")
     }
 
-    fn lookup_rule(rules_doc: &Value, model_id: &str, field: &str, binding_unit: &str) -> (f64, f64) {
+    fn lookup_rule(
+        rules_doc: &Value,
+        model_id: &str,
+        field: &str,
+        binding_unit: &str,
+    ) -> (f64, f64) {
         let mapped_unit = match binding_unit {
             "sample" | "metric" => "synthetic",
             other => other,
@@ -681,9 +687,7 @@ mod tests {
         let bindings = rules_doc["tickets"]["25"]["bindings"][GTFTS_ID]
             .as_object()
             .expect("GTFTS bindings");
-        let model_cases = ref_doc["items"][GTFTS_ID]
-            .as_object()
-            .expect("GTFTS cases");
+        let model_cases = ref_doc["items"][GTFTS_ID].as_object().expect("GTFTS cases");
         let ctx = RunContext::new(256 << 20, None);
 
         for branch in ["contract", "train_401", "train_402", "train_403"] {
@@ -692,7 +696,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing branch {branch}"));
             let actual = run_branch(branch, &case["inputs"], &ctx)
                 .unwrap_or_else(|e| panic!("GTFTS branch {branch} failed: {e}"));
-            let expected_obj = case["outputs"].as_object().expect("expected outputs object");
+            let expected_obj = case["outputs"]
+                .as_object()
+                .expect("expected outputs object");
             let actual_obj = actual.as_object().expect("actual outputs object");
             let ek: BTreeSet<&String> = expected_obj.keys().collect();
             let ak: BTreeSet<&String> = actual_obj.keys().collect();

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::graph_lf_world::{
-    GCGNET_ID, GraphLfWorldError, GraphLfWorldErrorKind, GraphLfWorldModel, InitSpec,
-    NamedTensors, check_dropout_zero, check_exact_keys, check_finite_f32, require_f32, tensor_err,
+    GCGNET_ID, GraphLfWorldError, GraphLfWorldErrorKind, GraphLfWorldModel, InitSpec, NamedTensors,
+    check_dropout_zero, check_exact_keys, check_finite_f32, require_f32, tensor_err,
 };
 use crate::multiscale_mamba::package::{
     decode_multiscale_mamba_safetensors, encode_multiscale_mamba_safetensors,
@@ -252,11 +252,7 @@ impl NoiseReplay {
         self.remaining() == 0
     }
 
-    pub fn ensure_exhausted(
-        &self,
-        origin: &str,
-        field: &str,
-    ) -> Result<(), GraphLfWorldError> {
+    pub fn ensure_exhausted(&self, origin: &str, field: &str) -> Result<(), GraphLfWorldError> {
         if !self.is_exhausted() {
             return Err(GraphLfWorldError::new(
                 GraphLfWorldErrorKind::InvalidInput,
@@ -310,7 +306,8 @@ struct LinearLayer {
 
 impl LinearLayer {
     fn forward(&self, x: &Tensor, field: &str) -> Result<Tensor, GraphLfWorldError> {
-        linear_nd_f32(x, &self.weight, self.bias.as_ref()).map_err(|e| tensor_err(GCGNET_ID, field, e))
+        linear_nd_f32(x, &self.weight, self.bias.as_ref())
+            .map_err(|e| tensor_err(GCGNET_ID, field, e))
     }
 }
 
@@ -443,7 +440,10 @@ impl VaeLayer {
             .map_err(|e| tensor_err(GCGNET_ID, "vae.std", e))?;
         let eps = noise.next_like(std.dims(), GCGNET_ID, noise_field)?;
         let z = mu
-            .add(&eps.mul(&std).map_err(|e| tensor_err(GCGNET_ID, "vae.eps_std", e))?)
+            .add(
+                &eps.mul(&std)
+                    .map_err(|e| tensor_err(GCGNET_ID, "vae.eps_std", e))?,
+            )
             .map_err(|e| tensor_err(GCGNET_ID, "vae.reparam", e))?;
         let d0 = self
             .dec0
@@ -907,9 +907,7 @@ struct GcnLayer {
 
 impl GcnLayer {
     fn forward(&self, adj: &Tensor, x: &Tensor) -> Result<Tensor, GraphLfWorldError> {
-        let (b, n, d_model) = x
-            .dims3()
-            .map_err(|e| tensor_err(GCGNET_ID, "gcn.x", e))?;
+        let (b, n, d_model) = x.dims3().map_err(|e| tensor_err(GCGNET_ID, "gcn.x", e))?;
         let d_head = d_model / self.n_heads;
         let x_proj = self
             .proj
@@ -941,9 +939,7 @@ impl GcnStackLayer {
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward(adj, &h)?;
             if i < last_idx {
-                h = h
-                    .relu()
-                    .map_err(|e| tensor_err(GCGNET_ID, "gcn.relu", e))?;
+                h = h.relu().map_err(|e| tensor_err(GCGNET_ID, "gcn.relu", e))?;
             }
         }
         Ok(h)
@@ -1021,7 +1017,12 @@ fn param_specs(cfg: &GcgNetConfig) -> Vec<(String, Vec<usize>)> {
         }
     };
 
-    push_linear("patch_embedding.value_embedding", d_model, cfg.patch_len, false);
+    push_linear(
+        "patch_embedding.value_embedding",
+        d_model,
+        cfg.patch_len,
+        false,
+    );
 
     // VAE
     push_linear("vae.encoder.0", d_ff, d_model * input_patch_num, true);
@@ -1089,7 +1090,12 @@ fn param_specs(cfg: &GcgNetConfig) -> Vec<(String, Vec<usize>)> {
     );
 
     // Sparsifier
-    push_linear("sparsifier.mask_moe.gate", MOE_NUM_EXPERTS, nodes_num, false);
+    push_linear(
+        "sparsifier.mask_moe.gate",
+        MOE_NUM_EXPERTS,
+        nodes_num,
+        false,
+    );
     push_linear(
         "sparsifier.mask_moe.noise",
         MOE_NUM_EXPERTS,
@@ -1157,9 +1163,21 @@ fn load_vae(
     latent_dim: usize,
 ) -> Result<VaeLayer, GraphLfWorldError> {
     Ok(VaeLayer {
-        enc0: load_linear(params, &format!("{prefix}.encoder.0"), d_ff, input_len, true)?,
+        enc0: load_linear(
+            params,
+            &format!("{prefix}.encoder.0"),
+            d_ff,
+            input_len,
+            true,
+        )?,
         enc2: load_linear(params, &format!("{prefix}.encoder.2"), d_model, d_ff, true)?,
-        fc_mu: load_linear(params, &format!("{prefix}.fc_mu"), latent_dim, d_model, true)?,
+        fc_mu: load_linear(
+            params,
+            &format!("{prefix}.fc_mu"),
+            latent_dim,
+            d_model,
+            true,
+        )?,
         fc_logvar: load_linear(
             params,
             &format!("{prefix}.fc_logvar"),
@@ -1167,9 +1185,21 @@ fn load_vae(
             d_model,
             true,
         )?,
-        dec0: load_linear(params, &format!("{prefix}.decoder.0"), d_model, latent_dim, true)?,
+        dec0: load_linear(
+            params,
+            &format!("{prefix}.decoder.0"),
+            d_model,
+            latent_dim,
+            true,
+        )?,
         dec2: load_linear(params, &format!("{prefix}.decoder.2"), d_ff, d_model, true)?,
-        dec4: load_linear(params, &format!("{prefix}.decoder.4"), output_len, d_ff, true)?,
+        dec4: load_linear(
+            params,
+            &format!("{prefix}.decoder.4"),
+            output_len,
+            d_ff,
+            true,
+        )?,
     })
 }
 
@@ -1183,7 +1213,11 @@ fn insert_vae(prefix: &str, vae: &VaeLayer, out: &mut NamedTensors) {
     insert_linear(&format!("{prefix}.decoder.4"), &vae.dec4, out);
 }
 
-fn kl_divergence_loss(mu: &Tensor, logvar: &Tensor, field: &str) -> Result<Tensor, GraphLfWorldError> {
+fn kl_divergence_loss(
+    mu: &Tensor,
+    logvar: &Tensor,
+    field: &str,
+) -> Result<Tensor, GraphLfWorldError> {
     logvar
         .affine(1.0, 1.0)
         .and_then(|t| t.sub(&mu.sqr()?))
@@ -1232,7 +1266,12 @@ impl GcgNet {
             Some(buf) => {
                 let expected_bufs = Self::expected_buffer_keys();
                 check_exact_keys(buf, &expected_bufs, GCGNET_ID, "缓冲区")?;
-                require_f32(buf, PE_BUFFER_KEY, &[1, PE_MAX_LEN, config.d_model], GCGNET_ID)?
+                require_f32(
+                    buf,
+                    PE_BUFFER_KEY,
+                    &[1, PE_MAX_LEN, config.d_model],
+                    GCGNET_ID,
+                )?
             }
             None => sinusoidal_pe(PE_MAX_LEN, config.d_model)
                 .map_err(|e| tensor_err(GCGNET_ID, PE_BUFFER_KEY, e))?,
@@ -1352,13 +1391,7 @@ impl GcgNet {
 
         let head = FlattenHeadLayer {
             linear: load_linear(params, "head.linear", endo_num, var_num, true)?,
-            mlp0: load_linear(
-                params,
-                "head.mlp.0",
-                d_ff,
-                d_model * total_patch_num,
-                true,
-            )?,
+            mlp0: load_linear(params, "head.mlp.0", d_ff, d_model * total_patch_num, true)?,
             mlp3: load_linear(params, "head.mlp.3", config.pred_len, d_ff, true)?,
         };
 
@@ -1472,12 +1505,8 @@ impl GcgNet {
     pub fn gcn_forward(&self, adj: &Tensor, x: &Tensor) -> Result<Tensor, GraphLfWorldError> {
         check_finite_f32(adj, GCGNET_ID, "adj")?;
         check_finite_f32(x, GCGNET_ID, "node_in")?;
-        let (ab, ah, an1, an2) = adj
-            .dims4()
-            .map_err(|e| tensor_err(GCGNET_ID, "adj", e))?;
-        let (xb, xn, xd) = x
-            .dims3()
-            .map_err(|e| tensor_err(GCGNET_ID, "node_in", e))?;
+        let (ab, ah, an1, an2) = adj.dims4().map_err(|e| tensor_err(GCGNET_ID, "adj", e))?;
+        let (xb, xn, xd) = x.dims3().map_err(|e| tensor_err(GCGNET_ID, "node_in", e))?;
         if ab != xb
             || ah != self.config.n_heads
             || an1 != an2
@@ -1572,9 +1601,7 @@ impl GcgNet {
 
         let mut exog_fut = match exog_future {
             Some(t) => {
-                let (eb, el, ec) = t
-                    .dims3()
-                    .map_err(|e| tensor_err(GCGNET_ID, "x_dec", e))?;
+                let (eb, el, ec) = t.dims3().map_err(|e| tensor_err(GCGNET_ID, "x_dec", e))?;
                 if eb != b || el < pred_len || ec != exog_num {
                     return Err(GraphLfWorldError::new(
                         GraphLfWorldErrorKind::InvalidInput,
@@ -1651,9 +1678,7 @@ impl GcgNet {
                 .broadcast_sub(&endo_means)
                 .and_then(|t| t.broadcast_div(&endo_stdev))
                 .map_err(|e| tensor_err(GCGNET_ID, "norm.endo_hist", e))?;
-            if training
-                && let Some(ef) = endo_fut.take()
-            {
+            if training && let Some(ef) = endo_fut.take() {
                 endo_fut = Some(
                     ef.broadcast_sub(&endo_means)
                         .and_then(|t| t.broadcast_div(&endo_stdev))
@@ -1711,8 +1736,7 @@ impl GcgNet {
             .reshape((b, var_num, input_patch_num * d_model))
             .map_err(|e| tensor_err(GCGNET_ID, "patch_history.reshape", e))?;
 
-        let (predict_future, mu, logvar) =
-            self.vae.forward(&patch_history, noise, "vae.noise")?;
+        let (predict_future, mu, logvar) = self.vae.forward(&patch_history, noise, "vae.noise")?;
         let kl_loss = kl_divergence_loss(&mu, &logvar, "kl_loss")?;
 
         let predict_full = match (&exog_fut, self.config.use_future_exog) {

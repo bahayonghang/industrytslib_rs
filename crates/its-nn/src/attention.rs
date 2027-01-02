@@ -890,7 +890,11 @@ pub const TEMPORAL_WEEKDAY_SIZE: usize = 7;
 pub const TEMPORAL_DAY_SIZE: usize = 32;
 pub const TEMPORAL_MONTH_SIZE: usize = 13;
 
-fn check_embedding_weight(weight: &Tensor, expected: Option<(usize, usize)>, field: &str) -> Result<(usize, usize)> {
+fn check_embedding_weight(
+    weight: &Tensor,
+    expected: Option<(usize, usize)>,
+    field: &str,
+) -> Result<(usize, usize)> {
     if weight.dtype() != DType::F32 || !weight.device().is_cpu() {
         candle_core::bail!("{field} 权重须为 CPU float32")
     }
@@ -908,7 +912,12 @@ fn check_embedding_weight(weight: &Tensor, expected: Option<(usize, usize)>, fie
 }
 
 /// 按 PyTorch `x.long()` 向零截断语义执行嵌入表查表；`detach=true` 时阻断表权重梯度。
-fn embedding_lookup(weight: &Tensor, indices: &Tensor, detach: bool, field: &str) -> Result<Tensor> {
+fn embedding_lookup(
+    weight: &Tensor,
+    indices: &Tensor,
+    detach: bool,
+    field: &str,
+) -> Result<Tensor> {
     if weight.dtype() != DType::F32 || !weight.device().is_cpu() {
         candle_core::bail!("{field} 嵌入权重须为 CPU float32")
     }
