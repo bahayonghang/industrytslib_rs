@@ -2472,7 +2472,11 @@ def _train_lf_world(name: str, cfg: dict, values: list[float], seed: int, *, use
 
     model = _build_model(name, cfg, seed)
     init_sha = _weights_sha256(model)
-    opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=_LR)
+    # 三个 LFCond* 世界模型共用的 QualityRiskHead（cumsum 后去均值使首增量解析梯度恒为 0）与
+    # LFCondPatchTSTWorld 中紧接 BatchNorm1d 的 norm2.bias 存在解析零梯度；参照 #23（45cf5fa）与
+    # #27（4ef3e65）先例，在 _train_lf_world 显式冻结 adam_eps=1e-5 消除 f32 舍入噪声放大，不改模型与容差。
+    adam_eps = 1e-5
+    opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=_LR, eps=adam_eps)
     batch_losses, batch_main_losses, batch_qual_losses = [], [], []
     step_rps, val_rps = [], []
     first_mp = first_md = first_qp = first_grad_l2 = first_updated_l2 = input_grad = lf_grad = key_w = None
@@ -2629,6 +2633,7 @@ def _train_lf_world(name: str, cfg: dict, values: list[float], seed: int, *, use
         'batch_size': _BATCH,
         'epochs': _EPOCHS,
         'lr': _LR,
+        'adam_eps': adam_eps,
         'optimizer': 'adam',
         'init_seed': seed,
         'init_spec': INIT_SPEC,
