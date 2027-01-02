@@ -24,20 +24,18 @@ class Cpu8CasebookTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 self.assertIn(node.module.split('.')[0], STDLIB)
 
-    def test_version_and_pending_manifest(self):
-        from evidence import ROOT, load
+    def test_version_and_approved_manifest(self):
+        from evidence import ROOT, _approved_at, load
 
         self.assertEqual(casebook_cpu8.VERSION, '4.0.1-cpu-8')
-        self.assertIsNone(casebook_cpu8.APPROVAL)
+        self.assertIsNotNone(casebook_cpu8.APPROVAL)
         self.assertEqual(set(casebook_cpu8.GENERATORS), {25})
         self.assertEqual(len(casebook_cpu8.IDS[25]), 8)
-        rule_path = ROOT / 'evidence/rules/4.0.1-cpu-8.json'
-        if not rule_path.exists():
-            self.skipTest('规则表尚未冻结落盘')
-        book = load(rule_path)
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-8.json')
         self.assertEqual(book['version'], '4.0.1-cpu-8')
         self.assertEqual(set(book['tickets']), {'25'})
-        self.assertIsNone(book['approval'])
+        self.assertEqual(book['approval'], casebook_cpu8.APPROVAL)
+        self.assertIsNotNone(_approved_at(book))
         synth_cases = book['tickets']['25']['references']['synthetic']['cases']
         yq_cases = book['tickets']['25']['references']['yangquan']['cases']
         self.assertEqual(set(synth_cases), set(casebook_cpu8.IDS[25]))
