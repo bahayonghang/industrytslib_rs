@@ -17,6 +17,7 @@ from ._native import (
     capabilities,
     run,
 )
+from . import cpu8
 from . import opt
 from .cpu2 import (
     run_attention,
@@ -43,6 +44,9 @@ from .cpu6 import (
 from .cpu7 import (
     run_multiscale_mamba,
 )
+from .cpu8 import (
+    run_graph_lf_world,
+)
 from .dataset import Dataset, DatasetBatch, DatasetPartition
 from .dlinear import DLinear
 from .preprocess import Preprocessor, preprocess
@@ -53,7 +57,7 @@ __all__ = [
     'DataSourceError', 'Dataset', 'DatasetBatch', 'DatasetPartition', 'DeviceError',
     'DLinear', 'IndustryTSError', 'ModelError', 'NumericalError', 'Preprocessor',
     'OptimizationError', 'ResourceError', 'Ridge', 'ShapeError', 'TimeoutError',
-    'capabilities', 'opt', 'preprocess', 'run',
-    'run_attention', 'run_conv', 'run_ensemble', 'run_frequency', 'run_fusion', 'run_future_cv', 'run_mamba', 'run_monitoring', 'run_multiscale_mamba',
+    'capabilities', 'cpu8', 'opt', 'preprocess', 'run',
+    'run_attention', 'run_conv', 'run_ensemble', 'run_frequency', 'run_fusion', 'run_future_cv', 'run_graph_lf_world', 'run_mamba', 'run_monitoring', 'run_multiscale_mamba',
     'run_pg_moead', 'run_recurrent', 'run_regression', 'run_trajectory',
 ]
