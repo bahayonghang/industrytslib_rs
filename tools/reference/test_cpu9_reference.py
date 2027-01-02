@@ -249,6 +249,106 @@ class Cpu9CasebookTest(unittest.TestCase):
         self.assertTrue(mc_ma['cross_attn_grad_nonzero'])
         self.assertGreater(mc_ma['mamba_vs_gru_diff'], 1e-4)
 
+    def test_cpu9_expected_records_and_evaluator(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, load
+        from native import CPU9_TICKETS, TICKETS, evaluate, expected_records, workload
+
+        self.assertIn(26, CPU9_TICKETS)
+        self.assertIn(26, TICKETS)
+        ticket = CPU9_TICKETS[26]
+        self.assertEqual(len(ticket.ids), 7)
+        self.assertEqual(ticket.ids, casebook_cpu9.IDS[26])
+        self.assertEqual(ticket.package, 'its-train')
+        self.assertEqual(ticket.example, 'future_cv_world_reference')
+        self.assertEqual(ticket.capability, 'train_predict')
+        self.assertEqual(
+            ticket.features,
+            ('attention', 'future-cv', 'future-cv-world', 'graph-lf-world', 'mamba', 'multiscale-mamba'),
+        )
+
+        rows = expected_records(ROOT / 'evidence', 26)
+        self.assertEqual(len(rows), 62)
+        self.assertTrue(all(row['rule_version'] == '4.0.1-cpu-9' for row in rows.values()))
+
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-9.json')
+        ref = load(ROOT / 'evidence/references/26.json')
+        now = datetime.now(UTC).isoformat()
+
+        checked = 0
+        for name, branches in ref['items'].items():
+            for branch, case in branches.items():
+                count, unit = workload(branch, case['inputs'], issue=26)
+                self.assertGreater(count, 0)
+                self.assertEqual(unit, 'rows' if branch.startswith('train_') else 'windows')
+                status, err = evaluate(
+                    book,
+                    name,
+                    branch,
+                    'synthetic',
+                    case,
+                    case['outputs'],
+                    now,
+                    issue=26,
+                )
+                self.assertEqual(status, 'passed', (name, branch, err))
+                checked += 1
+        self.assertEqual(checked, 31)
+
+        sample_id = 'time_series:forecasting:FutureCVPaperAlignedWorldModel'
+        sample_case = ref['items'][sample_id]['contract']
+
+        # 精确项篡改
+        tampered_exact = deepcopy(sample_case['outputs'])
+        tampered_exact['backward_reachable'] = False
+        bad_status, bad_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, tampered_exact, now, issue=26
+        )
+        self.assertEqual(bad_status, 'failed')
+        self.assertEqual(bad_err['first_difference'], 'backward_reachable')
+
+        # 数值项篡改
+        tampered_num = deepcopy(sample_case['outputs'])
+        tampered_num['mamba_y_main'][0][0][0] += 1.0
+        bad_status, bad_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, tampered_num, now, issue=26
+        )
+        self.assertEqual(bad_status, 'failed')
+        self.assertEqual(bad_err['first_difference'], 'mamba_y_main[0][0][0]')
+
+        # 缺失字段
+        missing = deepcopy(sample_case['outputs'])
+        del missing['mamba_y_main']
+        bad_status, bad_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, missing, now, issue=26
+        )
+        self.assertEqual(bad_status, 'failed')
+        self.assertEqual(bad_err['first_difference'], 'mamba_y_main')
+
+        # 多余字段与非对象输出
+        extra = deepcopy(sample_case['outputs'])
+        extra['unexpected_field'] = 1.0
+        bad_status, bad_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, extra, now, issue=26
+        )
+        self.assertEqual(bad_status, 'failed')
+        self.assertEqual(bad_err['first_difference'], 'unexpected_field')
+
+        bad_status, bad_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, [], now, issue=26
+        )
+        self.assertEqual(bad_status, 'failed')
+        self.assertEqual(bad_err['first_difference'], 'outputs')
+
+        # 未晚于预批时间的对比只返回 difference_only
+        pre_status, pre_err = evaluate(
+            book, sample_id, 'contract', 'synthetic', sample_case, sample_case['outputs'],
+            book['approval']['date'], issue=26,
+        )
+        self.assertEqual(pre_status, 'difference_only')
+        self.assertIsNone(pre_err)
+
 
 if __name__ == '__main__':
     unittest.main()
