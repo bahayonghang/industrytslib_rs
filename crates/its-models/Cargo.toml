@@ -35,6 +35,10 @@ mamba = [
     "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/mamba",
     "dep:tempfile",
 ]
+multiscale-mamba = [
+    "dep:candle-core", "dep:safetensors", "dep:its-nn", "its-nn/multiscale-mamba",
+    "dep:tempfile", "frequency", "mamba",
+]
 future-cv = [
     "recurrent", "attention",
 ]

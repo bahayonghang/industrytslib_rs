@@ -119,7 +119,7 @@ fn block_grad_l2(
     Ok(out)
 }
 
-fn check_module_scan_chunk(
+pub(crate) fn check_module_scan_chunk(
     block: &MambaBlock,
     x_raw: &Tensor,
     split_at: usize,

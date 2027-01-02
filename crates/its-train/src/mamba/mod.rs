@@ -429,7 +429,7 @@ pub struct AdamOptimizer {
     vars: Vec<(String, Var)>,
     m: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
-    step: u64,
+    steps: Vec<u64>,
     lr: f64,
     beta1: f64,
     beta2: f64,
@@ -456,11 +456,12 @@ impl AdamOptimizer {
             m.push(vec![0.0_f32; n]);
             v.push(vec![0.0_f32; n]);
         }
+        let n_params = params.len();
         Ok(Self {
             vars,
             m,
             v,
-            step: 0,
+            steps: vec![0; n_params],
             lr,
             beta1: 0.9,
             beta2: 0.999,
@@ -524,13 +525,14 @@ impl AdamOptimizer {
         grads: &candle_core::backprop::GradStore,
         origin: &str,
     ) -> Result<(), MambaError> {
-        self.step += 1;
-        let bc1 = 1.0_f64 - self.beta1.powi(self.step as i32);
-        let bc2 = 1.0_f64 - self.beta2.powi(self.step as i32);
         for (idx, (k, var)) in self.vars.iter().enumerate() {
             let Some(g_tensor) = grads.get(var.as_tensor()) else {
                 continue;
             };
+            // 对齐 torch.optim.Adam：仅在参数实际收到梯度时推进该参数的偏差校正步数。
+            self.steps[idx] += 1;
+            let bc1 = 1.0_f64 - self.beta1.powi(self.steps[idx] as i32);
+            let bc2 = 1.0_f64 - self.beta2.powi(self.steps[idx] as i32);
             let shape = var.as_tensor().dims().to_vec();
             let g_vals = g_tensor
                 .detach()
@@ -617,7 +619,7 @@ pub(crate) fn make_norm_series(
     Ok((mean, scale, norm))
 }
 
-fn multichannel(series: &[f64], channels: usize, seed_offset: f64) -> Vec<Vec<f32>> {
+pub(crate) fn multichannel(series: &[f64], channels: usize, seed_offset: f64) -> Vec<Vec<f32>> {
     let mut rows = Vec::with_capacity(series.len());
     for (t, &v) in series.iter().enumerate() {
         let mut row = Vec::with_capacity(channels);

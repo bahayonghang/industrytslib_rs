@@ -25,6 +25,9 @@ from .cpu5 import (
 from .cpu6 import (
     run_mamba as run_mamba,
 )
+from .cpu7 import (
+    run_multiscale_mamba as run_multiscale_mamba,
+)
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
 from .preprocess import Preprocessor as Preprocessor, preprocess as preprocess

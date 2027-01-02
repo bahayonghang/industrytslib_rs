@@ -22,6 +22,7 @@ from industrytslib_rs import (
     run_future_cv,
     run_mamba,
     run_monitoring,
+    run_multiscale_mamba,
     run_pg_moead,
     run_recurrent,
     run_regression,
@@ -89,3 +90,5 @@ def consume(
     assert_type(run_fusion("{}", token=token), dict[str, Any])
     assert_type(run_mamba({}, token=token), dict[str, Any])
     assert_type(run_mamba("{}", token=token), dict[str, Any])
+    assert_type(run_multiscale_mamba({}, token=token), dict[str, Any])
+    assert_type(run_multiscale_mamba("{}", token=token), dict[str, Any])
