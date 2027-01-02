@@ -13,6 +13,7 @@ from industrytslib_rs import (
     Ridge,
     capabilities,
     cpu8,
+    cpu9,
     opt,
     run,
     run_attention,
@@ -21,6 +22,7 @@ from industrytslib_rs import (
     run_frequency,
     run_fusion,
     run_future_cv,
+    run_future_cv_world,
     run_graph_lf_world,
     run_mamba,
     run_monitoring,
@@ -98,3 +100,7 @@ def consume(
     assert_type(run_graph_lf_world("{}", token=token), dict[str, Any])
     assert_type(cpu8.run_graph_lf_world({}, token=token), dict[str, Any])
     assert_type(cpu8.run_graph_lf_world("{}", token=token), dict[str, Any])
+    assert_type(run_future_cv_world({}, token=token), dict[str, Any])
+    assert_type(run_future_cv_world("{}", token=token), dict[str, Any])
+    assert_type(cpu9.run_future_cv_world({}, token=token), dict[str, Any])
+    assert_type(cpu9.run_future_cv_world("{}", token=token), dict[str, Any])

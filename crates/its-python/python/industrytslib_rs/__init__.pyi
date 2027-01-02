@@ -2,6 +2,7 @@ from os import PathLike
 from typing import Any, TypedDict
 
 from . import cpu8 as cpu8
+from . import cpu9 as cpu9
 from . import opt as opt
 
 from .cpu2 import (
@@ -31,6 +32,9 @@ from .cpu7 import (
 )
 from .cpu8 import (
     run_graph_lf_world as run_graph_lf_world,
+)
+from .cpu9 import (
+    run_future_cv_world as run_future_cv_world,
 )
 from .dataset import Dataset as Dataset, DatasetBatch as DatasetBatch, DatasetPartition as DatasetPartition
 from .dlinear import DLinear as DLinear
