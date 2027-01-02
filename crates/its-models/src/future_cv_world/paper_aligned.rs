@@ -30,7 +30,7 @@ use super::{
     FUTURE_CV_PAPER_ALIGNED_CONCAT_FUSION_ID, FUTURE_CV_PAPER_ALIGNED_ORACLE_ZEROED_ID,
     FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldError,
     FutureCvWorldErrorKind, FutureCvWorldModel, NamedTensors, check_dropout_zero, check_exact_keys,
-    check_finite_f32, fcao_alias_from_main, require_f32, tensor_err,
+    check_finite_f32, fcao_alias_from_main, require_f32, tensor_err, tensor_has_nonzero_f32,
 };
 
 // ---------------------------------------------------------------------------
@@ -295,6 +295,18 @@ impl FutureCVPaperAlignedConfig {
     ) -> Result<ResolvedPaperAlignedOptions, FutureCvWorldError> {
         check_dropout_zero(self.dropout, origin)?;
 
+        if !matches!(
+            self.task_name.as_str(),
+            "long_term_forecast" | "short_term_forecast"
+        ) {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::UnsupportedTask,
+                "task_name",
+                origin,
+                "FutureCVPaperAlignedWorldModel 系列仅支持预测任务",
+            ));
+        }
+
         if self.n_hist_features == 0
             || self.n_future_cv_features == 0
             || self.n_quality_features == 0
@@ -544,6 +556,61 @@ impl FutureCVPaperAlignedConfig {
 // 专用算子：DWT1D / IDWT1D / LightweightGraphProp / AttnResOperator
 // ---------------------------------------------------------------------------
 
+fn validate_wavelet_buffer(
+    buf: &Tensor,
+    expected: &[f32],
+    field: &str,
+    origin: &str,
+) -> Result<(), FutureCvWorldError> {
+    if buf.dtype() != DType::F32 || !buf.device().is_cpu() {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::IncompatibleCheckpoint,
+            field,
+            origin,
+            "小波滤波器缓冲区须为 CPU F32 张量",
+        ));
+    }
+    if buf.dims() != [expected.len()] {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::IncompatibleCheckpoint,
+            field,
+            origin,
+            "小波滤波器缓冲区形状不符",
+        ));
+    }
+    let vals = buf
+        .detach()
+        .contiguous()
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|_| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                field,
+                origin,
+                "读取小波滤波器缓冲区失败",
+            )
+        })?;
+    for (&actual, &exp) in vals.iter().zip(expected.iter()) {
+        if !actual.is_finite() {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                field,
+                origin,
+                "小波滤波器缓冲区含非有限值",
+            ));
+        }
+        if (actual - exp).abs() > 1e-6_f32 {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                field,
+                origin,
+                "小波滤波器缓冲区系数与配置小波基不符",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 精确匹配上游 `WaveletEncoderLayer.DWT1D(wavelet, mode="symmetric")` 的一维小波分解。
 ///
 /// 滤波器 `lo_d`/`hi_d` 为反转后的不可训练缓冲区（归属 `f32_buffers()`），通过显式 reflect 填充
@@ -577,19 +644,21 @@ impl PaDwt1d {
     pub fn from_buffers(
         lo_d: Tensor,
         hi_d: Tensor,
-        expected_len: usize,
+        wavelet: &str,
         origin: &str,
     ) -> Result<Self, FutureCvWorldError> {
-        check_finite_f32(&lo_d, origin, "hist_dwt.lo_d")?;
-        check_finite_f32(&hi_d, origin, "hist_dwt.hi_d")?;
-        if lo_d.dims() != [expected_len] || hi_d.dims() != [expected_len] {
-            return Err(FutureCvWorldError::new(
-                FutureCvWorldErrorKind::IncompatibleCheckpoint,
-                "hist_dwt",
+        let f = wavelet_filters(wavelet).map_err(|_| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidConfig,
+                "history_wavelet",
                 origin,
-                "DWT1D 滤波器缓冲区形状不符",
-            ));
-        }
+                "不支持的小波基",
+            )
+        })?;
+        let lo_exp: Vec<f32> = f.dec_lo.iter().rev().map(|&v| v as f32).collect();
+        let hi_exp: Vec<f32> = f.dec_hi.iter().rev().map(|&v| v as f32).collect();
+        validate_wavelet_buffer(&lo_d, &lo_exp, "hist_dwt.lo_d", origin)?;
+        validate_wavelet_buffer(&hi_d, &hi_exp, "hist_dwt.hi_d", origin)?;
         Ok(Self { lo_d, hi_d })
     }
 
@@ -603,14 +672,31 @@ impl PaDwt1d {
             .lo_d
             .dims1()
             .map_err(|e| tensor_err(origin, "lo_d", e))?;
-        if batch == 0 || channels == 0 || seq_len == 0 || filter_len == 0 {
+        let hi_filter_len = self
+            .hi_d
+            .dims1()
+            .map_err(|e| tensor_err(origin, "hi_d", e))?;
+        if batch == 0
+            || channels == 0
+            || seq_len == 0
+            || filter_len == 0
+            || hi_filter_len != filter_len
+        {
             return Err(FutureCvWorldError::new(
                 FutureCvWorldErrorKind::InvalidInput,
                 "x_hist",
                 origin,
-                "DWT1D 输入维度或滤波器长度须为正",
+                "DWT1D 输入维度或滤波器长度非法",
             ));
         }
+        let bc = batch.checked_mul(channels).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "x_hist",
+                origin,
+                "DWT1D 批次通道乘积溢出",
+            )
+        })?;
         let pad_len = filter_len - 1;
         let target_len = seq_len.div_ceil(2);
         let padded = if pad_len == 0 {
@@ -660,7 +746,7 @@ impl PaDwt1d {
 
         let x_2d = padded
             .contiguous()
-            .and_then(|t| t.reshape((batch * channels, padded_len)))
+            .and_then(|t| t.reshape((bc, padded_len)))
             .map_err(|e| tensor_err(origin, "dwt_flat", e))?;
         let x_low = x_2d
             .matmul(&m_lo)
@@ -682,10 +768,25 @@ fn build_dwt_toeplitz(
     origin: &str,
 ) -> Result<Tensor, FutureCvWorldError> {
     let f_len = filt.len();
-    let max_needed = target_len
-        .saturating_sub(1)
-        .saturating_mul(2)
-        .saturating_add(f_len);
+    if f_len == 0 || target_len == 0 {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "dwt",
+            origin,
+            "DWT1D 滤波器长度与目标长度须为正",
+        ));
+    }
+    let max_needed = (target_len - 1)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(f_len))
+        .ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "dwt",
+                origin,
+                "DWT1D 卷积窗口长度溢出",
+            )
+        })?;
     if padded_len < max_needed {
         return Err(FutureCvWorldError::new(
             FutureCvWorldErrorKind::InvalidInput,
@@ -694,11 +795,46 @@ fn build_dwt_toeplitz(
             "DWT1D 填充长度不足卷积窗口",
         ));
     }
-    let mut mat = vec![0.0_f32; padded_len * target_len];
+    let total = padded_len.checked_mul(target_len).ok_or_else(|| {
+        FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "dwt",
+            origin,
+            "DWT1D 矩阵尺寸溢出",
+        )
+    })?;
+    let mut mat = vec![0.0_f32; total];
     for t in 0..target_len {
-        let base = 2 * t;
+        let base = t.checked_mul(2).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "dwt",
+                origin,
+                "DWT1D 步长偏移溢出",
+            )
+        })?;
         for (k, &coef) in filt.iter().enumerate() {
-            mat[(base + k) * target_len + t] = coef;
+            let idx = base
+                .checked_add(k)
+                .and_then(|row| row.checked_mul(target_len))
+                .and_then(|off| off.checked_add(t))
+                .ok_or_else(|| {
+                    FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::InvalidInput,
+                        "dwt",
+                        origin,
+                        "DWT1D 矩阵下标溢出",
+                    )
+                })?;
+            let slot = mat.get_mut(idx).ok_or_else(|| {
+                FutureCvWorldError::new(
+                    FutureCvWorldErrorKind::InvalidInput,
+                    "dwt",
+                    origin,
+                    "DWT1D 矩阵下标越界",
+                )
+            })?;
+            *slot = coef;
         }
     }
     Tensor::from_vec(mat, (padded_len, target_len), device)
@@ -738,19 +874,21 @@ impl PaIdwt1d {
     pub fn from_buffers(
         lo_r: Tensor,
         hi_r: Tensor,
-        expected_len: usize,
+        wavelet: &str,
         origin: &str,
     ) -> Result<Self, FutureCvWorldError> {
-        check_finite_f32(&lo_r, origin, "hist_idwt.lo_r")?;
-        check_finite_f32(&hi_r, origin, "hist_idwt.hi_r")?;
-        if lo_r.dims() != [expected_len] || hi_r.dims() != [expected_len] {
-            return Err(FutureCvWorldError::new(
-                FutureCvWorldErrorKind::IncompatibleCheckpoint,
-                "hist_idwt",
+        let f = wavelet_filters(wavelet).map_err(|_| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidConfig,
+                "history_wavelet",
                 origin,
-                "IDWT1D 滤波器缓冲区形状不符",
-            ));
-        }
+                "不支持的小波基",
+            )
+        })?;
+        let lo_exp: Vec<f32> = f.rec_lo.iter().map(|&v| v as f32).collect();
+        let hi_exp: Vec<f32> = f.rec_hi.iter().map(|&v| v as f32).collect();
+        validate_wavelet_buffer(&lo_r, &lo_exp, "hist_idwt.lo_r", origin)?;
+        validate_wavelet_buffer(&hi_r, &hi_exp, "hist_idwt.hi_r", origin)?;
         Ok(Self { lo_r, hi_r })
     }
 
@@ -775,16 +913,51 @@ impl PaIdwt1d {
             .lo_r
             .dims1()
             .map_err(|e| tensor_err(origin, "lo_r", e))?;
-        if batch == 0 || channels == 0 || l_half == 0 || filter_len == 0 {
+        let hi_filter_len = self
+            .hi_r
+            .dims1()
+            .map_err(|e| tensor_err(origin, "hi_r", e))?;
+        if batch == 0
+            || channels == 0
+            || l_half == 0
+            || filter_len == 0
+            || hi_filter_len != filter_len
+        {
             return Err(FutureCvWorldError::new(
                 FutureCvWorldErrorKind::InvalidInput,
                 "idwt",
                 origin,
-                "IDWT1D 输入维度或滤波器长度须为正",
+                "IDWT1D 输入维度或滤波器长度非法",
             ));
         }
-        let target_len = target_length.unwrap_or(2 * l_half);
-        let full_len = (l_half - 1) * 2 + filter_len;
+        let bc = batch.checked_mul(channels).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "idwt",
+                origin,
+                "IDWT1D 批次通道乘积溢出",
+            )
+        })?;
+        let default_target = l_half.checked_mul(2).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "idwt",
+                origin,
+                "IDWT1D 默认目标长度溢出",
+            )
+        })?;
+        let target_len = target_length.unwrap_or(default_target);
+        let full_len = (l_half - 1)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(filter_len))
+            .ok_or_else(|| {
+                FutureCvWorldError::new(
+                    FutureCvWorldErrorKind::InvalidInput,
+                    "idwt",
+                    origin,
+                    "IDWT1D 重构长度计算溢出",
+                )
+            })?;
 
         let lo_vec = self
             .lo_r
@@ -802,11 +975,11 @@ impl PaIdwt1d {
 
         let low_2d = x_low
             .contiguous()
-            .and_then(|t| t.reshape((batch * channels, l_half)))
+            .and_then(|t| t.reshape((bc, l_half)))
             .map_err(|e| tensor_err(origin, "idwt_low", e))?;
         let high_2d = x_high
             .contiguous()
-            .and_then(|t| t.reshape((batch * channels, l_half)))
+            .and_then(|t| t.reshape((bc, l_half)))
             .map_err(|e| tensor_err(origin, "idwt_high", e))?;
 
         let y_low = low_2d
@@ -858,11 +1031,80 @@ fn build_idwt_toeplitz(
     device: &Device,
     origin: &str,
 ) -> Result<Tensor, FutureCvWorldError> {
-    let mut mat = vec![0.0_f32; l_half * full_len];
+    if filt.is_empty() || l_half == 0 || full_len == 0 {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "idwt",
+            origin,
+            "IDWT1D 滤波器或长度须为正",
+        ));
+    }
+    let min_full = (l_half - 1)
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(filt.len()))
+        .ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "idwt",
+                origin,
+                "IDWT1D 最小重构长度溢出",
+            )
+        })?;
+    if full_len < min_full {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "idwt",
+            origin,
+            "IDWT1D full_len 不足滤波器展开长度",
+        ));
+    }
+    let total = l_half.checked_mul(full_len).ok_or_else(|| {
+        FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "idwt",
+            origin,
+            "IDWT1D 矩阵尺寸溢出",
+        )
+    })?;
+    let mut mat = vec![0.0_f32; total];
     for u in 0..l_half {
-        let base = 2 * u;
+        let row_off = u.checked_mul(full_len).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "idwt",
+                origin,
+                "IDWT1D 行偏移溢出",
+            )
+        })?;
+        let base = u.checked_mul(2).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "idwt",
+                origin,
+                "IDWT1D 步长偏移溢出",
+            )
+        })?;
         for (k, &coef) in filt.iter().enumerate() {
-            mat[u * full_len + base + k] = coef;
+            let idx = base
+                .checked_add(k)
+                .and_then(|col| row_off.checked_add(col))
+                .ok_or_else(|| {
+                    FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::InvalidInput,
+                        "idwt",
+                        origin,
+                        "IDWT1D 矩阵下标溢出",
+                    )
+                })?;
+            let slot = mat.get_mut(idx).ok_or_else(|| {
+                FutureCvWorldError::new(
+                    FutureCvWorldErrorKind::InvalidInput,
+                    "idwt",
+                    origin,
+                    "IDWT1D 矩阵下标越界",
+                )
+            })?;
+            *slot = coef;
         }
     }
     Tensor::from_vec(mat, (l_half, full_len), device).map_err(|e| tensor_err(origin, "idwt_mat", e))
@@ -1894,22 +2136,6 @@ fn check_loaded_params_finite(
     Ok(())
 }
 
-fn world_err_to_future_cv(err: FutureCvWorldError) -> FutureCvError {
-    let kind = match err.kind {
-        FutureCvWorldErrorKind::InvalidConfig => FutureCvErrorKind::InvalidConfig,
-        FutureCvWorldErrorKind::InvalidInput | FutureCvWorldErrorKind::UnsupportedTask => {
-            FutureCvErrorKind::InvalidInput
-        }
-        FutureCvWorldErrorKind::IncompatibleCheckpoint => FutureCvErrorKind::IncompatibleCheckpoint,
-        FutureCvWorldErrorKind::Tensor => FutureCvErrorKind::Tensor,
-        FutureCvWorldErrorKind::Io => FutureCvErrorKind::Io,
-        FutureCvWorldErrorKind::Core => FutureCvErrorKind::Core,
-    };
-    let mut out = FutureCvError::new(kind, err.field, err.origin, err.reason);
-    out.core_code = err.core_code;
-    out
-}
-
 // ---------------------------------------------------------------------------
 // 核心共享主体：FutureCVPaperAlignedWorldModel
 // ---------------------------------------------------------------------------
@@ -2296,8 +2522,8 @@ impl FutureCVPaperAlignedWorldModel {
                 let lo_r = require_f32(bufs, "hist_idwt.lo_r", &[filter_len], origin)?;
                 let hi_r = require_f32(bufs, "hist_idwt.hi_r", &[filter_len], origin)?;
                 (
-                    PaDwt1d::from_buffers(lo_d, hi_d, filter_len, origin)?,
-                    PaIdwt1d::from_buffers(lo_r, hi_r, filter_len, origin)?,
+                    PaDwt1d::from_buffers(lo_d, hi_d, &config.history_wavelet, origin)?,
+                    PaIdwt1d::from_buffers(lo_r, hi_r, &config.history_wavelet, origin)?,
                 )
             }
         };
@@ -2583,12 +2809,54 @@ impl FutureCVPaperAlignedWorldModel {
         Ok(())
     }
 
+    pub fn uses_mamba(&self) -> bool {
+        self.options.safe_mode != SafeMode::StrictGru
+            && (self.options.sequence_mixer_type == SequenceMixerType::Mamba
+                || (self.config.enable_future_cv_branch
+                    && self.options.cv_use_mixer
+                    && self.options.cv_mixer_type == SequenceMixerType::Mamba))
+    }
+
     pub fn is_responsive_config(&self) -> bool {
-        let residual_active = self.options.main_output_mode == MainOutputMode::Direct
-            || self.config.main_residual_scale != 0.0
-            || self.config.hybrid_direct_residual_blend > 0.0;
-        (self.config.enable_future_cv_branch || self.config.residual_shortcut_enabled)
-            && residual_active
+        let residual_active = match self.options.main_output_mode {
+            MainOutputMode::Direct => true,
+            MainOutputMode::Hybrid => {
+                let blend = self.config.hybrid_direct_residual_blend;
+                let eff_scale = (1.0 - blend) * self.config.main_residual_scale + blend;
+                (self.config.main_residual_scale != 0.0 || blend > 0.0) && eff_scale != 0.0
+            }
+        };
+        let main_head_active = self.config.enable_future_cv_branch
+            && self
+                .cv_revin
+                .affine_weight
+                .as_ref()
+                .is_none_or(tensor_has_nonzero_f32)
+            && tensor_has_nonzero_f32(&self.cv_proj.weight)
+            && tensor_has_nonzero_f32(&self.head_4.weight);
+        let shortcut_active = match &self.residual_shortcut {
+            Some(sc) => {
+                let cv_cols = self.config.n_future_cv_features.saturating_mul(2);
+                let fc1_cv_nonzero = sc
+                    .fc1
+                    .weight
+                    .narrow(1, 0, cv_cols)
+                    .map(|w| tensor_has_nonzero_f32(&w))
+                    .unwrap_or(false);
+                let norm_cv_nonzero = sc
+                    .norm
+                    .weight
+                    .narrow(0, 0, cv_cols)
+                    .map(|w| tensor_has_nonzero_f32(&w))
+                    .unwrap_or(false);
+                self.config.eff_residual_shortcut_scale() != 0.0
+                    && norm_cv_nonzero
+                    && fc1_cv_nonzero
+                    && tensor_has_nonzero_f32(&sc.fc2.weight)
+            }
+            None => false,
+        };
+        residual_active && (main_head_active || shortcut_active)
     }
 
     pub fn can_respond(&self) -> bool {
@@ -2786,17 +3054,25 @@ impl FutureCVPaperAlignedWorldModel {
         let (batch, seq_len, hist_c) = x_hist
             .dims3()
             .map_err(|e| tensor_err(origin, "x_hist", e))?;
-        if hist_c < self.config.n_future_cv_features {
+        if seq_len == 0 || hist_c < self.config.n_future_cv_features {
             return Err(FutureCvWorldError::new(
                 FutureCvWorldErrorKind::InvalidInput,
                 "x_hist",
                 origin,
-                "residual_shortcut 要求 n_hist_features >= n_future_cv_features",
+                "residual_shortcut 要求 seq_len > 0 且 n_hist_features >= n_future_cv_features",
             ));
         }
         let horizon = future_cv
             .dim(1)
             .map_err(|e| tensor_err(origin, "future_cv", e))?;
+        if horizon == 0 {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "future_cv",
+                origin,
+                "residual_shortcut 要求预测步长 horizon > 0",
+            ));
+        }
         let dev = future_cv.device();
 
         let baseline = match y_baseline {
@@ -2945,13 +3221,13 @@ impl FutureCVPaperAlignedWorldModel {
             check_finite_f32(yh, origin, "y_history")?;
         }
 
-        let (bx, seq_len, _hc) = x_hist
+        let (bx, seq_len, hc) = x_hist
             .dims3()
             .map_err(|e| tensor_err(origin, "x_hist", e))?;
-        let (bq, _qc) = quality_ctx
+        let (bq, qc) = quality_ctx
             .dims2()
             .map_err(|e| tensor_err(origin, "quality_ctx", e))?;
-        let (bf, horizon, _fc) = future_cv
+        let (bf, horizon, fc) = future_cv
             .dims3()
             .map_err(|e| tensor_err(origin, "future_cv", e))?;
         if bx == 0 || bx != bq || bx != bf {
@@ -2960,6 +3236,31 @@ impl FutureCVPaperAlignedWorldModel {
                 "batch",
                 origin,
                 "输入批次大小为空或不一致",
+            ));
+        }
+        if seq_len == 0 || hc != self.config.n_hist_features {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "x_hist",
+                origin,
+                "x_hist 形状与配置不符",
+            ));
+        }
+        if qc != self.config.n_quality_features {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "quality_ctx",
+                origin,
+                "quality_ctx 形状与配置不符",
+            ));
+        }
+        if horizon == 0 || horizon > self.config.pred_len || fc != self.config.n_future_cv_features
+        {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                "future_cv",
+                origin,
+                "future_cv 形状与配置不符",
             ));
         }
 
@@ -3156,15 +3457,13 @@ impl Respond for FutureCVPaperAlignedWorldModel {
                 "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
             ));
         }
-        let out = self
-            .forward(
-                inputs.x_hist,
-                inputs.quality_ctx,
-                inputs.future_cv,
-                inputs.y_baseline,
-                inputs.y_history,
-            )
-            .map_err(world_err_to_future_cv)?;
+        let out = self.forward(
+            inputs.x_hist,
+            inputs.quality_ctx,
+            inputs.future_cv,
+            inputs.y_baseline,
+            inputs.y_history,
+        )?;
         Ok(FutureCvOutput::Joint {
             y_main: out.y_main,
             y_quality: out.y_fcao,
@@ -3340,15 +3639,13 @@ impl Respond for FutureCVPaperAlignedWorldModelConcatFusion {
                 "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
             ));
         }
-        let out = self
-            .forward(
-                inputs.x_hist,
-                inputs.quality_ctx,
-                inputs.future_cv,
-                inputs.y_baseline,
-                inputs.y_history,
-            )
-            .map_err(world_err_to_future_cv)?;
+        let out = self.forward(
+            inputs.x_hist,
+            inputs.quality_ctx,
+            inputs.future_cv,
+            inputs.y_baseline,
+            inputs.y_history,
+        )?;
         Ok(FutureCvOutput::Joint {
             y_main: out.y_main,
             y_quality: out.y_fcao,
@@ -3524,5 +3821,241 @@ impl FutureCvWorldModel for FutureCVPaperAlignedWorldModelOracleZeroed {
                 "FutureCVPaperAlignedConfig 序列化失败",
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_core::{DType, Device, Tensor};
+    use serde_json::json;
+
+    use crate::future_cv::FutureCvErrorKind;
+    use crate::future_cv_world::mamba_cross_attn::FutureCVMambaCrossAttnOnlyConfig;
+    use crate::future_cv_world::{
+        FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldErrorKind,
+        FutureCvWorldModel,
+    };
+
+    use super::{
+        FutureCVPaperAlignedConfig, FutureCVPaperAlignedWorldModel, PaDwt1d, PaIdwt1d,
+        build_dwt_toeplitz, build_idwt_toeplitz,
+    };
+
+    fn sample_cfg() -> FutureCVPaperAlignedConfig {
+        FutureCVPaperAlignedConfig::from_json_checked(
+            &json!({
+                "n_hist_features": 5,
+                "n_future_cv_features": 2,
+                "n_quality_features": 3,
+                "pred_len": 4,
+                "c_out": 3,
+                "d_model": 8,
+                "n_heads": 2,
+                "e_layers": 1,
+                "d_state": 4,
+                "d_conv": 2,
+                "expand": 2,
+                "num_experts": 2,
+                "moe_top_k": 1,
+                "dropout": 0.0,
+                "history_wavelet": "db4"
+            }),
+            FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rejects_unsupported_task_name_for_paper_aligned_and_mamba_cross_attn() {
+        for bad_task in ["classification", "imputation", "anomaly_detection", ""] {
+            let mut cfg = sample_cfg();
+            cfg.task_name = bad_task.to_owned();
+            let err = cfg
+                .resolve_and_validate(FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID)
+                .unwrap_err();
+            assert_eq!(err.kind, FutureCvWorldErrorKind::UnsupportedTask);
+
+            let mc_err = FutureCVMambaCrossAttnOnlyConfig::from_json_checked(&json!({
+                "n_hist_features": 5,
+                "n_future_cv_features": 2,
+                "n_quality_features": 3,
+                "pred_len": 4,
+                "c_out": 3,
+                "d_model": 8,
+                "n_heads": 2,
+                "e_layers": 1,
+                "d_state": 4,
+                "d_conv": 2,
+                "expand": 2,
+                "num_experts": 2,
+                "moe_top_k": 1,
+                "dropout": 0.0,
+                "task_name": bad_task
+            }))
+            .unwrap_err();
+            assert_eq!(mc_err.kind, FutureCvWorldErrorKind::UnsupportedTask);
+        }
+    }
+
+    #[test]
+    fn forward_rejects_bad_horizon_and_fc_even_when_future_cv_branch_disabled() {
+        let spec = FutureCvInitSpec::default();
+        let mut cfg = sample_cfg();
+        cfg.enable_future_cv_branch = false;
+        cfg.residual_shortcut_enabled = true;
+        let m = FutureCVPaperAlignedWorldModel::init(cfg, &spec, 401).unwrap();
+
+        let xh = Tensor::ones((1, 12, 5), DType::F32, &Device::Cpu).unwrap();
+        let qc = Tensor::ones((1, 3), DType::F32, &Device::Cpu).unwrap();
+
+        let fcv_zero_h = Tensor::zeros((1, 0, 2), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            m.forward(&xh, &qc, &fcv_zero_h, None, None)
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+
+        let fcv_over_h = Tensor::ones((1, 5, 2), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            m.forward(&xh, &qc, &fcv_over_h, None, None)
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+
+        let fcv_bad_fc = Tensor::ones((1, 4, 3), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            m.forward(&xh, &qc, &fcv_bad_fc, None, None)
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn wavelet_from_buffers_and_toeplitz_guards_reject_corrupt_or_mismatched_inputs() {
+        let dwt_ok = PaDwt1d::from_wavelet("db4", "test").unwrap();
+        let idwt_ok = PaIdwt1d::from_wavelet("db4", "test").unwrap();
+        let zeros = Tensor::zeros(8, DType::F32, &Device::Cpu).unwrap();
+        let nan_buf = Tensor::from_vec(vec![f32::NAN; 8], 8, &Device::Cpu).unwrap();
+        let wrong_wavelet = PaDwt1d::from_wavelet("sym4", "test").unwrap();
+
+        assert_eq!(
+            PaDwt1d::from_buffers(zeros.clone(), dwt_ok.hi_d.clone(), "db4", "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint
+        );
+        assert_eq!(
+            PaDwt1d::from_buffers(nan_buf.clone(), dwt_ok.hi_d.clone(), "db4", "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint
+        );
+        assert_eq!(
+            PaDwt1d::from_buffers(wrong_wavelet.lo_d, wrong_wavelet.hi_d, "db4", "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint
+        );
+        assert_eq!(
+            PaIdwt1d::from_buffers(zeros, idwt_ok.hi_r.clone(), "db4", "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint
+        );
+        assert_eq!(
+            PaIdwt1d::from_buffers(nan_buf, idwt_ok.hi_r.clone(), "db4", "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint
+        );
+
+        let mut bad_idwt = idwt_ok;
+        bad_idwt.hi_r = Tensor::ones(4, DType::F32, &Device::Cpu).unwrap();
+        let x = Tensor::ones((1, 2, 4), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            bad_idwt.forward(&x, &x, None, "test").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+        assert_eq!(
+            build_dwt_toeplitz(&[], 8, 4, &Device::Cpu, "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+        assert_eq!(
+            build_idwt_toeplitz(&[1.0, 2.0, 3.0, 4.0], 4, 2, &Device::Cpu, "test")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn zero_output_head_without_active_shortcut_rejects_respond() {
+        let spec = FutureCvInitSpec::default();
+        let mut cfg_zero_no_sc = sample_cfg();
+        cfg_zero_no_sc.residual_head_init = "zero".to_owned();
+        cfg_zero_no_sc.residual_shortcut_enabled = false;
+        let m_zero =
+            FutureCVPaperAlignedWorldModel::init_with_residual_policy(cfg_zero_no_sc, &spec, 401)
+                .unwrap();
+        assert!(!m_zero.can_respond());
+        assert_eq!(
+            m_zero.require_respond().err().unwrap().kind,
+            FutureCvErrorKind::UnsupportedCapability
+        );
+
+        // residual_head_init="zero" + shortcut match_residual_head -> 均全零，拒绝 Respond
+        let mut cfg_zero_match = sample_cfg();
+        cfg_zero_match.residual_head_init = "zero".to_owned();
+        cfg_zero_match.residual_shortcut_enabled = true;
+        cfg_zero_match.residual_shortcut_init = "match_residual_head".to_owned();
+        let m_zm =
+            FutureCVPaperAlignedWorldModel::init_with_residual_policy(cfg_zero_match, &spec, 401)
+                .unwrap();
+        assert!(!m_zm.can_respond());
+        assert!(m_zm.require_respond().is_err());
+
+        // residual_head_init="zero" + shortcut default -> shortcut 非零，允许 Respond
+        let mut cfg_zero_default = sample_cfg();
+        cfg_zero_default.residual_head_init = "zero".to_owned();
+        cfg_zero_default.residual_shortcut_enabled = true;
+        cfg_zero_default.residual_shortcut_init = "default".to_owned();
+        let m_zd =
+            FutureCVPaperAlignedWorldModel::init_with_residual_policy(cfg_zero_default, &spec, 401)
+                .unwrap();
+        assert!(m_zd.can_respond());
+        assert!(m_zd.require_respond().is_ok());
+
+        // 若把 shortcut 对 future_cv 的输入权重清零，亦应拒绝 Respond
+        let mut params = m_zd.named_parameters();
+        let sc_fc1_shape = params["residual_shortcut.1.weight"].dims().to_vec();
+        let (rows, cols) = (sc_fc1_shape[0], sc_fc1_shape[1]);
+        let mut flat = params["residual_shortcut.1.weight"]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let cv_cols = m_zd.config.n_future_cv_features * 2;
+        for r in 0..rows {
+            for c in 0..cv_cols {
+                flat[r * cols + c] = 0.0;
+            }
+        }
+        params.insert(
+            "residual_shortcut.1.weight".to_owned(),
+            Tensor::from_vec(flat, (rows, cols), &Device::Cpu).unwrap(),
+        );
+        let m_sc_zero_cv = FutureCVPaperAlignedWorldModel::from_named_and_buffers(
+            m_zd.config.clone(),
+            &params,
+            None,
+        )
+        .unwrap();
+        assert!(!m_sc_zero_cv.can_respond());
+        assert!(m_sc_zero_cv.require_respond().is_err());
     }
 }

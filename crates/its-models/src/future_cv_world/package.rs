@@ -609,8 +609,8 @@ impl AnyFutureCvWorldModel {
     pub fn require_respond(&self) -> Result<&dyn Respond, FutureCvError> {
         match self {
             Self::FutureCVCondMambaMoEWorld(m) => m.require_respond(),
-            Self::FutureCVDirectFusionWorldModel(m) => Ok(m),
-            Self::FutureCVInvertedWorldModel(m) => Ok(m),
+            Self::FutureCVDirectFusionWorldModel(m) => m.require_respond(),
+            Self::FutureCVInvertedWorldModel(m) => m.require_respond(),
             Self::FutureCVMambaCrossAttnOnly(m) => m.require_respond(),
             Self::FutureCVPaperAlignedWorldModel(m) => m.require_respond(),
             Self::FutureCVPaperAlignedWorldModelConcatFusion(m) => m.require_respond(),
@@ -1023,23 +1023,21 @@ impl AnyFutureCvWorldModel {
         Ok(())
     }
 
-    /// 按白名单身份与全包完整性校验安全加载版本化推理包。
-    pub fn load_package(directory: &Path, ctx: &RunContext) -> Result<Self, FutureCvWorldError> {
-        ctx.check().map_err(FutureCvWorldError::from)?;
-        if !metadata(directory, "directory")
-            .map_err(FutureCvWorldError::from)?
-            .is_dir()
-        {
-            return Err(invalid("directory", "包目录不能是链接或非目录项").into());
-        }
-        let (canonical_id, task, cols) = peek_manifest_identity(directory, ctx)?;
+    fn load_checked_package(
+        directory: &Path,
+        canonical_id: &'static str,
+        expected_task: &str,
+        cols: &[String],
+        expected_config: Option<&Value>,
+        ctx: &RunContext,
+    ) -> Result<Self, FutureCvWorldError> {
         let partitions = vec!["weights".to_owned()];
         let expected = Expected {
             id: canonical_id,
-            task: &task,
+            task: expected_task,
             implementation_version: "1",
             kind: PackageKind::Inference,
-            columns: &cols,
+            columns: cols,
             transforms: &[],
             partitions: &partitions,
         };
@@ -1064,6 +1062,16 @@ impl AnyFutureCvWorldModel {
             })?;
         drop(_struct_decode_permit);
         drop(_struct_permit);
+        if let Some(expected_cfg) = expected_config
+            && &pkg_cfg != expected_cfg
+        {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                "structure",
+                ORIGIN,
+                "推理包结构与期望配置不一致",
+            ));
+        }
 
         let weights_part = manifest
             .partitions
@@ -1096,6 +1104,19 @@ impl AnyFutureCvWorldModel {
         Ok(model)
     }
 
+    /// 按白名单身份与全包完整性校验安全加载版本化推理包。
+    pub fn load_package(directory: &Path, ctx: &RunContext) -> Result<Self, FutureCvWorldError> {
+        ctx.check().map_err(FutureCvWorldError::from)?;
+        if !metadata(directory, "directory")
+            .map_err(FutureCvWorldError::from)?
+            .is_dir()
+        {
+            return Err(invalid("directory", "包目录不能是链接或非目录项").into());
+        }
+        let (canonical_id, task, cols) = peek_manifest_identity(directory, ctx)?;
+        Self::load_checked_package(directory, canonical_id, &task, &cols, None, ctx)
+    }
+
     /// 按调用方钉死的期望 ID/任务/配置/通道数安全加载版本化推理包。
     pub fn load_inference(
         directory: &Path,
@@ -1114,66 +1135,14 @@ impl AnyFutureCvWorldModel {
             return Err(invalid("directory", "包目录不能是链接或非目录项").into());
         }
         let cols: Vec<String> = (0..expected_channels).map(|i| format!("ch_{i}")).collect();
-        let partitions = vec!["weights".to_owned()];
-        let expected = Expected {
-            id: canonical_id,
-            task: expected_task,
-            implementation_version: "1",
-            kind: PackageKind::Inference,
-            columns: &cols,
-            transforms: &[],
-            partitions: &partitions,
-        };
-        let (manifest, _permit) = checked_manifest(directory, &expected, Some(ctx), None)
-            .map_err(FutureCvWorldError::from)?;
-        if manifest.package_id != package_id(directory).map_err(FutureCvWorldError::from)? {
-            return Err(invalid("package_id", "包目录与发布标识不符").into());
-        }
-        let (struct_bytes, _struct_permit) =
-            read_bytes(directory, &manifest.structure.0, ctx).map_err(FutureCvWorldError::from)?;
-        let _struct_decode_permit = ctx
-            .reserve(struct_bytes.len())
-            .map_err(FutureCvWorldError::from)?;
-        let Object(pkg_cfg): Object<Value> =
-            serde_json::from_slice(&struct_bytes).map_err(|_| {
-                FutureCvWorldError::new(
-                    FutureCvWorldErrorKind::IncompatibleCheckpoint,
-                    "structure",
-                    ORIGIN,
-                    "推理包结构 JSON 无效",
-                )
-            })?;
-        drop(_struct_decode_permit);
-        drop(_struct_permit);
-        if &pkg_cfg != expected_config {
-            return Err(FutureCvWorldError::new(
-                FutureCvWorldErrorKind::IncompatibleCheckpoint,
-                "structure",
-                ORIGIN,
-                "推理包结构与期望配置不一致",
-            ));
-        }
-        let weights_part = manifest
-            .partitions
-            .first()
-            .ok_or_else(|| invalid("partitions", "缺少权重分区"))?;
-        let (weight_bytes, _weight_permit) =
-            read_bytes(directory, &weights_part.0.file.0, ctx).map_err(FutureCvWorldError::from)?;
-        let _weight_decode_permit = ctx
-            .reserve(weight_bytes.len().saturating_mul(2))
-            .map_err(FutureCvWorldError::from)?;
-        ctx.check().map_err(FutureCvWorldError::from)?;
-        let model = Self::decode_from_safetensors(canonical_id, &pkg_cfg, &weight_bytes)?;
-        if model.task() != expected_task || model.input_channels() != expected_channels {
-            return Err(FutureCvWorldError::new(
-                FutureCvWorldErrorKind::IncompatibleCheckpoint,
-                "structure",
-                canonical_id,
-                "推理包模型元信息与期望契约不一致",
-            ));
-        }
-        ctx.check().map_err(FutureCvWorldError::from)?;
-        Ok(model)
+        Self::load_checked_package(
+            directory,
+            canonical_id,
+            expected_task,
+            &cols,
+            Some(expected_config),
+            ctx,
+        )
     }
 }
 

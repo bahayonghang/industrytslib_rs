@@ -301,22 +301,6 @@ impl MambaCrossAttnOutput {
     }
 }
 
-fn world_err_to_future_cv(err: FutureCvWorldError) -> FutureCvError {
-    let kind = match err.kind {
-        FutureCvWorldErrorKind::InvalidConfig => FutureCvErrorKind::InvalidConfig,
-        FutureCvWorldErrorKind::InvalidInput | FutureCvWorldErrorKind::UnsupportedTask => {
-            FutureCvErrorKind::InvalidInput
-        }
-        FutureCvWorldErrorKind::IncompatibleCheckpoint => FutureCvErrorKind::IncompatibleCheckpoint,
-        FutureCvWorldErrorKind::Tensor => FutureCvErrorKind::Tensor,
-        FutureCvWorldErrorKind::Io => FutureCvErrorKind::Io,
-        FutureCvWorldErrorKind::Core => FutureCvErrorKind::Core,
-    };
-    let mut out = FutureCvError::new(kind, err.field, err.origin, err.reason);
-    out.core_code = err.core_code;
-    out
-}
-
 #[derive(Clone, Debug)]
 pub struct FutureCVMambaCrossAttnOnly {
     pub config: FutureCVMambaCrossAttnOnlyConfig,
@@ -682,15 +666,13 @@ impl Respond for FutureCVMambaCrossAttnOnly {
                 "当前配置未证实对 future_cv 敏感，禁止调用 Respond",
             ));
         }
-        let out = self
-            .forward(
-                inputs.x_hist,
-                inputs.quality_ctx,
-                inputs.future_cv,
-                inputs.y_baseline,
-                inputs.y_history,
-            )
-            .map_err(world_err_to_future_cv)?;
+        let out = self.forward(
+            inputs.x_hist,
+            inputs.quality_ctx,
+            inputs.future_cv,
+            inputs.y_baseline,
+            inputs.y_history,
+        )?;
         match out {
             MambaCrossAttnOutput::ProcessOnly { y_main, .. } => {
                 Ok(FutureCvOutput::ProcessOnly { y_main, aux: None })

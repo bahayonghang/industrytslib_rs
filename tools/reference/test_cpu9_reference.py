@@ -349,6 +349,78 @@ class Cpu9CasebookTest(unittest.TestCase):
         self.assertEqual(pre_status, 'difference_only')
         self.assertIsNone(pre_err)
 
+    def test_evidence_verify_uses_cpu9_rule_book_for_issue_26(self):
+        from datetime import UTC, datetime
+
+        from evidence import ROOT, digest, inventory, load, save, verify
+        from measure import statistics
+        from native import CPU9_TICKETS, SDK_VERSION, evaluate, expected_records, workload
+
+        book = load(ROOT / 'evidence/rules/4.0.1-cpu-9.json')
+        ref = load(ROOT / 'evidence/references/26.json')
+        sample_row = load(ROOT / 'evidence/issues/25.json')['records'][0]
+        base_perf = deepcopy(sample_row['performance'])
+        now = datetime.now(UTC).isoformat()
+        ticket = CPU9_TICKETS[26]
+        synthetic_expected = {
+            key: row for key, row in expected_records(ROOT / 'evidence', 26).items()
+            if key[2] == 'synthetic'
+        }
+        self.assertEqual(len(synthetic_expected), 31)
+
+        base_perf['build']['package'] = ticket.package
+        base_perf['build']['version'] = SDK_VERSION
+        base_perf['build']['features'] = list(ticket.features)
+        platform = sample_row['platform']
+
+        run_items = {}
+        records = []
+        for (name, branch, scenario), source in synthetic_expected.items():
+            case = ref['items'][name][branch]
+            count, unit = workload(branch, case['inputs'], issue=26)
+            wall_ns = [1_000_000, 1_100_000, 1_200_000]
+            perf = {
+                **base_perf,
+                'wall_ns': wall_ns,
+                'peak_bytes': [4_096_000, 4_096_000, 4_096_000],
+                **statistics(wall_ns, count, unit),
+            }
+            meta = {
+                'client': 'rust-sdk',
+                'batch': 'native-26-20270102T000000000000Z',
+                'comparison_at': now,
+                'platform': platform,
+                'input_sha256': source['input_sha256'],
+                'performance': perf,
+            }
+            status, errors = evaluate(
+                book, name, branch, scenario, case, case['outputs'], now, issue=26, task=source['task']
+            )
+            self.assertEqual(status, 'passed', (name, branch, errors))
+            run_items.setdefault(name, {})[branch] = {**meta, 'outputs': case['outputs']}
+            records.append({
+                **source,
+                **meta,
+                'implementation_version': SDK_VERSION,
+                'features': list(ticket.features),
+                'approval': book['approval'],
+                'command': 'python -B -S tools/reference/build.py --issue 26 && '
+                           'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue 26',
+                'status': status,
+                'error': errors,
+                'reason': None,
+                'result': 'runs/26.json',
+                'result_sha256': digest(case['outputs']),
+            })
+
+        with tempfile.TemporaryDirectory() as folder:
+            out_dir = Path(folder)
+            save(out_dir / 'runs/26.json', {'items': run_items})
+            index_path = out_dir / 'public/26.json'
+            save(index_path, {'schema_version': 1, 'issue': 26, 'records': records})
+            verified, pending = verify(index_path, set(inventory()), frozen=ROOT / 'evidence')
+            self.assertEqual((verified, pending), (31, 0))
+
 
 if __name__ == '__main__':
     unittest.main()

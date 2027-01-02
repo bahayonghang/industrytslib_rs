@@ -18,15 +18,13 @@ use serde_json::Value;
 use crate::future_cv::{
     FutureCvAux, FutureCvError, FutureCvErrorKind, FutureCvInputs, FutureCvOutput, Respond,
 };
-use crate::graph_lf_world::package::{
-    decode_graph_lf_world_safetensors, encode_graph_lf_world_safetensors,
-};
 
+use super::package::{decode_future_cv_world_safetensors, encode_future_cv_world_safetensors};
 use super::shared::{FcvGru, FcvLayerNorm, FcvLinear, MultiheadAttention};
 use super::{
     FUTURE_CV_DIRECT_FUSION_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldError,
     FutureCvWorldErrorKind, FutureCvWorldModel, NamedTensors, check_dropout_zero, check_exact_keys,
-    check_finite_f32, fcao_alias_from_main, require_f32, tensor_err,
+    check_finite_f32, fcao_alias_from_main, require_f32, tensor_err, tensor_has_nonzero_f32,
 };
 
 const ORIGIN: &str = FUTURE_CV_DIRECT_FUSION_WORLD_MODEL_ID;
@@ -257,21 +255,6 @@ pub struct FutureCVDirectFusionWorldModel {
     fcao_norm: FcvLayerNorm,
     fcao_fc1: FcvLinear,
     fcao_fc2: FcvLinear,
-}
-
-fn world_err_to_future_cv(err: FutureCvWorldError) -> FutureCvError {
-    let kind = match err.kind {
-        FutureCvWorldErrorKind::InvalidConfig => FutureCvErrorKind::InvalidConfig,
-        FutureCvWorldErrorKind::InvalidInput => FutureCvErrorKind::InvalidInput,
-        FutureCvWorldErrorKind::UnsupportedTask => FutureCvErrorKind::UnsupportedCapability,
-        FutureCvWorldErrorKind::IncompatibleCheckpoint => FutureCvErrorKind::IncompatibleCheckpoint,
-        FutureCvWorldErrorKind::Tensor => FutureCvErrorKind::Tensor,
-        FutureCvWorldErrorKind::Io => FutureCvErrorKind::Io,
-        FutureCvWorldErrorKind::Core => FutureCvErrorKind::Core,
-    };
-    let mut out = FutureCvError::new(kind, err.field, err.origin, err.reason);
-    out.core_code = err.core_code;
-    out
 }
 
 impl FutureCVDirectFusionWorldModel {
@@ -679,8 +662,45 @@ impl FutureCVDirectFusionWorldModel {
         Ok(w_max == 0.0 && b_max == 0.0)
     }
 
+    pub fn is_responsive_config(&self) -> bool {
+        let scale_active = match self.config.normalized_main_output_mode() {
+            Ok("direct") => true,
+            Ok("hybrid") => {
+                let blend = self.config.hybrid_direct_residual_blend;
+                let eff_scale = (1.0 - blend) * self.config.main_residual_scale + blend;
+                (self.config.main_residual_scale != 0.0 || blend > 0.0) && eff_scale != 0.0
+            }
+            _ => false,
+        };
+        let head_active = tensor_has_nonzero_f32(&self.mv_kpi_fc2.weight)
+            || (self
+                .cv_revin
+                .affine_weight
+                .as_ref()
+                .is_none_or(tensor_has_nonzero_f32)
+                && tensor_has_nonzero_f32(&self.cv_proj.weight)
+                && tensor_has_nonzero_f32(&self.fcao_fc2.weight));
+        let skip_active = self
+            .cv_skip
+            .as_ref()
+            .is_some_and(|s| tensor_has_nonzero_f32(&s.weight));
+        scale_active && (head_active || skip_active)
+    }
+
     pub fn can_respond(&self) -> bool {
-        true
+        self.is_responsive_config()
+    }
+
+    pub fn require_respond(&self) -> Result<&dyn Respond, FutureCvError> {
+        if !self.can_respond() {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::UnsupportedCapability,
+                "Respond",
+                ORIGIN,
+                "当前配置或权重未证实对 future_cv 敏感，禁止声明 Respond",
+            ));
+        }
+        Ok(self)
     }
 
     pub fn input_channels(&self) -> usize {
@@ -691,14 +711,12 @@ impl FutureCVDirectFusionWorldModel {
         let params = self.named_parameters();
         let f32_bufs = self.f32_buffers()?;
         let i64_bufs = self.i64_buffers();
-        encode_graph_lf_world_safetensors(&params, &f32_bufs, &i64_bufs)
-            .map_err(FutureCvWorldError::from)
+        encode_future_cv_world_safetensors(&params, &f32_bufs, &i64_bufs)
     }
 
     pub fn decode_from_safetensors(cfg: Config, bytes: &[u8]) -> Result<Self, FutureCvWorldError> {
         cfg.validate()?;
-        let (f32_all, i64_bufs) =
-            decode_graph_lf_world_safetensors(bytes).map_err(FutureCvWorldError::from)?;
+        let (f32_all, i64_bufs) = decode_future_cv_world_safetensors(bytes)?;
         if let Some(key) = i64_bufs.keys().next() {
             return Err(FutureCvWorldError::new(
                 FutureCvWorldErrorKind::IncompatibleCheckpoint,
@@ -1051,15 +1069,21 @@ impl Respond for FutureCVDirectFusionWorldModel {
         &self,
         inputs: &FutureCvInputs<'_>,
     ) -> Result<FutureCvOutput, FutureCvError> {
-        let out = self
-            .forward(
-                inputs.x_hist,
-                inputs.quality_ctx,
-                inputs.future_cv,
-                inputs.y_baseline,
-                inputs.y_history,
-            )
-            .map_err(world_err_to_future_cv)?;
+        if !self.can_respond() {
+            return Err(FutureCvError::new(
+                FutureCvErrorKind::UnsupportedCapability,
+                "Respond",
+                ORIGIN,
+                "当前配置或权重未证实对 future_cv 敏感，禁止调用 Respond",
+            ));
+        }
+        let out = self.forward(
+            inputs.x_hist,
+            inputs.quality_ctx,
+            inputs.future_cv,
+            inputs.y_baseline,
+            inputs.y_history,
+        )?;
         Ok(FutureCvOutput::Joint {
             y_main: out.y_main,
             y_quality: out.y_fcao_alias,

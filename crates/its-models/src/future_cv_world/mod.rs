@@ -245,6 +245,31 @@ impl From<crate::future_cv::FutureCvError> for FutureCvWorldError {
     }
 }
 
+impl From<FutureCvWorldError> for crate::future_cv::FutureCvError {
+    fn from(err: FutureCvWorldError) -> Self {
+        let kind = match err.kind {
+            FutureCvWorldErrorKind::InvalidConfig => {
+                crate::future_cv::FutureCvErrorKind::InvalidConfig
+            }
+            FutureCvWorldErrorKind::InvalidInput => {
+                crate::future_cv::FutureCvErrorKind::InvalidInput
+            }
+            FutureCvWorldErrorKind::UnsupportedTask => {
+                crate::future_cv::FutureCvErrorKind::UnsupportedCapability
+            }
+            FutureCvWorldErrorKind::IncompatibleCheckpoint => {
+                crate::future_cv::FutureCvErrorKind::IncompatibleCheckpoint
+            }
+            FutureCvWorldErrorKind::Tensor => crate::future_cv::FutureCvErrorKind::Tensor,
+            FutureCvWorldErrorKind::Io => crate::future_cv::FutureCvErrorKind::Io,
+            FutureCvWorldErrorKind::Core => crate::future_cv::FutureCvErrorKind::Core,
+        };
+        let mut out = crate::future_cv::FutureCvError::new(kind, err.field, err.origin, err.reason);
+        out.core_code = err.core_code;
+        out
+    }
+}
+
 fn default_norm_key_substrings() -> Vec<String> {
     vec!["norm".into(), "_ln.".into()]
 }
@@ -521,6 +546,15 @@ pub fn check_finite_f32(t: &Tensor, origin: &str, field: &str) -> Result<(), Fut
     Ok(())
 }
 
+pub(crate) fn tensor_has_nonzero_f32(t: &Tensor) -> bool {
+    t.detach()
+        .contiguous()
+        .and_then(|v| v.flatten_all())
+        .and_then(|v| v.to_vec1::<f32>())
+        .map(|vals| vals.iter().any(|&x| x.is_finite() && x != 0.0_f32))
+        .unwrap_or(false)
+}
+
 /// 将具名张量表包装为独立叶子 `Var`，便于精确反向传播与 NamedAdam 参数更新。
 pub fn wrap_leaf_vars(
     params: &NamedTensors,
@@ -660,5 +694,41 @@ mod tests {
         );
         assert_eq!(spec.param_center_scale("head.0.weight", 2), (0.0, 0.12));
         assert_eq!(spec.param_center_scale("head.0.bias", 1), (0.0, 0.04));
+    }
+
+    #[test]
+    fn converts_world_error_to_future_cv_error_uniformly() {
+        use crate::future_cv::{FutureCvError, FutureCvErrorKind};
+
+        for (src_kind, dst_kind) in [
+            (
+                FutureCvWorldErrorKind::InvalidConfig,
+                FutureCvErrorKind::InvalidConfig,
+            ),
+            (
+                FutureCvWorldErrorKind::InvalidInput,
+                FutureCvErrorKind::InvalidInput,
+            ),
+            (
+                FutureCvWorldErrorKind::UnsupportedTask,
+                FutureCvErrorKind::UnsupportedCapability,
+            ),
+            (
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                FutureCvErrorKind::IncompatibleCheckpoint,
+            ),
+            (FutureCvWorldErrorKind::Tensor, FutureCvErrorKind::Tensor),
+            (FutureCvWorldErrorKind::Io, FutureCvErrorKind::Io),
+            (FutureCvWorldErrorKind::Core, FutureCvErrorKind::Core),
+        ] {
+            let mut err = FutureCvWorldError::new(src_kind, "field", "origin", "reason");
+            err.core_code = Some("deadline_exceeded");
+            let converted: FutureCvError = err.into();
+            assert_eq!(converted.kind, dst_kind);
+            assert_eq!(converted.core_code, Some("deadline_exceeded"));
+            assert_eq!(converted.field, "field");
+            assert_eq!(converted.origin, "origin");
+            assert_eq!(converted.reason, "reason");
+        }
     }
 }

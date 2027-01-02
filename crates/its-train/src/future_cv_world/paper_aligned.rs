@@ -7,6 +7,7 @@ use its_models::future_cv_world::paper_aligned::{
     FutureCVPaperAlignedWorldModelConcatFusion, FutureCVPaperAlignedWorldModelOracleZeroed,
     PaperAlignedOutput,
 };
+use its_models::future_cv_world::shared::SequenceMixerType;
 use its_models::future_cv_world::{
     FUTURE_CV_PAPER_ALIGNED_CONCAT_FUSION_ID, FUTURE_CV_PAPER_ALIGNED_ORACLE_ZEROED_ID,
     FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldError,
@@ -29,20 +30,6 @@ use crate::mamba::{
 const PA_ID: &str = FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID;
 const CF_ID: &str = FUTURE_CV_PAPER_ALIGNED_CONCAT_FUSION_ID;
 const OZ_ID: &str = FUTURE_CV_PAPER_ALIGNED_ORACLE_ZEROED_ID;
-
-const PA_KEY_WEIGHTS: [&str; 4] = [
-    "hist_proj.weight",
-    "fusion_attn.out_proj.weight",
-    "blocks.0.mixer.mamba.in_proj.weight",
-    "head.4.weight",
-];
-
-const CF_KEY_WEIGHTS: [&str; 4] = [
-    "hist_proj.weight",
-    "fusion_concat_proj.0.weight",
-    "blocks.0.mixer.mamba.in_proj.weight",
-    "head.4.weight",
-];
 
 fn abs_sum_f64(t: &Tensor, origin: &str, field: &str) -> Result<f64, FutureCvWorldError> {
     let vals = t
@@ -174,11 +161,19 @@ impl PaFamilyKind {
         }
     }
 
-    fn key_weights(self) -> &'static [&'static str] {
-        match self {
-            Self::PaperAligned | Self::OracleZeroed => &PA_KEY_WEIGHTS,
-            Self::ConcatFusion => &CF_KEY_WEIGHTS,
-        }
+    fn key_weights(self, mixer_type: SequenceMixerType) -> [&'static str; 4] {
+        let fusion_key = match self {
+            Self::PaperAligned | Self::OracleZeroed => "fusion_attn.out_proj.weight",
+            Self::ConcatFusion => "fusion_concat_proj.0.weight",
+        };
+        let mixer_key = match mixer_type {
+            SequenceMixerType::Mamba | SequenceMixerType::Auto => {
+                "blocks.0.mixer.mamba.in_proj.weight"
+            }
+            SequenceMixerType::Gru => "blocks.0.mixer.gru.weight_ih_l0",
+            SequenceMixerType::Ffn => "blocks.0.mixer.ffn.0.weight",
+        };
+        ["hist_proj.weight", fusion_key, mixer_key, "head.4.weight"]
     }
 
     fn init_model(
@@ -257,6 +252,22 @@ impl PaFamilyModel {
         }
     }
 
+    fn uses_mamba(&self) -> bool {
+        match self {
+            Self::PaperAligned(m) => m.uses_mamba(),
+            Self::ConcatFusion(m) => m.inner.uses_mamba(),
+            Self::OracleZeroed(m) => m.inner.uses_mamba(),
+        }
+    }
+
+    fn sequence_mixer_type(&self) -> SequenceMixerType {
+        match self {
+            Self::PaperAligned(m) => m.options.sequence_mixer_type,
+            Self::ConcatFusion(m) => m.inner.options.sequence_mixer_type,
+            Self::OracleZeroed(m) => m.inner.options.sequence_mixer_type,
+        }
+    }
+
     fn forward(
         &self,
         x_hist: &Tensor,
@@ -321,6 +332,17 @@ fn run_family_train(
     }
     let train_loss_mode =
         require_str(inputs, "train_loss_mode", origin).map_err(FutureCvWorldError::from)?;
+    if !matches!(
+        train_loss_mode,
+        "main_only" | "main_only_fcao_alias" | "main_plus_quality"
+    ) {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidConfig,
+            "train_loss_mode",
+            origin,
+            "不支持的训练损失模式",
+        ));
+    }
     let quality_target_mode =
         require_str(inputs, "quality_target_mode", origin).map_err(FutureCvWorldError::from)?;
     let init_seed = require_u64(inputs, "init_seed", origin).map_err(FutureCvWorldError::from)?;
@@ -449,10 +471,17 @@ fn run_family_train(
 
             let lm = mse_loss(&out.y_main, &bym, origin).map_err(FutureCvWorldError::from)?;
             let lq = mse_loss(&out.y_fcao, &byq, origin).map_err(FutureCvWorldError::from)?;
-            let loss = if train_loss_mode == "main_plus_quality" {
-                lm.add(&lq).map_err(|e| fcv_c_err(origin, "loss_add", e))?
-            } else {
-                lm.clone()
+            let loss = match train_loss_mode {
+                "main_plus_quality" => lm.add(&lq).map_err(|e| fcv_c_err(origin, "loss_add", e))?,
+                "main_only" | "main_only_fcao_alias" => lm.clone(),
+                _ => {
+                    return Err(FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::InvalidConfig,
+                        "train_loss_mode",
+                        origin,
+                        "不支持的训练损失模式",
+                    ));
+                }
             };
             let grads = loss
                 .backward()
@@ -529,11 +558,8 @@ fn run_family_train(
                 first_grad_l2 = Some(opt.grad_l2_map(&vars, &grads, origin)?);
                 let next_params = opt.step_named(&vars, &grads, origin)?;
                 first_updated_l2 = Some(opt.param_l2_map(&next_params, origin)?);
-                key_w = Some(collect_key_weights(
-                    &next_params,
-                    kind.key_weights(),
-                    origin,
-                )?);
+                let kw_names = kind.key_weights(model.sequence_mixer_type());
+                key_w = Some(collect_key_weights(&next_params, &kw_names, origin)?);
                 params = next_params;
             } else {
                 params = opt.step_named(&vars, &grads, origin)?;
@@ -692,8 +718,22 @@ fn run_family_train(
         .affine(scale, mean)
         .map_err(|e| fcv_c_err(origin, "rqp_scale", e))?;
 
+    let uses_mamba = model.uses_mamba();
+    let train_compute_layer = if uses_mamba {
+        "mamba_ssm_cpu_ref"
+    } else {
+        "native_pytorch_cpu"
+    };
+
     let mut bad_state = best.clone();
-    bad_state.remove(missing_key);
+    if bad_state.remove(missing_key).is_none() {
+        return Err(FutureCvWorldError::new(
+            FutureCvWorldErrorKind::InvalidInput,
+            "missing_key",
+            origin,
+            "missing_key 不存在于模型参数字典",
+        ));
+    }
     let miss_err = match kind.load_model(cfg, &bad_state, Some(&bufs)) {
         Ok(_) => "accepted",
         Err(e) if e.kind == FutureCvWorldErrorKind::IncompatibleCheckpoint => "missing_key",
@@ -704,8 +744,8 @@ fn run_family_train(
         "mean": mean,
         "scale": scale,
         "initial_weights_sha256": init_sha,
-        "train_compute_layer": "mamba_ssm_cpu_ref",
-        "train_mamba_ssm_used": true,
+        "train_compute_layer": train_compute_layer,
+        "train_mamba_ssm_used": uses_mamba,
         "batch_losses": batch_losses,
         "batch_main_losses": batch_main_losses,
         "batch_quality_losses": batch_qual_losses,
@@ -1804,5 +1844,33 @@ mod tests {
             &reference["items"][FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID]["train_401"]["inputs"];
         let dl_err = run_paper_aligned_case("train_401", tr_in, &expired).unwrap_err();
         assert_eq!(dl_err.to_core_error().code, "deadline_exceeded");
+
+        // 未知 train_loss_mode 返回 InvalidConfig，未知 missing_key 返回 InvalidInput
+        let mut bad_loss_in = tr_in.clone();
+        bad_loss_in["train_loss_mode"] = json!("bogus_loss_mode");
+        assert_eq!(
+            run_paper_aligned_case("train_401", &bad_loss_in, &ctx)
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+
+        let mut bad_key_in = tr_in.clone();
+        bad_key_in["missing_key"] = json!("nonexistent.parameter.key");
+        assert_eq!(
+            run_paper_aligned_case("train_401", &bad_key_in, &ctx)
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidInput
+        );
+
+        // strict_gru 配置下动态报告 native_pytorch_cpu / train_mamba_ssm_used=false
+        let mut gru_train_in = tr_in.clone();
+        gru_train_in["config"]["world_model_mixer_safe_mode"] = json!("strict_gru");
+        gru_train_in["epochs"] = json!(1);
+        gru_train_in["missing_key"] = json!("hist_proj.weight");
+        let gru_out = run_paper_aligned_case("train_401", &gru_train_in, &ctx).unwrap();
+        assert_eq!(gru_out["train_compute_layer"], json!("native_pytorch_cpu"));
+        assert_eq!(gru_out["train_mamba_ssm_used"], json!(false));
     }
 }

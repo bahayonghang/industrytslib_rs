@@ -169,6 +169,15 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FutureCvWorld
     };
     let frz_ok = frz_keys_disjoint && frz_no_buf_grads && frz_trainable_grad_ok;
 
+    // 真实非响应实例检验：hybrid 且 main_residual_scale=0.0, hybrid_direct_residual_blend=0.0
+    let mut cfg_non_resp = base_cfg.clone();
+    cfg_non_resp.main_output_mode = "hybrid".to_owned();
+    cfg_non_resp.main_residual_scale = 0.0;
+    cfg_non_resp.hybrid_direct_residual_blend = 0.0;
+    let m_non_resp = FutureCVInvertedWorldModel::init(cfg_non_resp, &spec, seed)?;
+    let non_responsive_rejected =
+        !m_non_resp.can_respond() && m_non_resp.require_respond().is_err();
+
     // 确认 process_pretrain 阶段仍返回双输出 (y_main, y_fcao_alias)，非单张量
     let pretrain_returns_single = {
         let _ = (&pre_out.y_main, &pre_out.y_fcao_alias);
@@ -268,7 +277,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FutureCvWorld
         "hidden_future_invariant": hidden_inv,
         "future_cv_sensitive": cv_sens,
         "respond_eligible": cv_sens && m.can_respond(),
-        "non_responsive_rejected": true,
+        "non_responsive_rejected": non_responsive_rejected,
         "output_var_start": m.output_var_start(),
         "linear_n_tokens": m.n_tokens(),
         "patch_n_tokens": m_patch.n_tokens(),
@@ -1016,6 +1025,44 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert!(matches!(resp, FutureCvOutput::Joint { .. }));
         assert_eq!(resp.y_main().dims(), &[1, 4, 3]);
+
+        // 非响应配置（hybrid 零残差缩放且零混合、零编码层无注入、零输出头）必须被 Respond 门控拒绝
+        let mut nr_cfg = cfg.clone();
+        nr_cfg.main_output_mode = "hybrid".to_owned();
+        nr_cfg.main_residual_scale = 0.0;
+        nr_cfg.hybrid_direct_residual_blend = 0.0;
+        let nr_model =
+            FutureCVInvertedWorldModel::init(nr_cfg, &spec, 401).map_err(|e| e.to_string())?;
+        assert!(!nr_model.can_respond());
+        assert!(nr_model.require_respond().is_err());
+        assert!(
+            nr_model
+                .respond_forward(&FutureCvInputs::new(&xh, &qc, &fcv, None, None))
+                .is_err()
+        );
+
+        let mut no_enc_cfg = cfg.clone();
+        no_enc_cfg.e_layers = 0;
+        no_enc_cfg.cv_injection_mode = "none".to_owned();
+        let no_enc_m =
+            FutureCVInvertedWorldModel::init(no_enc_cfg, &spec, 401).map_err(|e| e.to_string())?;
+        assert!(!no_enc_m.can_respond());
+        assert!(no_enc_m.require_respond().is_err());
+
+        let mut zero_dec_cfg = cfg;
+        zero_dec_cfg.cv_injection_mode = "none".to_owned();
+        let base_no_inj = FutureCVInvertedWorldModel::init(zero_dec_cfg.clone(), &spec, 401)
+            .map_err(|e| e.to_string())?;
+        let mut zero_params = base_no_inj.named_parameters();
+        let dec_shape = zero_params["decoder.weight"].dims().to_vec();
+        zero_params.insert(
+            "decoder.weight".to_owned(),
+            Tensor::zeros(dec_shape, DType::F32, &Device::Cpu).map_err(|e| e.to_string())?,
+        );
+        let zero_dec_m = FutureCVInvertedWorldModel::from_named(zero_dec_cfg, &zero_params)
+            .map_err(|e| e.to_string())?;
+        assert!(!zero_dec_m.can_respond());
+        assert!(zero_dec_m.require_respond().is_err());
 
         // 未知分支脱敏（不回显用户输入）
         let ctx = RunContext::new(64 << 20, None);

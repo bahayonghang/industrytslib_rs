@@ -135,6 +135,15 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FutureCvWorld
     let m_zskip = FutureCVDirectFusionWorldModel::init(cfg_zskip, &spec, seed)?;
     let zskip_exact = m_zskip.cv_skip_is_zero()?;
 
+    // 真实非响应实例检验：hybrid 且 main_residual_scale=0.0, hybrid_direct_residual_blend=0.0
+    let mut cfg_non_resp = base_cfg.clone();
+    cfg_non_resp.main_output_mode = "hybrid".to_owned();
+    cfg_non_resp.main_residual_scale = 0.0;
+    cfg_non_resp.hybrid_direct_residual_blend = 0.0;
+    let m_non_resp = FutureCVDirectFusionWorldModel::init(cfg_non_resp, &spec, seed)?;
+    let non_responsive_rejected =
+        !m_non_resp.can_respond() && m_non_resp.require_respond().is_err();
+
     // 确认 process_pretrain 阶段仍返回双输出 (y_main, y_fcao_alias)，非单张量
     let pretrain_returns_single = {
         let _ = (&pre_out.y_main, &pre_out.y_fcao_alias);
@@ -220,7 +229,7 @@ fn run_contract(inputs: &Value, ctx: &RunContext) -> Result<Value, FutureCvWorld
         "hidden_future_invariant": hidden_inv,
         "future_cv_sensitive": cv_sens,
         "respond_eligible": cv_sens && m.can_respond(),
-        "non_responsive_rejected": true,
+        "non_responsive_rejected": non_responsive_rejected,
         "direct_y_main": tensor_to_json(&out.y_main, ORIGIN, "direct_y_main").map_err(FutureCvWorldError::from)?,
         "direct_y_fcao": tensor_to_json(&out.y_fcao_alias, ORIGIN, "direct_y_fcao").map_err(FutureCvWorldError::from)?,
         "hybrid_y_main": tensor_to_json(&out_hyb.y_main, ORIGIN, "hybrid_y_main").map_err(FutureCvWorldError::from)?,
@@ -935,6 +944,38 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert!(matches!(resp, FutureCvOutput::Joint { .. }));
         assert_eq!(resp.y_main().dims(), &[1, 4, 3]);
+
+        // 非响应配置（hybrid 零残差缩放且零混合）与零权重输出头必须被 Respond 门控拒绝
+        let mut nr_cfg = cfg.clone();
+        nr_cfg.main_output_mode = "hybrid".to_owned();
+        nr_cfg.main_residual_scale = 0.0;
+        nr_cfg.hybrid_direct_residual_blend = 0.0;
+        let nr_model =
+            FutureCVDirectFusionWorldModel::init(nr_cfg, &spec, 401).map_err(|e| e.to_string())?;
+        assert!(!nr_model.can_respond());
+        assert!(nr_model.require_respond().is_err());
+        assert!(
+            nr_model
+                .respond_forward(&FutureCvInputs::new(&xh, &qc, &fcv, None, None))
+                .is_err()
+        );
+
+        let mut zero_head_params = m.named_parameters();
+        for key in [
+            "mv_kpi_head.4.weight",
+            "fcao_head.4.weight",
+            "cv_skip.weight",
+        ] {
+            let shape = zero_head_params[key].dims().to_vec();
+            zero_head_params.insert(
+                key.to_owned(),
+                Tensor::zeros(shape, DType::F32, &Device::Cpu).map_err(|e| e.to_string())?,
+            );
+        }
+        let zero_head_m = FutureCVDirectFusionWorldModel::from_named(cfg, &zero_head_params)
+            .map_err(|e| e.to_string())?;
+        assert!(!zero_head_m.can_respond());
+        assert!(zero_head_m.require_respond().is_err());
 
         // 未知分支脱敏（不回显用户输入）
         let ctx = RunContext::new(64 << 20, None);

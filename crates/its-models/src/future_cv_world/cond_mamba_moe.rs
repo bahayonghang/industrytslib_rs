@@ -19,6 +19,9 @@ use serde_json::Value;
 use crate::future_cv::{
     FutureCvAux, FutureCvError, FutureCvErrorKind, FutureCvInputs, FutureCvOutput, Respond,
 };
+use crate::future_cv_world::package::{
+    decode_future_cv_world_safetensors, encode_future_cv_world_safetensors,
+};
 use crate::future_cv_world::shared::{
     FcvGru, FcvLayerNorm, FcvLinear, HybridSequenceMixer, LightweightMoEBlock, MultiheadAttention,
     SequenceMixerType, default_mamba_block_cfg,
@@ -26,11 +29,9 @@ use crate::future_cv_world::shared::{
 use crate::future_cv_world::{
     FUTURE_CV_COND_MAMBA_MOE_WORLD_ID, FutureCvInitSpec, FutureCvWorldError,
     FutureCvWorldErrorKind, FutureCvWorldModel, NamedTensors, check_dropout_zero, check_exact_keys,
-    check_finite_f32, require_f32, tensor_err,
+    check_finite_f32, require_f32, tensor_err, tensor_has_nonzero_f32,
 };
-use crate::graph_lf_world::lfcond_shared::{
-    NLLHead, OODHead, decode_glw_safetensors, encode_glw_safetensors,
-};
+use crate::graph_lf_world::lfcond_shared::{NLLHead, OODHead};
 
 const ORIGIN: &str = FUTURE_CV_COND_MAMBA_MOE_WORLD_ID;
 
@@ -874,30 +875,6 @@ fn check_exact_i64_keys(
     Ok(())
 }
 
-fn tensor_has_nonzero_f32(t: &Tensor) -> bool {
-    t.detach()
-        .contiguous()
-        .and_then(|v| v.flatten_all())
-        .and_then(|v| v.to_vec1::<f32>())
-        .map(|vals| vals.iter().any(|&x| x.is_finite() && x != 0.0_f32))
-        .unwrap_or(false)
-}
-
-fn to_future_cv_err(err: FutureCvWorldError) -> FutureCvError {
-    let kind = match err.kind {
-        FutureCvWorldErrorKind::InvalidConfig => FutureCvErrorKind::InvalidConfig,
-        FutureCvWorldErrorKind::InvalidInput => FutureCvErrorKind::InvalidInput,
-        FutureCvWorldErrorKind::UnsupportedTask => FutureCvErrorKind::UnsupportedCapability,
-        FutureCvWorldErrorKind::IncompatibleCheckpoint => FutureCvErrorKind::IncompatibleCheckpoint,
-        FutureCvWorldErrorKind::Tensor => FutureCvErrorKind::Tensor,
-        FutureCvWorldErrorKind::Io => FutureCvErrorKind::Io,
-        FutureCvWorldErrorKind::Core => FutureCvErrorKind::Core,
-    };
-    let mut out = FutureCvError::new(kind, err.field, err.origin, err.reason);
-    out.core_code = err.core_code;
-    out
-}
-
 impl FutureCVCondMambaMoEWorld {
     pub fn expected_param_keys(
         cfg: &FutureCVCondMambaMoEWorldConfig,
@@ -1440,8 +1417,7 @@ impl FutureCVCondMambaMoEWorld {
     pub fn encode_safetensors(&self) -> Result<Vec<u8>, FutureCvWorldError> {
         let f32_bufs = self.f32_buffers()?;
         let i64_bufs = self.i64_buffers();
-        encode_glw_safetensors(&self.named_parameters(), &f32_bufs, &i64_bufs, ORIGIN)
-            .map_err(FutureCvWorldError::from)
+        encode_future_cv_world_safetensors(&self.named_parameters(), &f32_bufs, &i64_bufs)
     }
 
     pub fn decode_from_safetensors(
@@ -1451,8 +1427,7 @@ impl FutureCVCondMambaMoEWorld {
         cfg.validate()?;
         let param_keys = Self::expected_param_keys(&cfg)?;
         let f32_buf_keys = Self::expected_f32_buffer_keys(&cfg);
-        let (all_f32, i64_bufs) =
-            decode_glw_safetensors(bytes, ORIGIN).map_err(FutureCvWorldError::from)?;
+        let (all_f32, i64_bufs) = decode_future_cv_world_safetensors(bytes)?;
         let mut params = NamedTensors::new();
         let mut f32_bufs = NamedTensors::new();
         for (k, v) in all_f32 {
@@ -2147,6 +2122,6 @@ impl Respond for FutureCVCondMambaMoEWorld {
             ));
         }
         self.forward_contract_output(inputs)
-            .map_err(to_future_cv_err)
+            .map_err(FutureCvError::from)
     }
 }

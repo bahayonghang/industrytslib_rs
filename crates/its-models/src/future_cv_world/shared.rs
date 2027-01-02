@@ -474,6 +474,14 @@ impl MultiheadAttention {
             ));
         }
         let d = self.d_model;
+        if self.num_heads == 0 || d == 0 || !d.is_multiple_of(self.num_heads) {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidConfig,
+                field,
+                origin,
+                "MultiheadAttention 要求 d_model > 0、num_heads > 0 且 d_model 可被 num_heads 整除",
+            ));
+        }
         let head_dim = d / self.num_heads;
         let w_q = self
             .in_proj_weight
@@ -1023,31 +1031,124 @@ impl LightweightMoEBlock {
         origin: &str,
         field: &str,
     ) -> Result<Tensor, FutureCvWorldError> {
+        let (batch, seq_len, n_exp) = logits.dims3().map_err(|e| tensor_err(origin, field, e))?;
+        if self.top_k == 0 || self.top_k > n_exp || n_exp != self.num_experts {
+            return Err(FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidConfig,
+                field,
+                origin,
+                "LightweightMoEBlock 要求 0 < top_k <= num_experts 且 logits 末维等于 num_experts",
+            ));
+        }
         if self.top_k >= self.num_experts {
             return softmax_last_dim_f32(logits).map_err(|e| tensor_err(origin, field, e));
         }
-        let (batch, seq_len, n_exp) = logits.dims3().map_err(|e| tensor_err(origin, field, e))?;
+        let bs = batch.checked_mul(seq_len).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                field,
+                origin,
+                "MoE 门控批次长度乘积溢出",
+            )
+        })?;
+        let total = bs.checked_mul(n_exp).ok_or_else(|| {
+            FutureCvWorldError::new(
+                FutureCvWorldErrorKind::InvalidInput,
+                field,
+                origin,
+                "MoE 门控张量元素数溢出",
+            )
+        })?;
         let vals = logits
             .detach()
             .contiguous()
             .and_then(|t| t.to_vec3::<f32>())
             .map_err(|e| tensor_err(origin, field, e))?;
-        let mut mask_vec = vec![0.0_f32; batch * seq_len * n_exp];
-        let mut max_vec = vec![0.0_f32; batch * seq_len];
+        let mut mask_vec = vec![0.0_f32; total];
+        let mut max_vec = vec![0.0_f32; bs];
         for (b, seq_rows) in vals.iter().enumerate() {
             for (t, row) in seq_rows.iter().enumerate() {
+                if row.len() != n_exp {
+                    return Err(FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::Tensor,
+                        field,
+                        origin,
+                        "MoE 门控行长度与专家数不符",
+                    ));
+                }
                 let mut order: Vec<usize> = (0..n_exp).collect();
-                order.sort_by(|&a, &c| row[c].total_cmp(&row[a]).then_with(|| a.cmp(&c)));
-                let top = &order[..self.top_k];
+                order.sort_by(|&a, &c| {
+                    let va = row.get(a).copied().unwrap_or(f32::NEG_INFINITY);
+                    let vc = row.get(c).copied().unwrap_or(f32::NEG_INFINITY);
+                    vc.total_cmp(&va).then_with(|| a.cmp(&c))
+                });
+                let top = order.get(..self.top_k).ok_or_else(|| {
+                    FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::InvalidConfig,
+                        field,
+                        origin,
+                        "MoE top_k 超出专家数范围",
+                    )
+                })?;
+                let row_idx = b
+                    .checked_mul(seq_len)
+                    .and_then(|v| v.checked_add(t))
+                    .ok_or_else(|| {
+                        FutureCvWorldError::new(
+                            FutureCvWorldErrorKind::InvalidInput,
+                            field,
+                            origin,
+                            "MoE 行下标溢出",
+                        )
+                    })?;
+                let base_idx = row_idx.checked_mul(n_exp).ok_or_else(|| {
+                    FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::InvalidInput,
+                        field,
+                        origin,
+                        "MoE 掩码偏移溢出",
+                    )
+                })?;
                 let mut row_max = f32::NEG_INFINITY;
                 for &idx in top {
-                    let v = row[idx];
+                    let v = row.get(idx).copied().ok_or_else(|| {
+                        FutureCvWorldError::new(
+                            FutureCvWorldErrorKind::Tensor,
+                            field,
+                            origin,
+                            "MoE 专家索引越界",
+                        )
+                    })?;
                     if v > row_max {
                         row_max = v;
                     }
-                    mask_vec[(b * seq_len + t) * n_exp + idx] = 1.0_f32;
+                    let m_idx = base_idx.checked_add(idx).ok_or_else(|| {
+                        FutureCvWorldError::new(
+                            FutureCvWorldErrorKind::InvalidInput,
+                            field,
+                            origin,
+                            "MoE 掩码写入下标溢出",
+                        )
+                    })?;
+                    let mask_slot = mask_vec.get_mut(m_idx).ok_or_else(|| {
+                        FutureCvWorldError::new(
+                            FutureCvWorldErrorKind::Tensor,
+                            field,
+                            origin,
+                            "MoE 掩码写入越界",
+                        )
+                    })?;
+                    *mask_slot = 1.0_f32;
                 }
-                max_vec[b * seq_len + t] = row_max;
+                let max_slot = max_vec.get_mut(row_idx).ok_or_else(|| {
+                    FutureCvWorldError::new(
+                        FutureCvWorldErrorKind::Tensor,
+                        field,
+                        origin,
+                        "MoE 行最大值写入越界",
+                    )
+                })?;
+                *max_slot = row_max;
             }
         }
         let dev = logits.device();
@@ -1214,5 +1315,58 @@ mod tests {
             let y = mixer.forward(&x, "test", "m").unwrap();
             assert_eq!(y.dims(), &[2, 4, 8]);
         }
+    }
+
+    #[test]
+    fn mha_and_moe_reject_invalid_heads_and_top_k_without_panicking() {
+        use super::FutureCvWorldErrorKind;
+
+        let spec = FutureCvInitSpec::default();
+        let mut mha_params = NamedTensors::new();
+        MultiheadAttention::init_params(&spec, 401, "attn", 8, &mut mha_params, "test").unwrap();
+        let mut mha = MultiheadAttention::from_named("attn", 8, 2, &mha_params, "test").unwrap();
+        let q = Tensor::ones((1, 3, 8), DType::F32, &Device::Cpu).unwrap();
+
+        mha.num_heads = 0;
+        assert_eq!(
+            mha.forward(&q, &q, &q, "test", "attn").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+        mha.num_heads = 3;
+        assert_eq!(
+            mha.forward(&q, &q, &q, "test", "attn").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+        mha.d_model = 0;
+        mha.num_heads = 2;
+        let q_zero = Tensor::ones((1, 3, 0), DType::F32, &Device::Cpu).unwrap();
+        assert_eq!(
+            mha.forward(&q_zero, &q_zero, &q_zero, "test", "attn")
+                .unwrap_err()
+                .kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+
+        let mut moe_params = NamedTensors::new();
+        LightweightMoEBlock::init_params(&spec, 401, "moe", 8, 3, &mut moe_params, "test").unwrap();
+        let mut moe = LightweightMoEBlock::from_named("moe", 8, 3, 2, &moe_params, "test").unwrap();
+        let x = Tensor::ones((1, 4, 8), DType::F32, &Device::Cpu).unwrap();
+
+        moe.top_k = 0;
+        assert_eq!(
+            moe.forward(&x, "test", "moe").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+        moe.top_k = 4;
+        assert_eq!(
+            moe.forward(&x, "test", "moe").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
+        moe.top_k = 2;
+        moe.num_experts = 5;
+        assert_eq!(
+            moe.forward(&x, "test", "moe").unwrap_err().kind,
+            FutureCvWorldErrorKind::InvalidConfig
+        );
     }
 }

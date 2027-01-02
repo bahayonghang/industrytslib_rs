@@ -28,12 +28,14 @@ use its_models::future_cv_world::package::{
 use its_models::future_cv_world::paper_aligned::{
     FutureCVPaperAlignedConfig, FutureCVPaperAlignedWorldModel,
     FutureCVPaperAlignedWorldModelConcatFusion, FutureCVPaperAlignedWorldModelOracleZeroed,
+    PaDwt1d, PaIdwt1d,
 };
 use its_models::future_cv_world::{
     FUTURE_CV_COND_MAMBA_MOE_WORLD_ID, FUTURE_CV_DIRECT_FUSION_WORLD_MODEL_ID,
     FUTURE_CV_INVERTED_WORLD_MODEL_ID, FUTURE_CV_MAMBA_CROSS_ATTN_ONLY_ID,
     FUTURE_CV_PAPER_ALIGNED_CONCAT_FUSION_ID, FUTURE_CV_PAPER_ALIGNED_ORACLE_ZEROED_ID,
-    FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldModel,
+    FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID, FutureCvInitSpec, FutureCvWorldErrorKind,
+    FutureCvWorldModel,
 };
 use its_models::{Expected, PackageKind, check_package};
 use safetensors::{Dtype, SafeTensors, View};
@@ -1018,4 +1020,121 @@ fn loads_all_seven_converted_cpu9_safetensors_without_python() {
     checked_ids.sort();
     expected_ids.sort();
     assert_eq!(checked_ids, expected_ids);
+}
+
+#[test]
+fn rejects_tampered_and_non_finite_wavelet_buffers_as_incompatible_checkpoint() {
+    let r26 = load_r26();
+    let spec = FutureCvInitSpec::default();
+    let id = FUTURE_CV_PAPER_ALIGNED_WORLD_MODEL_ID;
+    let cfg_json = &r26["items"][id]["train_401"]["inputs"]["config"];
+    let cfg = FutureCVPaperAlignedConfig::from_json_checked(cfg_json, id).unwrap();
+    let model = FutureCVPaperAlignedWorldModel::init(cfg.clone(), &spec, 401).unwrap();
+    let params = model.named_parameters();
+    let orig_bufs = model.f32_buffers().unwrap();
+    let filter_len = orig_bufs["hist_dwt.lo_d"].dims()[0];
+
+    // 1. 全零小波缓冲区必须被 safetensors 解码与直接加载以 IncompatibleCheckpoint 拒载
+    for key in [
+        "hist_dwt.lo_d",
+        "hist_dwt.hi_d",
+        "hist_idwt.lo_r",
+        "hist_idwt.hi_r",
+    ] {
+        let mut zero_bufs = orig_bufs.clone();
+        zero_bufs.insert(
+            key.to_owned(),
+            Tensor::zeros(filter_len, DType::F32, &Device::Cpu).unwrap(),
+        );
+        let direct_err = FutureCVPaperAlignedWorldModel::from_named_and_buffers(
+            cfg.clone(),
+            &params,
+            Some(&zero_bufs),
+        )
+        .unwrap_err();
+        assert_eq!(
+            direct_err.kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint,
+            "zero {key}"
+        );
+        let bytes =
+            encode_future_cv_world_safetensors(&params, &zero_bufs, &BTreeMap::new()).unwrap();
+        let st_err = AnyFutureCvWorldModel::decode_from_safetensors(id, cfg_json, &bytes)
+            .expect_err("zero wavelet safetensors must fail");
+        assert_eq!(
+            st_err.kind,
+            FutureCvWorldErrorKind::IncompatibleCheckpoint,
+            "zero safetensors {key}"
+        );
+    }
+
+    // 2. 用等长但不同小波基（sym4 vs db4）替换滤波器系数必须被拒载
+    let alt_wavelet = if cfg.history_wavelet == "sym4" {
+        "db4"
+    } else {
+        "sym4"
+    };
+    let alt_dwt = PaDwt1d::from_wavelet(alt_wavelet, id).unwrap();
+    let alt_idwt = PaIdwt1d::from_wavelet(alt_wavelet, id).unwrap();
+    let mut swapped_bufs = orig_bufs.clone();
+    swapped_bufs.insert("hist_dwt.lo_d".to_owned(), alt_dwt.lo_d);
+    swapped_bufs.insert("hist_dwt.hi_d".to_owned(), alt_dwt.hi_d);
+    swapped_bufs.insert("hist_idwt.lo_r".to_owned(), alt_idwt.lo_r);
+    swapped_bufs.insert("hist_idwt.hi_r".to_owned(), alt_idwt.hi_r);
+    let swap_bytes =
+        encode_future_cv_world_safetensors(&params, &swapped_bufs, &BTreeMap::new()).unwrap();
+    let swap_err = AnyFutureCvWorldModel::decode_from_safetensors(id, cfg_json, &swap_bytes)
+        .expect_err("wrong wavelet coefficients must fail");
+    assert_eq!(
+        swap_err.kind,
+        FutureCvWorldErrorKind::IncompatibleCheckpoint
+    );
+
+    // 3. 含 NaN / Inf 的小波缓冲区必须返回 IncompatibleCheckpoint（严禁误报 InvalidInput）
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for key in ["hist_dwt.lo_d", "hist_idwt.lo_r"] {
+            let mut non_finite_bufs = orig_bufs.clone();
+            non_finite_bufs.insert(
+                key.to_owned(),
+                Tensor::from_vec(vec![bad_val; filter_len], filter_len, &Device::Cpu).unwrap(),
+            );
+            let err = FutureCVPaperAlignedWorldModel::from_named_and_buffers(
+                cfg.clone(),
+                &params,
+                Some(&non_finite_bufs),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind,
+                FutureCvWorldErrorKind::IncompatibleCheckpoint,
+                "non-finite {key} val={bad_val}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_require_respond_enforces_direct_fusion_and_inverted_gates() {
+    let r26 = load_r26();
+    let spec = FutureCvInitSpec::default();
+
+    for id in [
+        FUTURE_CV_DIRECT_FUSION_WORLD_MODEL_ID,
+        FUTURE_CV_INVERTED_WORLD_MODEL_ID,
+    ] {
+        let mut cfg = r26["items"][id]["contract"]["inputs"]["config"].clone();
+        cfg["main_output_mode"] = json!("hybrid");
+        cfg["main_residual_scale"] = json!(0.0);
+        cfg["hybrid_direct_residual_blend"] = json!(0.0);
+        let non_resp = init_model(id, &cfg, &spec, 401);
+        assert!(
+            !non_resp.respond_eligible(),
+            "{id} zero-scale hybrid must not be respond_eligible"
+        );
+        let err = non_resp
+            .require_respond()
+            .err()
+            .expect("zero-scale hybrid must reject require_respond");
+        assert_eq!(err.kind, FutureCvErrorKind::UnsupportedCapability);
+    }
 }
