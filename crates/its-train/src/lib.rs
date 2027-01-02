@@ -12,6 +12,8 @@ pub mod frequency;
 pub mod fusion;
 #[cfg(feature = "future-cv")]
 pub mod future_cv;
+#[cfg(feature = "future-cv-world")]
+pub mod future_cv_world;
 #[cfg(feature = "graph-lf-world")]
 pub mod graph_lf_world;
 #[cfg(feature = "mamba")]

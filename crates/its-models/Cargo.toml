@@ -43,6 +43,10 @@ graph-lf-world = [
     "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/graph-lf-world",
     "dep:tempfile", "attention", "dlinear", "frequency", "mamba", "multiscale-mamba", "future-cv",
 ]
+future-cv-world = [
+    "dep:candle-core", "dep:candle-nn", "dep:safetensors", "dep:its-nn", "its-nn/future-cv-world",
+    "dep:tempfile", "graph-lf-world", "future-cv", "recurrent",
+]
 future-cv = [
     "recurrent", "attention",
 ]
