@@ -15,10 +15,11 @@ from casebook_cpu5 import VERSION as CPU5_VERSION
 from casebook_cpu6 import VERSION as CPU6_VERSION
 from casebook_cpu7 import VERSION as CPU7_VERSION
 from casebook_cpu8 import VERSION as CPU8_VERSION
+from casebook_cpu9 import VERSION as CPU9_VERSION
 from evidence import (ROOT, _case, _reject_number, _unique, digest, encode, inventory,
                       load, preapproved, resolve_output, save, verify, verify_freeze)
 from measure import HOST, checksum, describe, measure, run, statistics
-from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, P1_TICKETS, TICKETS, evaluate, expected_records, workload
+from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, CPU9_TICKETS, P1_TICKETS, TICKETS, evaluate, expected_records, workload
 from ridge_import import IMPORT, PACKAGE
 from rules import VERSION
 
@@ -99,7 +100,7 @@ def collect(root, binary, public, private, number, book, build, *, write_private
                        inputs=case['inputs'])
         if (number in CPU2_TICKETS or number in CPU3_TICKETS or number in CPU4_TICKETS
                 or number in CPU5_TICKETS or number in CPU6_TICKETS or number in CPU7_TICKETS
-                or number in CPU8_TICKETS):
+                or number in CPU8_TICKETS or number in CPU9_TICKETS):
             payload['scenario'] = scenario
         request = encode(payload).encode()
         if not preapproved(book, current_time()):
@@ -122,7 +123,7 @@ def collect(root, binary, public, private, number, book, build, *, write_private
             output_sha = digest(outputs)
             reason = None if status == 'passed' else '未通过预批判定'
         cmd = ('python -B -S tools/reference/build.py '
-               + (f'--issue {number} && ' if (number in CPU2_TICKETS or number in CPU3_TICKETS or number in CPU4_TICKETS or number in CPU5_TICKETS or number in CPU6_TICKETS or number in CPU7_TICKETS or number in CPU8_TICKETS) else '&& ')
+               + (f'--issue {number} && ' if (number in CPU2_TICKETS or number in CPU3_TICKETS or number in CPU4_TICKETS or number in CPU5_TICKETS or number in CPU6_TICKETS or number in CPU7_TICKETS or number in CPU8_TICKETS or number in CPU9_TICKETS) else '&& ')
                + f'python -B -S tools/reference/replay.py --bin "$EXAMPLES" --output "$OUT" --issue {number}')
         if controlled:
             cmd += ' --controlled "$PRIVATE"'
@@ -185,11 +186,13 @@ def main():
     cpu6_book = load(root / f'rules/{CPU6_VERSION}.json') if any(n in CPU6_TICKETS for n in numbers) else None
     cpu7_book = load(root / f'rules/{CPU7_VERSION}.json') if any(n in CPU7_TICKETS for n in numbers) else None
     cpu8_book = load(root / f'rules/{CPU8_VERSION}.json') if any(n in CPU8_TICKETS for n in numbers) else None
+    cpu9_book = load(root / f'rules/{CPU9_VERSION}.json') if any(n in CPU9_TICKETS for n in numbers) else None
     public.mkdir(parents=True, exist_ok=False)
     passed = True
     for number in numbers:
         book = (
-            cpu8_book if number in CPU8_TICKETS
+            cpu9_book if number in CPU9_TICKETS
+            else cpu8_book if number in CPU8_TICKETS
             else cpu7_book if number in CPU7_TICKETS
             else cpu6_book if number in CPU6_TICKETS
             else cpu5_book if number in CPU5_TICKETS

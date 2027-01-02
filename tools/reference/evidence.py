@@ -128,6 +128,7 @@ def _approved_at(book):
     import casebook_cpu6
     import casebook_cpu7
     import casebook_cpu8
+    import casebook_cpu9
     import rules
     expected = {
         rules.VERSION: rules.APPROVAL,
@@ -138,6 +139,7 @@ def _approved_at(book):
         casebook_cpu6.VERSION: casebook_cpu6.APPROVAL,
         casebook_cpu7.VERSION: casebook_cpu7.APPROVAL,
         casebook_cpu8.VERSION: casebook_cpu8.APPROVAL,
+        casebook_cpu9.VERSION: casebook_cpu9.APPROVAL,
     }.get(book.get('version'))
     approval = book.get('approval')
     if (not expected or approval != expected
@@ -311,7 +313,10 @@ def verify(path, ids, controlled=None, *, frozen=None):
     from casebook_cpu6 import VERSION as CPU6_VERSION
     from casebook_cpu7 import VERSION as CPU7_VERSION
     from casebook_cpu8 import VERSION as CPU8_VERSION
-    from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, TICKETS, allowed_tasks, validate_index, validate_measurement
+    from casebook_cpu9 import VERSION as CPU9_VERSION
+    from native import (CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS,
+                        CPU7_TICKETS, CPU8_TICKETS, CPU9_TICKETS, TICKETS, allowed_tasks,
+                        validate_index, validate_measurement)
     from projects import ISSUE as PROJECT_ISSUE
     from projects import validate_projects, validate_run as validate_project_run
     from publication import ISSUE, validate_observations, validate_publication
@@ -324,14 +329,16 @@ def verify(path, ids, controlled=None, *, frozen=None):
     cpu6 = number in CPU6_TICKETS
     cpu7 = number in CPU7_TICKETS
     cpu8 = number in CPU8_TICKETS
+    cpu9 = number in CPU9_TICKETS
     native = number in TICKETS
     service = number in CAPTURE_ISSUES
     publication = number == ISSUE
     binding = number == BINDING_ISSUE
     project = number == PROJECT_ISSUE
-    if cpu2 or cpu3 or cpu4 or cpu5 or cpu6 or cpu7 or cpu8:
+    if cpu2 or cpu3 or cpu4 or cpu5 or cpu6 or cpu7 or cpu8 or cpu9:
         version = (
-            CPU8_VERSION if cpu8
+            CPU9_VERSION if cpu9
+            else CPU8_VERSION if cpu8
             else CPU7_VERSION if cpu7
             else CPU6_VERSION if cpu6
             else CPU5_VERSION if cpu5
@@ -504,12 +511,19 @@ def verify_freeze(root):
 
 def issue_paths(root):
     from bindings import ISSUE as BINDING_ISSUE
-    from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, P1_TICKETS
+    from native import (
+        CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS,
+        CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, CPU9_TICKETS, P1_TICKETS,
+    )
     from projects import ISSUE as PROJECT_ISSUE
     from publication import ISSUE
     from services import ISSUES
     paths = sorted((root / 'issues').glob('*.json'))
-    required = {2, 3, *P1_TICKETS, *CPU2_TICKETS, *CPU3_TICKETS, *CPU4_TICKETS, *CPU5_TICKETS, *CPU6_TICKETS, *CPU7_TICKETS, *CPU8_TICKETS, *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE}
+    required = {
+        2, 3, *P1_TICKETS, *CPU2_TICKETS, *CPU3_TICKETS, *CPU4_TICKETS,
+        *CPU5_TICKETS, *CPU6_TICKETS, *CPU7_TICKETS, *CPU8_TICKETS, *CPU9_TICKETS,
+        *ISSUES, ISSUE, BINDING_ISSUE, PROJECT_ISSUE,
+    }
     missing = required - {int(p.stem) for p in paths}
     if missing:
         raise ValueError(f'缺少分票记录：{sorted(missing)}')

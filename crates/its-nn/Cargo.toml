@@ -16,6 +16,7 @@ fusion = ["dep:candle-core"]
 mamba = ["dep:candle-core"]
 multiscale-mamba = ["mamba", "frequency"]
 graph-lf-world = ["attention", "dlinear", "multiscale-mamba"]
+future-cv-world = ["graph-lf-world", "recurrent"]
 
 [dependencies]
 candle-core = { workspace = true, optional = true }

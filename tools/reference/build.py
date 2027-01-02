@@ -11,7 +11,7 @@ from pathlib import Path
 
 from evidence import ROOT, load, save
 from measure import HOST, PLATFORMS
-from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, P1_TICKETS, SDK_VERSION, TICKETS
+from native import CPU2_TICKETS, CPU3_TICKETS, CPU4_TICKETS, CPU5_TICKETS, CPU6_TICKETS, CPU7_TICKETS, CPU8_TICKETS, CPU9_TICKETS, P1_TICKETS, SDK_VERSION, TICKETS
 from provenance import PATHS, committed, git
 
 
@@ -143,7 +143,7 @@ def receipts(binary, numbers):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-path', help='CI 仅向 Cargo 提供工具链和链接工具目录')
-    parser.add_argument('--group', choices=('p1', 'cpu2', 'cpu3', 'cpu4', 'cpu5', 'cpu6', 'cpu7', 'cpu8', 'all'), default='p1')
+    parser.add_argument('--group', choices=('p1', 'cpu2', 'cpu3', 'cpu4', 'cpu5', 'cpu6', 'cpu7', 'cpu8', 'cpu9', 'all'), default='p1')
     parser.add_argument('--issue', type=int, choices=sorted(TICKETS), action='append')
     args = parser.parse_args()
     if args.issue:
@@ -162,6 +162,8 @@ if __name__ == '__main__':
         selected = sorted(CPU7_TICKETS)
     elif args.group == 'cpu8':
         selected = sorted(CPU8_TICKETS)
+    elif args.group == 'cpu9':
+        selected = sorted(CPU9_TICKETS)
     elif args.group == 'all':
         selected = sorted(TICKETS)
     else:

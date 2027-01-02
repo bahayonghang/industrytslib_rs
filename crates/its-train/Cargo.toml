@@ -48,6 +48,11 @@ graph-lf-world = [
     "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
     "mamba", "multiscale-mamba", "attention", "future-cv",
 ]
+future-cv-world = [
+    "dep:candle-core", "dep:candle-nn", "dep:its-models", "its-models/future-cv-world",
+    "dep:serde", "dep:serde_json", "dep:tempfile", "dep:sha2",
+    "mamba", "multiscale-mamba", "future-cv", "graph-lf-world",
+]
 
 [dependencies]
 its-core.workspace = true
@@ -100,3 +105,7 @@ required-features = ["future-cv"]
 [[example]]
 name = "graph_lf_world_reference"
 required-features = ["graph-lf-world"]
+
+[[example]]
+name = "future_cv_world_reference"
+required-features = ["future-cv-world"]
